@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import math as _math
 import re
@@ -254,7 +255,10 @@ async def get_arrivals(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
     via: str | None = Query(default=None, pattern=r"^\d{4,10}$"),
-    force: bool = Query(default=False),
+    force: bool = Query(
+        default=False,
+        description="Bypass fresh cache and fetch live arrivals from IETT (subject to per-stop cooldown).",
+    ),
 ):
     dcode = dcode.strip()
     """Get live bus arrivals (ETAs) for a specific stop.
@@ -412,8 +416,9 @@ async def get_arrivals(
     use_force = False
     if force:
         now_mono = time.monotonic()
-        last_forced = _arrivals_force_last.get(key)
-        cooldown = settings.arrivals_force_refresh_cooldown
+        # Key cooldown strictly by stop code (dcode) so rotating ?via= cannot bypass it.
+        last_forced = _arrivals_force_last.get(dcode)
+        cooldown = max(0, settings.arrivals_force_refresh_cooldown)
         if last_forced is None or (now_mono - last_forced) >= cooldown:
             if len(_arrivals_force_last) >= _MAX_FORCE_TRACKED:
                 cutoff = now_mono - max(cooldown, 60)
@@ -421,8 +426,11 @@ async def get_arrivals(
                 for k in expired_keys:
                     _arrivals_force_last.pop(k, None)
                 if len(_arrivals_force_last) >= _MAX_FORCE_TRACKED:
-                    _arrivals_force_last.clear()
-            _arrivals_force_last[key] = now_mono
+                    evict_count = max(1, _MAX_FORCE_TRACKED // 10)
+                    for k in list(itertools.islice(_arrivals_force_last.keys(), evict_count)):
+                        _arrivals_force_last.pop(k, None)
+            _arrivals_force_last.pop(dcode, None)
+            _arrivals_force_last[dcode] = now_mono
             use_force = True
 
     if use_force:
