@@ -25,6 +25,7 @@ from app.services.iett_client import IettApiError, IettClient
 from app.services.mobiett_client import MobiettClient
 from app.services.ntcapi_client import NtcApiError
 from app.utils.http import call_optional_async
+from app.utils.search_normalize import compact_key, route_query_variants, score_match, tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -38,26 +39,102 @@ def _normalize_hat_kodu(hat_kodu: str) -> str:
     return hat_kodu.strip().replace("i", "İ").replace("ı", "I").upper()
 
 
+async def _get_route_catalog(client: IettClient) -> list[dict[str, str]]:
+    """Return cached full route catalog (~850 routes), or empty list if unavailable."""
+    get_all = getattr(client, "get_all_routes", None)
+    if not asyncio.iscoroutinefunction(get_all):
+        return []
+
+    async def _fetch_catalog() -> list[dict[str, str]]:
+        items = await get_all()
+        if not isinstance(items, list) or not items:
+            raise SkipCache([])
+        return [r.model_dump() for r in items]
+
+    try:
+        catalog = await cache_get_or_fetch(
+            "routes:catalog",
+            86400,
+            _fetch_catalog,
+            stale_ttl=604800,
+            jitter=False,
+        )
+        return catalog if isinstance(catalog, list) else []
+    except Exception as exc:
+        logger.warning("Failed to fetch route catalog for normalized search: %s", exc)
+        return []
+
+
 @router.get("/search", response_model=list[RouteSearchResult])
 @limiter.limit("60/minute")
 async def search_routes(
     request: Request,
     q: str = Query(..., min_length=1, max_length=50),
 ):
-    """Search for routes by code or name.
+    """Search for routes by code or name with Turkish, space, and hyphen normalization.
 
-    Returns a list of matching routes (e.g. searching '500' returns '500T', '500L', etc.).
+    Returns a relevance-ranked list of matching routes (e.g. 'E 58' / 'E58' -> 'E-58',
+    'sabiha gokcen' / 'levent sabiha' -> 'E-3 SABİHA GÖKÇEN - LEVENT').
     """
-    key = f"routes:search:{q.lower()}"
+    q_compact = compact_key(q)
+    if not q_compact:
+        return []
+    q_tokens = tokenize(q)
+    key = f"routes:search:{q_compact}:{'_'.join(q_tokens)}"
 
     async def _fetch():
         client = IettClient(get_session())
-        try:
-            results = await client.search_routes(q)
-        except IettApiError as exc:
-            logger.warning("search_routes failed for q=%s: %s", q, exc)
-            raise HTTPException(502, detail="Hat arama servisine ulaşılamadı.") from exc
-        return [r.model_dump() for r in results]
+
+        # Primary: filter full cached route catalog in memory (<1ms, full Turkish/hyphen/token matching)
+        catalog = await _get_route_catalog(client)
+        if catalog:
+            scored: list[tuple[tuple[int, int, str, str], dict[str, str]]] = []
+            for item in catalog:
+                rank = score_match(
+                    q,
+                    item.get("hat_kodu", ""),
+                    item.get("name", ""),
+                    q_compact=q_compact,
+                    q_tokens=q_tokens,
+                )
+                if rank is not None:
+                    scored.append((rank, item))
+            scored.sort(key=lambda pair: pair[0])
+            return [item for _, item in scored[:50]]
+
+        # Fallback: direct Mobiett search with Turkish-upper + hyphenated code variants
+        merged: dict[str, dict[str, str]] = {}
+        last_exc: IettApiError | None = None
+        for variant in route_query_variants(q):
+            try:
+                results = await client.search_routes(variant)
+                for r in results:
+                    if r.hat_kodu not in merged:
+                        merged[r.hat_kodu] = r.model_dump()
+                if merged:
+                    break
+            except IettApiError as exc:
+                last_exc = exc
+
+        if not merged and last_exc is not None:
+            logger.warning("search_routes failed for q=%s: %s", q, last_exc)
+            raise HTTPException(502, detail="Hat arama servisine ulaşılamadı.") from last_exc
+
+        fallback_items = list(merged.values())
+        scored_fb: list[tuple[tuple[int, int, str, str], dict[str, str]]] = []
+        for item in fallback_items:
+            rank = score_match(
+                q,
+                item.get("hat_kodu", ""),
+                item.get("name", ""),
+                q_compact=q_compact,
+                q_tokens=q_tokens,
+            )
+            scored_fb.append(
+                (rank if rank is not None else (5, 999, item.get("hat_kodu", ""), ""), item)
+            )
+        scored_fb.sort(key=lambda pair: pair[0])
+        return [item for _, item in scored_fb[:50]]
 
     return await cache_get_or_fetch(
         key,

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import settings
+from app.utils.search_normalize import compact_key, score_match, tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,10 @@ def _tr_upper(s: str | None) -> str:
     return str(s).replace("i", "İ").replace("ı", "I").upper()
 
 
+def _fold_compact(s: str | None) -> str:
+    return compact_key(str(s)) if s else ""
+
+
 def _open_stop_conn(target: str, *, uri: bool) -> sqlite3.Connection:
     conn = sqlite3.connect(
         target,
@@ -38,6 +43,7 @@ def _open_stop_conn(target: str, *, uri: bool) -> sqlite3.Connection:
     )
     conn.row_factory = sqlite3.Row
     conn.create_function("tr_upper", 1, _tr_upper)
+    conn.create_function("fold_compact", 1, _fold_compact)
     conn.execute("PRAGMA busy_timeout = 30000;")
     return conn
 
@@ -393,21 +399,40 @@ def get_all_stops() -> list[dict[str, Any]]:
 
 def search_stops(query: str, limit: int = 20) -> list[dict[str, Any]]:
     q = query.strip()
-    if not q:
+    q_compact = compact_key(q)
+    if not q_compact:
         return []
+    q_tokens = tokenize(q)
     conn = get_db_connection()
-    pattern = f"%{q}%"
+
+    token_clauses = " AND ".join(
+        "fold_compact(stop_code || ' ' || stop_name) LIKE ?" for _ in q_tokens
+    )
+    where_sql = f"fold_compact(stop_code || ' ' || stop_name) LIKE ? OR ({token_clauses})"
+    params: list[Any] = [f"%{q_compact}%", *[f"%{tok}%" for tok in q_tokens], max(limit * 4, 80)]
     sql = f"""
         SELECT {_SELECT_COLS}
         FROM stop_cache
-        WHERE tr_upper(stop_name) LIKE tr_upper(?) OR stop_code LIKE ?
-        ORDER BY CASE WHEN stop_code = ? THEN 0 WHEN tr_upper(stop_name) LIKE tr_upper(?) THEN 1 ELSE 2 END, stop_name ASC
+        WHERE {where_sql}
         LIMIT ?;
     """
-    params = (pattern, pattern, q, f"{q}%", limit)
     if _is_memory:
         with _write_lock:
             rows = conn.execute(sql, params).fetchall()
     else:
         rows = conn.execute(sql, params).fetchall()
-    return [_row_to_stop_dict(row) for row in rows]
+
+    items = [_row_to_stop_dict(row) for row in rows]
+    scored = []
+    for item in items:
+        rank = score_match(
+            q,
+            str(item.get("stop_code") or ""),
+            str(item.get("stop_name") or ""),
+            q_compact=q_compact,
+            q_tokens=q_tokens,
+        )
+        if rank is not None:
+            scored.append((rank, item))
+    scored.sort(key=lambda pair: pair[0])
+    return [item for _, item in scored[:limit]]

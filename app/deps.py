@@ -23,6 +23,7 @@ from slowapi import Limiter
 
 from app.models.stop import NearbyStop
 from app.services.normalizers.plate import normalize_plate
+from app.utils.search_normalize import compact_key, score_match, tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -464,13 +465,26 @@ def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> Non
 # Each element is a NearbyStop model_dump dict with all fields populated.
 _stop_index: list[dict[str, Any]] = []
 _stop_by_code: dict[str, dict[str, Any]] = {}  # stop_code → stop dict
+_stop_search_entries: dict[
+    str, tuple[str, str, list[str]]
+] = {}  # stop_code → (c_code, c_full, tokens)
 _stop_index_updated_at: datetime | None = None
+_full_stop_catalog_loaded: bool = False
+
+
+def _index_stop_search_entry(code: str, stop_dict: dict[str, Any]) -> None:
+    name = str(stop_dict.get("stop_name") or stop_dict.get("name") or "")
+    c_code = compact_key(code)
+    c_full = c_code + compact_key(name)
+    tokens = tokenize(code) + tokenize(name)
+    _stop_search_entries[code] = (c_code, c_full, tokens)
+
 
 _R_EARTH = 6_371_000.0  # metres
 
 
 def update_stop_index(stops: list[NearbyStop]) -> None:
-    global _stop_index, _stop_by_code, _stop_index_updated_at  # noqa: PLW0603
+    global _stop_index, _stop_by_code, _stop_index_updated_at, _full_stop_catalog_loaded  # noqa: PLW0603
     incoming = [s.model_dump() for s in stops]
     preserve_all = bool(_stop_index) or _stop_index_updated_at is not None
     new_by_code: dict[str, dict[str, Any]] = dict(_stop_by_code) if preserve_all else {}
@@ -490,20 +504,27 @@ def update_stop_index(stops: list[NearbyStop]) -> None:
         else:
             new_by_code[code] = s
     _stop_by_code = new_by_code
+    _stop_search_entries.clear()
+    for code, entry in _stop_by_code.items():
+        _index_stop_search_entry(code, entry)
     _stop_index = [
         entry
         for entry in _stop_by_code.values()
         if entry.get("latitude") is not None and entry.get("longitude") is not None
     ]
     _stop_index_updated_at = datetime.now(UTC)
+    if _stop_by_code:
+        _full_stop_catalog_loaded = True
 
 
 def clear_stop_store() -> None:
     """Clear in-memory stop state (used for test teardown)."""
-    global _stop_index_updated_at  # noqa: PLW0603
+    global _stop_index_updated_at, _full_stop_catalog_loaded  # noqa: PLW0603
     _stop_index.clear()
     _stop_by_code.clear()
+    _stop_search_entries.clear()
     _stop_index_updated_at = None
+    _full_stop_catalog_loaded = False
 
 
 def record_stops_batch(items: list[dict[str, Any]], persist: bool = True) -> None:
@@ -585,6 +606,7 @@ def record_stops_batch(items: list[dict[str, Any]], persist: bool = True) -> Non
         else:
             entry = cleaned.copy()
             _stop_by_code[code] = entry
+            _index_stop_search_entry(code, entry)
             if entry["latitude"] is not None and entry["longitude"] is not None:
                 _stop_index.append(entry)
                 _stop_index_updated_at = datetime.now(UTC)
@@ -618,6 +640,40 @@ def get_stop_coords(stop_code: str) -> tuple[float, float] | None:
 def get_stop_info_by_code(stop_code: str) -> dict[str, Any] | None:
     """Return full stop dict for a stop code from in-memory catalogue, or None."""
     return _stop_by_code.get(stop_code)
+
+
+def has_stop_search_index() -> bool:
+    """Return True only when the full stop catalogue has been loaded via update_stop_index."""
+    return _full_stop_catalog_loaded and len(_stop_by_code) > 0
+
+
+def search_stops_in_memory(query: str, limit: int = 30) -> list[dict[str, Any]]:
+    """Search the in-memory stop catalogue with Turkish/space/hyphen normalization."""
+    q_compact = compact_key(query)
+    if not q_compact or not _stop_by_code:
+        return []
+    q_tokens = tokenize(query)
+    scored: list[tuple[tuple[int, int, str, str], dict[str, Any]]] = []
+    for code, entry in _stop_by_code.items():
+        indexed = _stop_search_entries.get(code)
+        if indexed is None:
+            _index_stop_search_entry(code, entry)
+            indexed = _stop_search_entries[code]
+        c_code, c_full, htoks = indexed
+        rank = score_match(
+            query,
+            code,
+            str(entry.get("stop_name") or ""),
+            c_code=c_code,
+            c_full=c_full,
+            hay_tokens=htoks,
+            q_compact=q_compact,
+            q_tokens=q_tokens,
+        )
+        if rank is not None:
+            scored.append((rank, entry))
+    scored.sort(key=lambda pair: pair[0])
+    return [entry for _, entry in scored[:limit]]
 
 
 def get_nearby_stops(lat: float, lon: float, radius_m: float = 500.0) -> list[dict[str, Any]]:
