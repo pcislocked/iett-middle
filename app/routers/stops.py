@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math as _math
 import re
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
@@ -24,7 +25,7 @@ from app.models.canonical import CanonicalArrival
 from app.models.route import Announcement
 from app.models.stop import NearbyStop, StopDetail, StopInfo, StopSearchResult
 from app.services import normalizers, ntcapi_client, stop_cache
-from app.services.cache import SkipCache, cache_get_or_fetch
+from app.services.cache import SkipCache, cache_force_refresh, cache_get_or_fetch
 from app.services.iett_client import IettApiError, IettClient
 from app.services.ntcapi_client import NtcApiError
 from app.utils.http import call_optional_async
@@ -32,6 +33,14 @@ from app.utils.http import call_optional_async
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+_arrivals_force_last: dict[str, float] = {}
+_MAX_FORCE_TRACKED = 5000
+
+
+def _reset_arrivals_force_cooldown() -> None:
+    """Clear per-stop force-refresh cooldown map (for tests)."""
+    _arrivals_force_last.clear()
 
 
 def _haversine_m(user_lat: float, user_lon: float, stop_lat: float, stop_lon: float) -> float:
@@ -245,6 +254,7 @@ async def get_arrivals(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
     via: str | None = Query(default=None, pattern=r"^\d{4,10}$"),
+    force: bool = Query(default=False),
 ):
     dcode = dcode.strip()
     """Get live bus arrivals (ETAs) for a specific stop.
@@ -399,13 +409,38 @@ async def get_arrivals(
 
         return arrivals_data
 
-    arrivals_data = await cache_get_or_fetch(
-        key,
-        settings.cache_ttl_arrivals,
-        _fetch,
-        stale_ttl=settings.cache_stale_ttl,
-        jitter=True,
-    )
+    use_force = False
+    if force:
+        now_mono = time.monotonic()
+        last_forced = _arrivals_force_last.get(key)
+        cooldown = settings.arrivals_force_refresh_cooldown
+        if last_forced is None or (now_mono - last_forced) >= cooldown:
+            if len(_arrivals_force_last) >= _MAX_FORCE_TRACKED:
+                cutoff = now_mono - max(cooldown, 60)
+                expired_keys = [k for k, ts in _arrivals_force_last.items() if ts < cutoff]
+                for k in expired_keys:
+                    _arrivals_force_last.pop(k, None)
+                if len(_arrivals_force_last) >= _MAX_FORCE_TRACKED:
+                    _arrivals_force_last.clear()
+            _arrivals_force_last[key] = now_mono
+            use_force = True
+
+    if use_force:
+        arrivals_data = await cache_force_refresh(
+            key,
+            settings.cache_ttl_arrivals,
+            _fetch,
+            stale_ttl=settings.cache_stale_ttl,
+            jitter=False,
+        )
+    else:
+        arrivals_data = await cache_get_or_fetch(
+            key,
+            settings.cache_ttl_arrivals,
+            _fetch,
+            stale_ttl=settings.cache_stale_ttl,
+            jitter=False,
+        )
 
     # Enrich with plate from in-memory fleet store (free, O(1) by kapino).
     result = []

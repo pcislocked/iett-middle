@@ -227,7 +227,11 @@ async def cache_get_or_fetch(
 
     if not is_leader:
         try:
-            return await asyncio.shield(fut)
+            val = await asyncio.shield(fut)
+            if key.startswith(_DYNAMIC_PREFIXES):
+                entry = _store.get(key)
+                _set_cache_hit_time(entry[3] if entry is not None else time.time())
+            return val
         except asyncio.CancelledError:
             # If the leader cancelled it (e.g. client disconnect), try again!
             if fut.cancelled():
@@ -261,6 +265,76 @@ async def cache_get_or_fetch(
             fut.set_exception(e)
         async with _lock:
             _store.pop(key, None)
+        raise
+    finally:
+        async with _lock:
+            if key in _inflight and _inflight[key] is fut:
+                if not fut.done():
+                    fut.cancel()
+                del _inflight[key]
+
+
+async def cache_force_refresh(
+    key: str,
+    ttl: int,
+    fetcher: Callable[[], Awaitable[T]],
+    stale_ttl: int = 0,
+    jitter: bool = False,
+) -> T:
+    """Bypass fresh cache to fetch fresh upstream data with stampede protection.
+
+    Preserves existing cached value as fallback if the upstream fetch fails.
+    """
+    effective_stale = stale_ttl if stale_ttl > 0 else settings.cache_stale_ttl
+
+    async with _lock:
+        stored_entry = _store.get(key)
+        if key in _inflight:
+            fut = _inflight[key]
+            is_leader = False
+        else:
+            fut = asyncio.get_running_loop().create_future()
+            fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            _inflight[key] = fut
+            is_leader = True
+
+    if not is_leader:
+        try:
+            val = await asyncio.shield(fut)
+            if key.startswith(_DYNAMIC_PREFIXES):
+                entry = _store.get(key)
+                _set_cache_hit_time(entry[3] if entry is not None else time.time())
+            return val
+        except asyncio.CancelledError:
+            if fut.cancelled():
+                return await cache_force_refresh(key, ttl, fetcher, stale_ttl, jitter)
+            raise
+
+    try:
+        val = await fetcher()
+        await cache_set(key, val, ttl, effective_stale, jitter)
+        if not fut.done():
+            fut.set_result(val)
+        return val
+    except SkipCache as e:
+        if not fut.done():
+            fut.set_result(e.value)
+        return e.value
+    except Exception as e:
+        if stored_entry is not None:
+            value, _, _, created_at = stored_entry
+            logger.warning(
+                "Force refresh failed for cache key '%s': %s. Serving cached fallback.",
+                key,
+                e,
+            )
+            if key.startswith(_DYNAMIC_PREFIXES):
+                _set_cache_hit_time(created_at)
+            if not fut.done():
+                fut.set_result(value)
+            return value
+        if not fut.done():
+            fut.set_exception(e)
         raise
     finally:
         async with _lock:
