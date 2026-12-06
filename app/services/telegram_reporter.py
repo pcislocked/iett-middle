@@ -6,6 +6,7 @@ unconfigured, makes zero outbound network calls.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -14,6 +15,7 @@ import zipfile
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -21,22 +23,35 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+# All patterns are single-pass linear O(n) with disjoint classes (CodeQL ReDoS-safe).
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    # Telegram bot tokens in URLs or logs: bot123456:ABC...
+    # Telegram bot tokens in URLs or bare: bot123456:ABC... or 123456:ABC...
     (re.compile(r"(?i)\bbot\d{6,}:[A-Za-z0-9_-]{20,}"), "bot[REDACTED]"),
+    (re.compile(r"\b\d{6,}:[A-Za-z0-9_-]{20,}\b"), "[REDACTED]"),
     # Proxy / basic-auth URLs: scheme://user:pass@host
     (re.compile(r"(://)([^/\s:@]+):([^/\s@]+)@"), r"\1[REDACTED]:[REDACTED]@"),
-    # Authorization / session / cookie headers
-    (
-        re.compile(r"(?i)(authorization|x-arac-session-key|cookie)\s*[:=]\s*[^\r\n,;]+"),
-        r"\1: [REDACTED]",
-    ),
-    # Generic key/token/password assignments
+    # Standalone Bearer / Basic auth tokens
+    (re.compile(r"(?i)\b(Bearer|Basic)[ \t]+[A-Za-z0-9._~+/=-]{8,}"), r"\1 [REDACTED]"),
+    # JSON / Python dict quoted key-value secrets & auth headers
     (
         re.compile(
-            r"(?i)(telegram_bot_token|client_secret|ybs_password|ibb_data_api_key|api[_-]?key|password|token)\s*[:=]\s*\S+"
+            r"""(?i)(["']?(?:authorization|x-arac-session-key|cookie|telegram_bot_token|telegram_chat_id|client_secret|ybs_password|ibb_data_api_key|api[_-]?key|password|token|secret)["']?[ \t]*[:=][ \t]*)(?:"[^"\r\n]*"|'[^'\r\n]*')"""
         ),
-        r"\1=[REDACTED]",
+        r'\1"[REDACTED]"',
+    ),
+    # Unquoted authorization / session / cookie headers
+    (
+        re.compile(
+            r"(?i)((?:authorization|x-arac-session-key|cookie)[ \t]*[:=][ \t]*)[^\r\n,;}\]]+"
+        ),
+        r"\1[REDACTED]",
+    ),
+    # Unquoted key/token/password assignments
+    (
+        re.compile(
+            r"(?i)((?:telegram_bot_token|telegram_chat_id|client_secret|ybs_password|ibb_data_api_key|api[_-]?key|password|token|secret)[ \t]*[:=][ \t]*)[^\s,;}\]]+"
+        ),
+        r"\1[REDACTED]",
     ),
 )
 
@@ -44,26 +59,45 @@ _MAX_MESSAGE_CHARS = 3900
 
 
 def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """Scrub known secrets, tokens, passwords, and proxy credentials from text."""
+    """Scrub known secrets, tokens, passwords, chat IDs, and proxy credentials from text."""
     if not text:
         return ""
     scrubbed = text
-    for secret in extra_secrets:
-        if secret and len(secret) >= 4:
-            scrubbed = scrubbed.replace(secret, "[REDACTED]")
+    cleaned_extras = sorted(
+        {s.strip() for s in extra_secrets if isinstance(s, str) and len(s.strip()) >= 4},
+        key=len,
+        reverse=True,
+    )
+    for secret in cleaned_extras:
+        scrubbed = scrubbed.replace(secret, "[REDACTED]")
     for pattern, repl in _SECRET_PATTERNS:
         scrubbed = pattern.sub(repl, scrubbed)
     return scrubbed
 
 
 def _collect_runtime_secrets() -> list[str]:
-    candidates = [
+    candidates: list[str] = []
+    for raw in (
         settings.telegram_bot_token,
+        settings.telegram_chat_id,
         settings.ntcapi_client_secret,
         settings.ntcapi_ybs_password,
         settings.ibb_data_api_key,
-    ]
-    return [c for c in candidates if isinstance(c, str) and len(c) >= 4]
+    ):
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            if len(stripped) >= 4:
+                candidates.append(stripped)
+    for proxy_url in settings.effective_soap_proxy_urls:
+        try:
+            parsed = urlsplit(proxy_url)
+        except ValueError:
+            continue
+        if parsed.password and len(parsed.password) >= 4:
+            candidates.append(parsed.password)
+        if parsed.username and parsed.password:
+            candidates.append(f"{parsed.username}:{parsed.password}")
+    return list(dict.fromkeys(candidates))
 
 
 def build_log_bundle_zip(
@@ -72,7 +106,7 @@ def build_log_bundle_zip(
     extra_secrets: Sequence[str] = (),
 ) -> bytes:
     """Build a compact redacted in-memory .zip archive containing recent logs + health."""
-    secrets = list(extra_secrets) + _collect_runtime_secrets()
+    secrets = list(dict.fromkeys([*extra_secrets, *_collect_runtime_secrets()]))
     redacted_logs = "\n".join(redact_secrets(line, secrets) for line in log_lines)
     redacted_health = redact_secrets(
         json.dumps(health_snapshot, ensure_ascii=False, indent=2, default=str),
@@ -149,33 +183,42 @@ class TelegramReporter:
                 and settings.watchdog_attach_logs_on_critical
                 and log_lines is not None
             ):
-                bundle = build_log_bundle_zip(
-                    log_lines,
-                    health_snapshot or {},
-                    extra_secrets=secrets,
-                )
-                stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-                form = aiohttp.FormData()
-                form.add_field("chat_id", chat_id)
-                if settings.telegram_message_thread_id is not None:
-                    form.add_field("message_thread_id", str(settings.telegram_message_thread_id))
-                form.add_field(
-                    "caption",
-                    redact_secrets(f"Logs for {title} ({stamp} UTC)", secrets)[:900],
-                )
-                form.add_field(
-                    "document",
-                    bundle,
-                    filename=f"iett-middle-logs-{stamp}.zip",
-                    content_type="application/zip",
-                )
-                async with http.post(
-                    f"{self._base_url()}/sendDocument",
-                    data=form,
-                    timeout=timeout,
-                ) as doc_resp:
-                    if doc_resp.status >= 400:
-                        logger.warning("Telegram sendDocument returned HTTP %s", doc_resp.status)
+                try:
+                    bundle = await asyncio.to_thread(
+                        build_log_bundle_zip,
+                        list(log_lines),
+                        health_snapshot or {},
+                        secrets,
+                    )
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                    form = aiohttp.FormData()
+                    form.add_field("chat_id", chat_id)
+                    if settings.telegram_message_thread_id is not None:
+                        form.add_field(
+                            "message_thread_id", str(settings.telegram_message_thread_id)
+                        )
+                    form.add_field(
+                        "caption",
+                        redact_secrets(f"Logs for {title} ({stamp} UTC)", secrets)[:900],
+                    )
+                    form.add_field(
+                        "document",
+                        bundle,
+                        filename=f"iett-middle-logs-{stamp}.zip",
+                        content_type="application/zip",
+                    )
+                    async with http.post(
+                        f"{self._base_url()}/sendDocument",
+                        data=form,
+                        timeout=timeout,
+                    ) as doc_resp:
+                        if doc_resp.status >= 400:
+                            logger.warning(
+                                "Telegram sendDocument returned HTTP %s", doc_resp.status
+                            )
+                except Exception as doc_exc:
+                    # Text alert already delivered; isolate attachment failure without leaking URL/token
+                    logger.warning("Telegram sendDocument failed (%s)", type(doc_exc).__name__)
             return True
         except Exception as exc:
             # Never log raw URL/token on failure

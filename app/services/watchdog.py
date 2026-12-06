@@ -16,19 +16,26 @@ from app.services.telegram_reporter import TelegramReporter
 logger = logging.getLogger(__name__)
 
 
+_MAX_BUFFER_LINES = 5000
+_MAX_LINE_CHARS = 4096
+
+
 class RingBufferLogHandler(logging.Handler):
     """Thread-safe bounded in-memory log buffer + rolling ERROR/CRITICAL timestamp tracker."""
 
     def __init__(self, maxlen: int = 500) -> None:
         super().__init__(level=logging.INFO)
         self._lock = threading.Lock()
-        self._lines: deque[str] = deque(maxlen=max(50, maxlen))
+        bounded = min(max(50, maxlen), _MAX_BUFFER_LINES)
+        self._lines: deque[str] = deque(maxlen=bounded)
         self._error_times: deque[float] = deque(maxlen=2000)
         self.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s"))
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             formatted = self.format(record)
+            if len(formatted) > _MAX_LINE_CHARS:
+                formatted = formatted[:_MAX_LINE_CHARS] + "… [truncated]"
             now_mono = time.monotonic()
             with self._lock:
                 self._lines.append(formatted)
@@ -63,6 +70,7 @@ class WatchdogMonitor:
         self.reporter = reporter or TelegramReporter()
         self._active_incidents: dict[str, str] = {}
         self._last_notified: dict[str, float] = {}
+        self._notified_incidents: set[str] = set()
         self._last_check_at: str | None = None
 
     def get_status(self) -> dict[str, Any]:
@@ -103,6 +111,10 @@ class WatchdogMonitor:
                 continue
             if task.cancelled():
                 tasks_status[name] = "cancelled"
+                incidents[f"task:{name}"] = (
+                    "critical",
+                    f"Background task '{name}' was cancelled unexpectedly.",
+                )
             elif task.done():
                 exc = task.exception()
                 if exc is not None:
@@ -175,12 +187,11 @@ class WatchdogMonitor:
 
         # Notify new or cooldown-elapsed active incidents
         for inc_key, (severity, message) in incidents.items():
+            self._active_incidents[inc_key] = message
             last_sent = self._last_notified.get(inc_key)
             if last_sent is None or (now_m - last_sent) >= cooldown:
-                self._active_incidents[inc_key] = message
-                self._last_notified[inc_key] = now_m
                 if self.reporter.is_enabled():
-                    await self.reporter.send_alert(
+                    delivered = await self.reporter.send_alert(
                         title=f"Incident: {inc_key}",
                         body=message,
                         severity=severity,
@@ -188,15 +199,20 @@ class WatchdogMonitor:
                         log_lines=self.log_handler.snapshot_lines(),
                         health_snapshot=health_snapshot,
                     )
-            else:
-                self._active_incidents[inc_key] = message
+                    if delivered:
+                        self._last_notified[inc_key] = now_m
+                        self._notified_incidents.add(inc_key)
+                else:
+                    self._last_notified[inc_key] = now_m
 
-        # Notify once for cleared incidents
+        # Notify once for cleared incidents that were actually alerted
         resolved_keys = [k for k in self._active_incidents if k not in incidents]
         for inc_key in resolved_keys:
             self._active_incidents.pop(inc_key, None)
             self._last_notified.pop(inc_key, None)
-            if self.reporter.is_enabled():
+            was_notified = inc_key in self._notified_incidents
+            self._notified_incidents.discard(inc_key)
+            if self.reporter.is_enabled() and was_notified:
                 await self.reporter.send_alert(
                     title=f"Recovered: {inc_key}",
                     body=f"Health condition '{inc_key}' has returned to normal.",
@@ -208,18 +224,16 @@ class WatchdogMonitor:
 
 
 async def watchdog_loop(app: Any, monitor: WatchdogMonitor) -> None:
-    """Periodic watchdog background loop with clean cancellation."""
-    from app.deps import get_session  # noqa: PLC0415
+    """Periodic watchdog background loop with clean cancellation.
 
+    Intentionally passes session=None so TelegramReporter uses an isolated untraced
+    aiohttp.ClientSession and never sends bot tokens through iett.outgoing trace hooks.
+    """
     interval = max(10, settings.watchdog_interval_seconds)
     while True:
         await asyncio.sleep(interval)
         try:
-            try:
-                session = get_session()
-            except RuntimeError:
-                session = None
-            await monitor.check_once(app, session=session)
+            await monitor.check_once(app, session=None)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

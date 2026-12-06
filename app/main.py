@@ -30,6 +30,13 @@ _outgoing.setLevel(logging.INFO)
 # ---------------------------------------------------------------------------
 
 
+def _scrub_trace_value(val: object) -> str:
+    """Redact bot tokens and inline credentials before emitting outgoing trace logs."""
+    from app.services.telegram_reporter import redact_secrets  # noqa: PLC0415
+
+    return redact_secrets(str(val))
+
+
 async def _on_request_start(
     session: aiohttp.ClientSession,
     ctx: SimpleNamespace,
@@ -38,7 +45,9 @@ async def _on_request_start(
     ctx.start_ts = time.monotonic()
     action = params.headers.get("SOAPAction", "")
     suffix = f"  {action}" if action else ""
-    _outgoing.info("\033[36m→\033[0m %s %s%s", params.method, params.url, suffix)
+    _outgoing.info(
+        "\033[36m→\033[0m %s %s%s", params.method, _scrub_trace_value(params.url), suffix
+    )
 
 
 async def _on_request_end(
@@ -51,16 +60,17 @@ async def _on_request_end(
     size_kb = params.response.content_length
     size_str = f" {size_kb / 1024:.1f}kb" if size_kb else ""
     color = "\033[32m" if status < 400 else "\033[31m"
+    safe_url = _scrub_trace_value(params.url)
     if status == 429:
         _outgoing.warning(
             "\033[33m[Upstream RateLimit]\033[0m HTTP 429 received from %s",
-            params.url,
+            safe_url,
         )
     _outgoing.info(
         "%s←\033[0m %s %s%s  \033[2m%.0fms\033[0m",
         color,
         status,
-        params.url,
+        safe_url,
         size_str,
         elapsed_ms,
     )
@@ -75,9 +85,9 @@ async def _on_request_exception(
     _outgoing.warning(
         "\033[31m✗\033[0m %s %s  \033[2m%.0fms\033[0m  %s",
         params.method,
-        params.url,
+        _scrub_trace_value(params.url),
         elapsed_ms,
-        params.exception,
+        _scrub_trace_value(params.exception),
     )
 
 
@@ -316,13 +326,15 @@ async def health(request: Request):
     fleet_updated = get_fleet_updated_at()
     status_str = "ok" if is_healthy else "degraded"
 
+    from app.services.telegram_reporter import TelegramReporter  # noqa: PLC0415
+
     watchdog_monitor = getattr(request.app.state, "watchdog", None)
     watchdog_status = (
         watchdog_monitor.get_status()
         if watchdog_monitor is not None
         else {
             "enabled": bool(settings.enable_telegram_reporter),
-            "telegram_configured": False,
+            "telegram_configured": TelegramReporter().is_enabled(),
             "active_incidents": [],
             "recent_errors": 0,
             "last_check_at": None,

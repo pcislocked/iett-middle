@@ -3,6 +3,7 @@
 import re
 import sys
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -54,6 +55,25 @@ class Settings(BaseSettings):
     watchdog_startup_grace_seconds: int = 180
     watchdog_attach_logs_on_critical: bool = True
     watchdog_log_buffer_lines: int = 500
+
+    @field_validator("telegram_message_thread_id", mode="before")
+    @classmethod
+    def _empty_thread_id_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("telegram_api_base", mode="before")
+    @classmethod
+    def _validate_telegram_api_base(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                return "https://api.telegram.org"
+            if not cleaned.startswith(("https://", "http://")):
+                raise ValueError("telegram_api_base must start with https:// or http://")
+            return cleaned
+        return value
 
     log_level: str = "info"
     enable_outgoing_trace: bool = False
