@@ -128,6 +128,7 @@ async def cache_set(
         )
         if key.startswith(_DYNAMIC_PREFIXES):
             _set_cache_hit_time(now_time)
+    return None
 
 
 class SkipCache(Exception):
@@ -177,6 +178,8 @@ async def cache_get_or_fetch(
 
         # It's stale. We should return value immediately, but kick off background fetch
         async with _lock:
+            stale_entry = _store.get(key)
+            stale_created_at = stale_entry[3] if stale_entry is not None else None
             if key in _inflight:
                 # Already fetching in background
                 return value
@@ -188,11 +191,13 @@ async def cache_get_or_fetch(
             try:
                 new_value = await fetcher()
                 await cache_set(key, new_value, ttl, effective_stale, jitter)
+                entry = _store.get(key)
+                created_at = entry[3] if entry is not None else None
                 if not fut.done():
-                    fut.set_result(new_value)
+                    fut.set_result((new_value, created_at))
             except SkipCache as e:
                 if not fut.done():
-                    fut.set_result(e.value)
+                    fut.set_result((e.value, None))
             except Exception as e:
                 logger.warning(
                     "Background refresh failed for cache key '%s': %s. Keeping stale fallback.",
@@ -200,7 +205,7 @@ async def cache_get_or_fetch(
                     e,
                 )
                 if not fut.done():
-                    fut.set_result(value)
+                    fut.set_result((value, stale_created_at))
             finally:
                 async with _lock:
                     if key in _inflight and _inflight[key] is fut:
@@ -213,7 +218,28 @@ async def cache_get_or_fetch(
         task.add_done_callback(_bg_tasks.discard)
         return value
 
-    # Normal missing fetch (or fully expired)
+    return await _coalesced_fetch(
+        key,
+        ttl,
+        fetcher,
+        effective_stale,
+        jitter,
+        pop_on_error=True,
+        error_log_prefix="Upstream error",
+    )
+
+
+async def _coalesced_fetch(
+    key: str,
+    ttl: int,
+    fetcher: Callable[[], Awaitable[T]],
+    effective_stale: int,
+    jitter: bool,
+    *,
+    pop_on_error: bool,
+    error_log_prefix: str,
+) -> T:
+    """Shared stampede-coalesced fetch carrying (value, created_at) from leader to followers."""
     async with _lock:
         stored_entry = _store.get(key)
         if key in _inflight:
@@ -227,40 +253,56 @@ async def cache_get_or_fetch(
 
     if not is_leader:
         try:
-            return await asyncio.shield(fut)
+            res = await asyncio.shield(fut)
+            val, created_at = res
+            if key.startswith(_DYNAMIC_PREFIXES) and created_at is not None:
+                _set_cache_hit_time(created_at)
+            return val
         except asyncio.CancelledError:
-            # If the leader cancelled it (e.g. client disconnect), try again!
+            # If the leader cancelled it (e.g. client disconnect), retry cleanly.
             if fut.cancelled():
-                return await cache_get_or_fetch(key, ttl, fetcher, stale_ttl, jitter)
+                return await _coalesced_fetch(
+                    key,
+                    ttl,
+                    fetcher,
+                    effective_stale,
+                    jitter,
+                    pop_on_error=pop_on_error,
+                    error_log_prefix=error_log_prefix,
+                )
             raise
 
     try:
         val = await fetcher()
         await cache_set(key, val, ttl, effective_stale, jitter)
+        entry = _store.get(key)
+        created_at = entry[3] if entry is not None else None
         if not fut.done():
-            fut.set_result(val)
+            fut.set_result((val, created_at))
         return val
     except SkipCache as e:
         if not fut.done():
-            fut.set_result(e.value)
+            fut.set_result((e.value, None))
         return e.value
     except Exception as e:
         if stored_entry is not None:
             value, _, _, created_at = stored_entry
             logger.warning(
-                "Upstream error for cache key '%s': %s. Serving expired fallback.",
+                "%s for cache key '%s': %s. Serving cached fallback.",
+                error_log_prefix,
                 key,
                 e,
             )
             if key.startswith(_DYNAMIC_PREFIXES):
                 _set_cache_hit_time(created_at)
             if not fut.done():
-                fut.set_result(value)
+                fut.set_result((value, created_at))
             return value
         if not fut.done():
             fut.set_exception(e)
-        async with _lock:
-            _store.pop(key, None)
+        if pop_on_error:
+            async with _lock:
+                _store.pop(key, None)
         raise
     finally:
         async with _lock:
@@ -268,6 +310,29 @@ async def cache_get_or_fetch(
                 if not fut.done():
                     fut.cancel()
                 del _inflight[key]
+
+
+async def cache_force_refresh(
+    key: str,
+    ttl: int,
+    fetcher: Callable[[], Awaitable[T]],
+    stale_ttl: int = 0,
+    jitter: bool = False,
+) -> T:
+    """Bypass fresh cache to fetch fresh upstream data with stampede protection.
+
+    Preserves existing cached value as fallback if the upstream fetch fails.
+    """
+    effective_stale = stale_ttl if stale_ttl > 0 else settings.cache_stale_ttl
+    return await _coalesced_fetch(
+        key,
+        ttl,
+        fetcher,
+        effective_stale,
+        jitter,
+        pop_on_error=False,
+        error_log_prefix="Force refresh failed",
+    )
 
 
 async def cache_delete(key: str) -> bool:
