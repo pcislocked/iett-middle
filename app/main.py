@@ -30,6 +30,13 @@ _outgoing.setLevel(logging.INFO)
 # ---------------------------------------------------------------------------
 
 
+def _scrub_trace_value(val: object) -> str:
+    """Redact bot tokens and inline credentials before emitting outgoing trace logs."""
+    from app.services.telegram_reporter import redact_secrets  # noqa: PLC0415
+
+    return redact_secrets(str(val))
+
+
 async def _on_request_start(
     session: aiohttp.ClientSession,
     ctx: SimpleNamespace,
@@ -38,7 +45,9 @@ async def _on_request_start(
     ctx.start_ts = time.monotonic()
     action = params.headers.get("SOAPAction", "")
     suffix = f"  {action}" if action else ""
-    _outgoing.info("\033[36m→\033[0m %s %s%s", params.method, params.url, suffix)
+    _outgoing.info(
+        "\033[36m→\033[0m %s %s%s", params.method, _scrub_trace_value(params.url), suffix
+    )
 
 
 async def _on_request_end(
@@ -51,16 +60,17 @@ async def _on_request_end(
     size_kb = params.response.content_length
     size_str = f" {size_kb / 1024:.1f}kb" if size_kb else ""
     color = "\033[32m" if status < 400 else "\033[31m"
+    safe_url = _scrub_trace_value(params.url)
     if status == 429:
         _outgoing.warning(
             "\033[33m[Upstream RateLimit]\033[0m HTTP 429 received from %s",
-            params.url,
+            safe_url,
         )
     _outgoing.info(
         "%s←\033[0m %s %s%s  \033[2m%.0fms\033[0m",
         color,
         status,
-        params.url,
+        safe_url,
         size_str,
         elapsed_ms,
     )
@@ -75,9 +85,9 @@ async def _on_request_exception(
     _outgoing.warning(
         "\033[31m✗\033[0m %s %s  \033[2m%.0fms\033[0m  %s",
         params.method,
-        params.url,
+        _scrub_trace_value(params.url),
         elapsed_ms,
-        params.exception,
+        _scrub_trace_value(params.exception),
     )
 
 
@@ -97,6 +107,11 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     from app.services.fleet_poller import refresh_fleet_forever  # noqa: PLC0415
     from app.services.notice_poller import notice_poll_loop  # noqa: PLC0415
     from app.services.stop_indexer import index_stops_forever  # noqa: PLC0415
+    from app.services.watchdog import (  # noqa: PLC0415
+        RingBufferLogHandler,
+        WatchdogMonitor,
+        watchdog_loop,
+    )
 
     app.state.start_time = time.time()
 
@@ -115,6 +130,11 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     )
     logger.info("HTTP session started")
 
+    watchdog_handler = RingBufferLogHandler(maxlen=settings.watchdog_log_buffer_lines)
+    logging.getLogger().addHandler(watchdog_handler)
+    watchdog_monitor = WatchdogMonitor(watchdog_handler)
+    app.state.watchdog = watchdog_monitor
+
     # Keep fleet refreshed in the background. The cadence is derived from the
     # maximum tolerated staleness so the coupling stays explicit.
     fleet_refresh_interval = settings.fleet_cache_max_age
@@ -122,15 +142,24 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     stop_indexer = asyncio.create_task(index_stops_forever())
     cache_sweeper = asyncio.create_task(sweep_forever())
     notice_poller = asyncio.create_task(notice_poll_loop())
+    watchdog_task = asyncio.create_task(watchdog_loop(app, watchdog_monitor))
 
     app.state.bg_tasks = {
         "fleet_refresher": fleet_refresher,
         "stop_indexer": stop_indexer,
         "cache_sweeper": cache_sweeper,
         "notice_poller": notice_poller,
+        "watchdog": watchdog_task,
     }
 
     yield
+
+    watchdog_task.cancel()
+    try:
+        await watchdog_task
+    except asyncio.CancelledError:
+        pass
+    logging.getLogger().removeHandler(watchdog_handler)
 
     cache_sweeper.cancel()
     try:
@@ -297,6 +326,21 @@ async def health(request: Request):
     fleet_updated = get_fleet_updated_at()
     status_str = "ok" if is_healthy else "degraded"
 
+    from app.services.telegram_reporter import TelegramReporter  # noqa: PLC0415
+
+    watchdog_monitor = getattr(request.app.state, "watchdog", None)
+    watchdog_status = (
+        watchdog_monitor.get_status()
+        if watchdog_monitor is not None
+        else {
+            "enabled": bool(settings.enable_telegram_reporter),
+            "telegram_configured": TelegramReporter().is_enabled(),
+            "active_incidents": [],
+            "recent_errors": 0,
+            "last_check_at": None,
+        }
+    )
+
     return {
         "status": status_str,
         "version": app.version,
@@ -307,6 +351,7 @@ async def health(request: Request):
         },
         "background_tasks": tasks_status,
         "cache": get_cache_stats(),
+        "watchdog": watchdog_status,
     }
 
 

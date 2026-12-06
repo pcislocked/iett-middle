@@ -3,6 +3,7 @@
 import re
 import sys
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -40,6 +41,40 @@ class Settings(BaseSettings):
 
     # data.ibb.gov.tr — IBB Open Data Portal API Key (passed via env IBB_DATA_API_KEY)
     ibb_data_api_key: str | None = None
+
+    # Self-monitoring Watchdog & strictly opt-in Telegram reporter (default OFF — zero telemetry)
+    enable_telegram_reporter: bool = False
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    telegram_message_thread_id: int | None = None
+    telegram_api_base: str = "https://api.telegram.org"
+    watchdog_interval_seconds: int = 60
+    watchdog_alert_cooldown_seconds: int = 900
+    watchdog_error_spike_threshold: int = 15
+    watchdog_error_window_seconds: int = 300
+    watchdog_fleet_stale_seconds: int = 1800
+    watchdog_startup_grace_seconds: int = 180
+    watchdog_attach_logs_on_critical: bool = True
+    watchdog_log_buffer_lines: int = 500
+
+    @field_validator("telegram_message_thread_id", mode="before")
+    @classmethod
+    def _empty_thread_id_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("telegram_api_base", mode="before")
+    @classmethod
+    def _validate_telegram_api_base(cls, value: object) -> object:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if not cleaned:
+                return "https://api.telegram.org"
+            if not cleaned.startswith(("https://", "http://")):
+                raise ValueError("telegram_api_base must start with https:// or http://")
+            return cleaned
+        return value
 
     log_level: str = "info"
     enable_outgoing_trace: bool = False
