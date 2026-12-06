@@ -5,6 +5,29 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [0.5.0] - 2026-12-06
+### Breaking & Behavioral Changes
+- **Arrivals Cache TTL & `?force=true` Cooldown (`#108`):** Raised default `CACHE_TTL_ARRIVALS` from `20`s to `30`s (without downward jitter on arrivals) and introduced `ARRIVALS_FORCE_REFRESH_COOLDOWN=10`s so repeated `?force=true` stop refreshes enforce a per-stop cooldown (`10`s default).
+- **Deprecated Unused `GET /v1/arac/fleet/{kapino}` Stub (`#111`):** Marked the unimplemented `501` endpoint `deprecated=True` and hid it from the OpenAPI schema (`include_in_schema=False`); clients should use `GET /v1/arac/fleet/{kapino}/detail`.
+- **Opt-In Telegram Watchdog Reporter (`#110`):** Added background health monitoring while keeping `ENABLE_TELEGRAM_REPORTER=false` by default (zero outbound network requests unless explicitly enabled with `TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID`).
+
+### Added
+- **Turkish-Normalized & Multi-Token Search (`BUG-05`, `#109`):** Added `app/utils/search_normalize.py` (`fold_turkish`, `compact_key`, `tokenize`, `turkish_upper`, `route_query_variants`, and 5-tier `score_match`) with in-memory ranked indexing for `/v1/routes/search` and `/v1/stops/search` plus SQLite `fold_compact` UDF fallback. *(Reported by [@laserbirdx](https://github.com/laserbirdx))*
+- **Self-Monitoring Health Watchdog & Redacted Telegram Alerts (`BUG-08`, `#110`):** Added `WatchdogMonitor`, `RingBufferLogHandler`, and `TelegramReporter` monitoring background task health, fleet freshness, and error bursts with cooldowns, recovery alerts, strict secret scrubbing (`[REDACTED]`), in-memory `.zip` diagnostic log bundles, and safe status metadata on `/health`.
+- **Per-Stop Cooldown & Force Cache Bypass (`BUG-01a`, `#108`):** Added `?force=true` support on `/v1/stops/{dcode}/arrivals` backed by `cache_force_refresh` (preserving stale fallback if upstream fails).
+
+### Fixed
+- **Coalesced Follower Cache Header & ReDoS Hardening (`#108`, `#109`):** Populated `X-IETT-Updated-At` accurately on coalesced follower requests in `cache_get_or_fetch`, and resolved CodeQL ReDoS alerts in search normalization helpers.
+
+### Documentation, Tooling & Dependencies
+- **Docs & OpenAPI Audit (`#111`):** Updated `README.md`, `AGENTS.md`, `PROXY_NOTICE.md`, `CHANGELOG.md`, `announcements.py` & `traffic.py` docstrings, and explicitly documented the `X-Arac-Session-Key` header on `/v1/arac/fleet/{kapino}/detail`.
+- **Dependencies:** `pyright >= 1.1.414` (`#100`), `ruff >= 0.17.3` (`#101`), `pytest >= 9.2.0` (`#102`), `actions/setup-python` `5 → 7` (`#104`), `actions/checkout` `4 → 7` (`#105`).
+
+### Acknowledgements
+- Special thanks to **[@laserbirdx](https://github.com/laserbirdx)** for reporting the Turkish/hyphen/space search normalization issue (`#109`).
+
+---
+
 ## [0.4.13] - 2026-11-26
 ### Fixed
 - SOAP vekil geri çekilme (backoff) taşma hatası (`OverflowError`) ve eşzamanlı hız sınırı yarış durumu giderildi
