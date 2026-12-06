@@ -17,9 +17,11 @@ from app.deps import (
     get_plate_by_kapino,
     get_session,
     get_stop_info_by_code,
+    has_stop_search_index,
     limiter,
     record_plate_mapping,
     record_stops_batch,
+    search_stops_in_memory,
 )
 from app.models.bus import Arrival
 from app.models.canonical import CanonicalArrival
@@ -30,6 +32,7 @@ from app.services.cache import SkipCache, cache_force_refresh, cache_get_or_fetc
 from app.services.iett_client import IettApiError, IettClient
 from app.services.ntcapi_client import NtcApiError
 from app.utils.http import call_optional_async
+from app.utils.search_normalize import compact_key, score_match, tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -60,13 +63,42 @@ async def search_stops(
     request: Request,
     q: str = Query(..., min_length=2, max_length=50),
 ):
-    """Search for stops by name.
+    """Search for stops by name or code with Turkish/space/hyphen normalization.
 
-    Returns a list of matching stops. Minimum query length is 2 characters.
+    Returns a relevance-ranked list of matching stops. Minimum query length is 2 characters.
     """
-    key = f"stops:search:{q.lower()}"
+    q_compact = compact_key(q)
+    if not q_compact:
+        return []
+    q_tokens = tokenize(q)
+    key = f"stops:search:{q_compact}:{'_'.join(q_tokens)}"
 
     async def _fetch():
+        # Primary when full stop catalogue is loaded in memory: fast local normalized search
+        # Return local matches directly (including []) — do not hit Mobiett on typos.
+        if has_stop_search_index():
+            local_matches = await asyncio.to_thread(search_stops_in_memory, q, 30)
+            out_local: list[dict[str, Any]] = []
+            for s in local_matches:
+                code = str(s["stop_code"]).strip()
+                info = get_stop_info_by_code(code) or {}
+                out_local.append(
+                    {
+                        "dcode": code,
+                        "name": s["stop_name"],
+                        "path": None,
+                        "direction": s.get("direction") or info.get("direction"),
+                        "district": s.get("district") or info.get("district"),
+                        "latitude": s.get("latitude")
+                        if s.get("latitude") is not None
+                        else info.get("latitude"),
+                        "longitude": s.get("longitude")
+                        if s.get("longitude") is not None
+                        else info.get("longitude"),
+                    }
+                )
+            return out_local
+
         client = IettClient(get_session())
         try:
             results = await client.search_stops(q)
@@ -103,13 +135,28 @@ async def search_stops(
             enriched.append(item_dict)
         if enriched:
             record_stops_batch(enriched)
-        return enriched
+        scored_up = [
+            (
+                score_match(
+                    q,
+                    item.get("dcode", ""),
+                    item.get("name", ""),
+                    q_compact=q_compact,
+                    q_tokens=q_tokens,
+                )
+                or (7, 999, item.get("dcode", ""), ""),
+                item,
+            )
+            for item in enriched
+        ]
+        scored_up.sort(key=lambda pair: pair[0])
+        return [item for _, item in scored_up]
 
     from app.deps import get_stop_index_updated_at
 
-    # If stop index has not yet completed initial load on startup,
+    # If full stop index has not yet completed initial load on startup,
     # skip 300s caching to prevent poisoning cache with un-enriched stops.
-    if get_stop_index_updated_at() is None:
+    if get_stop_index_updated_at() is None or not has_stop_search_index():
         return await _fetch()
 
     return await cache_get_or_fetch(

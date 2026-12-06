@@ -32,6 +32,7 @@ def clear_cache():
     stops_router._reset_arrivals_force_cooldown()
     vehicle_cache.clear_cache()
     deps.clear_fleet_store()
+    deps.clear_stop_store()
 
 
 # ---------------------------------------------------------------------------

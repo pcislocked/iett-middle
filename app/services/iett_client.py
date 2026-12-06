@@ -41,6 +41,7 @@ from app.services.iett_parser import (
     parse_stop_info_soap_json,
 )
 from app.utils.http import read_bounded_text
+from app.utils.search_normalize import turkish_upper
 
 _VALID_DCODE = re.compile(r"^\d{6}$")
 
@@ -403,7 +404,7 @@ class IettClient:
         """Stop search via Mobiett HTML."""
         if _is_test_mode() and (query == "676767" or query.upper() == "TEST"):
             return [StopSearchResult(dcode="676767", name="TEST DURAĞI")]
-        query = query.upper()
+        query = turkish_upper(query.strip())
         if not query.endswith("%"):
             query = query + "%"
 
@@ -518,9 +519,35 @@ class IettClient:
         )
         return parse_garages_xml(xml)
 
+    async def get_all_routes(self) -> list[RouteSearchResult]:
+        """Fetch full Istanbul route catalog (~850 routes) for normalized in-memory search."""
+        try:
+            res = await self.mobiett._post_service(
+                "mainGetLine_basic_search", {"HATYONETIM.HAT.HAT_KODU": "%"}
+            )
+        except Exception as exc:
+            raise IettApiError(f"Mobiett get_all_routes failed: {exc}") from exc
+
+        if not isinstance(res, list):
+            return []
+
+        seen: set[str] = set()
+        routes: list[RouteSearchResult] = []
+        for r in res:
+            if not isinstance(r, dict):
+                continue
+            code = str(r.get("HAT_HAT_KODU") or "").strip()
+            if not code or code in seen:
+                continue
+            seen.add(code)
+            routes.append(
+                RouteSearchResult(hat_kodu=code, name=str(r.get("HAT_HAT_ADI") or "").strip())
+            )
+        return routes
+
     async def search_routes(self, query: str) -> list[RouteSearchResult]:
         """Search routes by name or code. Returns hat_kodu + name."""
-        query = query.upper()
+        query = turkish_upper(query.strip())
         if not query.endswith("%"):
             query = query + "%"
 
