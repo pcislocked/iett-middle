@@ -43,7 +43,7 @@ To ensure zero operational impact on IBB infrastructure:
 * **Direct-First Priority:** Direct connections are probed periodically; proxy routing is immediately vacated the moment direct connectivity is healthy.
 * **Mandatory Spacing:** A mandatory minimum **2.0-second cooldown** is enforced between consecutive requests per proxy.
 * **Window Request Cap:** Maximum **45 requests per 2-minute rolling window** are allowed per residential proxy gateway.
-* **Aggressive In-Memory Caching:** Heavy TTL caching (15 seconds to 24 hours) shields upstream municipal servers from redundant queries.
+* **Aggressive In-Memory Caching:** Heavy TTL caching (5 seconds to 24 hours) shields upstream municipal servers from redundant queries.
 
 ### 4. Contact & Inquiries
 For operational inquiries, technical coordination, or traffic adjustments:

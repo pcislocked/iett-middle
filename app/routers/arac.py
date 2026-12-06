@@ -433,7 +433,9 @@ async def get_arac_bus_detail(
 
     Requires X-Arac-Session-Key header with JSON-encoded cookies.
     """
-    session_key_raw = x_arac_session_key or request.headers.get("X-Arac-Session-Key")
+    session_key_raw = (
+        x_arac_session_key if isinstance(x_arac_session_key, str) else None
+    ) or request.headers.get("X-Arac-Session-Key")
     if not session_key_raw:
         raise HTTPException(401, detail="Missing X-Arac-Session-Key header.")
 

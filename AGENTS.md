@@ -184,7 +184,7 @@ Run the full verification suite for every modified repository:
 Never guess or rely on hardcoded version numbers. Always inspect the live files first:
 - `git describe --tags --abbrev=0`
 - `iett-pwa/package.json` (`"version"`) & `iett-pwa/public/changelog.json`
-- `iett-middle/pyproject.toml` (`version`) & `iett-middle/app/config.py` (`app_version`)
+- `iett-middle/app/config.py` (`app_version`)
 - `iett-hacs/custom_components/iett/manifest.json` (`"version"`)
 
 ### 4.2 Tag & Release Format Rules

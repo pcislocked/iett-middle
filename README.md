@@ -1,6 +1,6 @@
 # iett-middle
 
-[![Tests](https://img.shields.io/badge/tests-499%20passed-brightgreen)](#testleri-çalıştırma)
+[![Tests](https://img.shields.io/badge/tests-502%20passed-brightgreen)](#-testleri-çalıştırma)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688?logo=fastapi)](https://fastapi.tiangolo.com/)
 [![Version](https://img.shields.io/badge/version-0.4.13-orange)](./CHANGELOG.md)
@@ -127,9 +127,10 @@ GET  /health                                   sürüm, çalışma süresi + ön
 ### 🧪 Testleri Çalıştırma
 
 ```bash
-..\.venv\Scripts\python.exe -m pytest              # Tüm backend testlerini çalıştır (499 green)
-..\.venv\Scripts\python.exe -m ruff check app tests # Linter denetimi
-..\.venv\Scripts\python.exe -m pyright             # Statik tip denetimi
+# Tek başına klonlanan repoda (.venv\Scripts\python.exe) veya workspace üst dizininde (..\.venv\Scripts\python.exe):
+pytest                                         # Tüm backend testlerini çalıştır (502 green)
+ruff check app tests                           # Linter denetimi
+pyright                                        # Statik tip denetimi
 ```
 
 ---
