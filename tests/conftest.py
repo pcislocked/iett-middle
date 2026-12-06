@@ -30,6 +30,7 @@ def clear_cache():
     _inflight.clear()
     vehicle_cache.clear_cache()
     deps.clear_fleet_store()
+    deps.clear_stop_store()
 
 
 # ---------------------------------------------------------------------------

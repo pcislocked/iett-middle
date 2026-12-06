@@ -534,12 +534,14 @@ class IettClient:
         seen: set[str] = set()
         routes: list[RouteSearchResult] = []
         for r in res:
-            code = (r.get("HAT_HAT_KODU") or "").strip()
+            if not isinstance(r, dict):
+                continue
+            code = str(r.get("HAT_HAT_KODU") or "").strip()
             if not code or code in seen:
                 continue
             seen.add(code)
             routes.append(
-                RouteSearchResult(hat_kodu=code, name=(r.get("HAT_HAT_ADI") or "").strip())
+                RouteSearchResult(hat_kodu=code, name=str(r.get("HAT_HAT_ADI") or "").strip())
             )
         return routes
 

@@ -23,7 +23,7 @@ from slowapi import Limiter
 
 from app.models.stop import NearbyStop
 from app.services.normalizers.plate import normalize_plate
-from app.utils.search_normalize import compact_key, score_match, tokenize
+from app.utils.search_normalize import compact_key, extract_search_keys, score_match, tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -467,24 +467,28 @@ _stop_index: list[dict[str, Any]] = []
 _stop_by_code: dict[str, dict[str, Any]] = {}  # stop_code → stop dict
 _stop_search_entries: dict[
     str, tuple[str, str, list[str]]
-] = {}  # stop_code → (c_code, c_full, tokens)
+] = {}  # stop_code → (c_code, c_name, tokens)
 _stop_index_updated_at: datetime | None = None
 _full_stop_catalog_loaded: bool = False
 
 
-def _index_stop_search_entry(code: str, stop_dict: dict[str, Any]) -> None:
+def _index_stop_search_entry(
+    code: str,
+    stop_dict: dict[str, Any],
+    target: dict[str, tuple[str, str, list[str]]] | None = None,
+) -> tuple[str, str, list[str]]:
     name = str(stop_dict.get("stop_name") or stop_dict.get("name") or "")
-    c_code = compact_key(code)
-    c_full = c_code + compact_key(name)
-    tokens = tokenize(code) + tokenize(name)
-    _stop_search_entries[code] = (c_code, c_full, tokens)
+    keys = extract_search_keys(code, name)
+    dest = _stop_search_entries if target is None else target
+    dest[code] = keys
+    return keys
 
 
 _R_EARTH = 6_371_000.0  # metres
 
 
 def update_stop_index(stops: list[NearbyStop]) -> None:
-    global _stop_index, _stop_by_code, _stop_index_updated_at, _full_stop_catalog_loaded  # noqa: PLW0603
+    global _stop_index, _stop_by_code, _stop_search_entries, _stop_index_updated_at, _full_stop_catalog_loaded  # noqa: PLW0603
     incoming = [s.model_dump() for s in stops]
     preserve_all = bool(_stop_index) or _stop_index_updated_at is not None
     new_by_code: dict[str, dict[str, Any]] = dict(_stop_by_code) if preserve_all else {}
@@ -503,10 +507,11 @@ def update_stop_index(stops: list[NearbyStop]) -> None:
                 new_by_code[code] = s
         else:
             new_by_code[code] = s
+    new_search_entries: dict[str, tuple[str, str, list[str]]] = {}
+    for code, entry in new_by_code.items():
+        _index_stop_search_entry(code, entry, target=new_search_entries)
     _stop_by_code = new_by_code
-    _stop_search_entries.clear()
-    for code, entry in _stop_by_code.items():
-        _index_stop_search_entry(code, entry)
+    _stop_search_entries = new_search_entries
     _stop_index = [
         entry
         for entry in _stop_by_code.values()
@@ -576,6 +581,7 @@ def record_stops_batch(items: list[dict[str, Any]], persist: bool = True) -> Non
             )
             if not existing.get("stop_name") and name:
                 existing["stop_name"] = name
+                _index_stop_search_entry(code, existing)
             elif not name and existing.get("stop_name"):
                 cleaned["stop_name"] = existing["stop_name"]
 
@@ -649,23 +655,24 @@ def has_stop_search_index() -> bool:
 
 def search_stops_in_memory(query: str, limit: int = 30) -> list[dict[str, Any]]:
     """Search the in-memory stop catalogue with Turkish/space/hyphen normalization."""
+    by_code = _stop_by_code
+    search_entries = _stop_search_entries
     q_compact = compact_key(query)
-    if not q_compact or not _stop_by_code:
+    if not q_compact or not by_code:
         return []
     q_tokens = tokenize(query)
     scored: list[tuple[tuple[int, int, str, str], dict[str, Any]]] = []
-    for code, entry in _stop_by_code.items():
-        indexed = _stop_search_entries.get(code)
+    for code, entry in list(by_code.items()):
+        indexed = search_entries.get(code)
         if indexed is None:
-            _index_stop_search_entry(code, entry)
-            indexed = _stop_search_entries[code]
-        c_code, c_full, htoks = indexed
+            indexed = extract_search_keys(code, str(entry.get("stop_name") or ""))
+        c_code, c_name, htoks = indexed
         rank = score_match(
             query,
             code,
             str(entry.get("stop_name") or ""),
             c_code=c_code,
-            c_full=c_full,
+            c_name=c_name,
             hay_tokens=htoks,
             q_compact=q_compact,
             q_tokens=q_tokens,

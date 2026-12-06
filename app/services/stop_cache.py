@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import settings
-from app.utils.search_normalize import compact_key, score_match, tokenize
+from app.utils.search_normalize import compact_key, score_match, tokenize, turkish_upper
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +27,7 @@ _conn_gen = 0
 def _tr_upper(s: str | None) -> str:
     if not s:
         return ""
-    return str(s).replace("i", "İ").replace("ı", "I").upper()
+    return turkish_upper(str(s))
 
 
 def _fold_compact(s: str | None) -> str:
@@ -42,8 +42,8 @@ def _open_stop_conn(target: str, *, uri: bool) -> sqlite3.Connection:
         check_same_thread=False,
     )
     conn.row_factory = sqlite3.Row
-    conn.create_function("tr_upper", 1, _tr_upper)
-    conn.create_function("fold_compact", 1, _fold_compact)
+    conn.create_function("tr_upper", 1, _tr_upper, deterministic=True)
+    conn.create_function("fold_compact", 1, _fold_compact, deterministic=True)
     conn.execute("PRAGMA busy_timeout = 30000;")
     return conn
 
@@ -405,16 +405,22 @@ def search_stops(query: str, limit: int = 20) -> list[dict[str, Any]]:
     q_tokens = tokenize(q)
     conn = get_db_connection()
 
-    token_clauses = " AND ".join(
-        "fold_compact(stop_code || ' ' || stop_name) LIKE ?" for _ in q_tokens
-    )
-    where_sql = f"fold_compact(stop_code || ' ' || stop_name) LIKE ? OR ({token_clauses})"
-    params: list[Any] = [f"%{q_compact}%", *[f"%{tok}%" for tok in q_tokens], max(limit * 4, 80)]
+    token_clauses = " AND ".join("(c_code LIKE ? OR c_name LIKE ?)" for _ in q_tokens)
+    where_sql = f"c_code LIKE ? OR c_name LIKE ? OR ({token_clauses})"
+    params: list[Any] = [f"%{q_compact}%", f"%{q_compact}%"]
+    for tok in q_tokens:
+        like_tok = f"%{tok}%"
+        params.extend([like_tok, like_tok])
     sql = f"""
+        WITH folded AS (
+            SELECT {_SELECT_COLS},
+                   fold_compact(stop_code) AS c_code,
+                   fold_compact(stop_name) AS c_name
+            FROM stop_cache
+        )
         SELECT {_SELECT_COLS}
-        FROM stop_cache
-        WHERE {where_sql}
-        LIMIT ?;
+        FROM folded
+        WHERE {where_sql};
     """
     if _is_memory:
         with _write_lock:

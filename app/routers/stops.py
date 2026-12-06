@@ -65,29 +65,29 @@ async def search_stops(
 
     async def _fetch():
         # Primary when full stop catalogue is loaded in memory: fast local normalized search
+        # Return local matches directly (including []) — do not hit Mobiett on typos.
         if has_stop_search_index():
-            local_matches = search_stops_in_memory(q, limit=30)
-            if local_matches:
-                out_local: list[dict[str, Any]] = []
-                for s in local_matches:
-                    code = str(s["stop_code"]).strip()
-                    info = get_stop_info_by_code(code) or {}
-                    out_local.append(
-                        {
-                            "dcode": code,
-                            "name": s["stop_name"],
-                            "path": None,
-                            "direction": s.get("direction") or info.get("direction"),
-                            "district": s.get("district") or info.get("district"),
-                            "latitude": s.get("latitude")
-                            if s.get("latitude") is not None
-                            else info.get("latitude"),
-                            "longitude": s.get("longitude")
-                            if s.get("longitude") is not None
-                            else info.get("longitude"),
-                        }
-                    )
-                return out_local
+            local_matches = await asyncio.to_thread(search_stops_in_memory, q, 30)
+            out_local: list[dict[str, Any]] = []
+            for s in local_matches:
+                code = str(s["stop_code"]).strip()
+                info = get_stop_info_by_code(code) or {}
+                out_local.append(
+                    {
+                        "dcode": code,
+                        "name": s["stop_name"],
+                        "path": None,
+                        "direction": s.get("direction") or info.get("direction"),
+                        "district": s.get("district") or info.get("district"),
+                        "latitude": s.get("latitude")
+                        if s.get("latitude") is not None
+                        else info.get("latitude"),
+                        "longitude": s.get("longitude")
+                        if s.get("longitude") is not None
+                        else info.get("longitude"),
+                    }
+                )
+            return out_local
 
         client = IettClient(get_session())
         try:
@@ -134,7 +134,7 @@ async def search_stops(
                     q_compact=q_compact,
                     q_tokens=q_tokens,
                 )
-                or (5, 999, item.get("dcode", ""), ""),
+                or (7, 999, item.get("dcode", ""), ""),
                 item,
             )
             for item in enriched
@@ -144,9 +144,9 @@ async def search_stops(
 
     from app.deps import get_stop_index_updated_at
 
-    # If stop index has not yet completed initial load on startup,
+    # If full stop index has not yet completed initial load on startup,
     # skip 300s caching to prevent poisoning cache with un-enriched stops.
-    if get_stop_index_updated_at() is None:
+    if get_stop_index_updated_at() is None or not has_stop_search_index():
         return await _fetch()
 
     return await cache_get_or_fetch(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
@@ -25,7 +26,14 @@ from app.services.iett_client import IettApiError, IettClient
 from app.services.mobiett_client import MobiettClient
 from app.services.ntcapi_client import NtcApiError
 from app.utils.http import call_optional_async
-from app.utils.search_normalize import compact_key, route_query_variants, score_match, tokenize
+from app.utils.search_normalize import (
+    compact_key,
+    extract_search_keys,
+    route_query_variants,
+    score_match,
+    tokenize,
+    turkish_upper,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -33,16 +41,39 @@ router = APIRouter()
 
 ROUTE_CODE_PATTERN = r"^[A-Za-z0-9ÇĞİÖŞÜçğıöşü_ -]+$"
 
+_CATALOG_FAIL_COOLDOWN_S = 60.0
+_catalog_fail_until: float = 0.0
+_catalog_index_source: list[dict[str, str]] | None = None
+_catalog_indexed: list[tuple[dict[str, str], str, str, list[str]]] = []
+
 
 def _normalize_hat_kodu(hat_kodu: str) -> str:
     """Normalize route code to uppercase preserving Turkish characters."""
-    return hat_kodu.strip().replace("i", "İ").replace("ı", "I").upper()
+    return turkish_upper(hat_kodu.strip())
+
+
+def _get_indexed_catalog(
+    catalog: list[dict[str, str]],
+) -> list[tuple[dict[str, str], str, str, list[str]]]:
+    """Return pre-computed search keys for the current cached catalog object."""
+    global _catalog_index_source, _catalog_indexed  # noqa: PLW0603
+    if catalog is not _catalog_index_source:
+        _catalog_indexed = [
+            (item, *extract_search_keys(item.get("hat_kodu", ""), item.get("name", "")))
+            for item in catalog
+        ]
+        _catalog_index_source = catalog
+    return _catalog_indexed
 
 
 async def _get_route_catalog(client: IettClient) -> list[dict[str, str]]:
     """Return cached full route catalog (~850 routes), or empty list if unavailable."""
+    global _catalog_fail_until  # noqa: PLW0603
     get_all = getattr(client, "get_all_routes", None)
     if not asyncio.iscoroutinefunction(get_all):
+        return []
+    now = time.monotonic()
+    if now < _catalog_fail_until:
         return []
 
     async def _fetch_catalog() -> list[dict[str, str]]:
@@ -59,8 +90,13 @@ async def _get_route_catalog(client: IettClient) -> list[dict[str, str]]:
             stale_ttl=604800,
             jitter=False,
         )
-        return catalog if isinstance(catalog, list) else []
+        if isinstance(catalog, list) and catalog:
+            _catalog_fail_until = 0.0
+            return catalog
+        _catalog_fail_until = time.monotonic() + _CATALOG_FAIL_COOLDOWN_S
+        return []
     except Exception as exc:
+        _catalog_fail_until = time.monotonic() + _CATALOG_FAIL_COOLDOWN_S
         logger.warning("Failed to fetch route catalog for normalized search: %s", exc)
         return []
 
@@ -89,11 +125,14 @@ async def search_routes(
         catalog = await _get_route_catalog(client)
         if catalog:
             scored: list[tuple[tuple[int, int, str, str], dict[str, str]]] = []
-            for item in catalog:
+            for item, c_code, c_name, htoks in _get_indexed_catalog(catalog):
                 rank = score_match(
                     q,
                     item.get("hat_kodu", ""),
                     item.get("name", ""),
+                    c_code=c_code,
+                    c_name=c_name,
+                    hay_tokens=htoks,
                     q_compact=q_compact,
                     q_tokens=q_tokens,
                 )
@@ -131,7 +170,7 @@ async def search_routes(
                 q_tokens=q_tokens,
             )
             scored_fb.append(
-                (rank if rank is not None else (5, 999, item.get("hat_kodu", ""), ""), item)
+                (rank if rank is not None else (7, 999, item.get("hat_kodu", ""), ""), item)
             )
         scored_fb.sort(key=lambda pair: pair[0])
         return [item for _, item in scored_fb[:50]]
