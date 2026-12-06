@@ -16,7 +16,8 @@ class Settings(BaseSettings):
     osrm_base: str = "https://router.project-osrm.org"
 
     cache_ttl_fleet: int = 30
-    cache_ttl_arrivals: int = 20
+    cache_ttl_arrivals: int = 30
+    arrivals_force_refresh_cooldown: int = 10
     cache_ttl_stops: int = 86400
     cache_ttl_schedule: int = 3600
     cache_ttl_announcements: int = 300
