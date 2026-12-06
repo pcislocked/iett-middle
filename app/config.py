@@ -40,6 +40,21 @@ class Settings(BaseSettings):
     # data.ibb.gov.tr — IBB Open Data Portal API Key (passed via env IBB_DATA_API_KEY)
     ibb_data_api_key: str | None = None
 
+    # Self-monitoring Watchdog & strictly opt-in Telegram reporter (default OFF — zero telemetry)
+    enable_telegram_reporter: bool = False
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    telegram_message_thread_id: int | None = None
+    telegram_api_base: str = "https://api.telegram.org"
+    watchdog_interval_seconds: int = 60
+    watchdog_alert_cooldown_seconds: int = 900
+    watchdog_error_spike_threshold: int = 15
+    watchdog_error_window_seconds: int = 300
+    watchdog_fleet_stale_seconds: int = 1800
+    watchdog_startup_grace_seconds: int = 180
+    watchdog_attach_logs_on_critical: bool = True
+    watchdog_log_buffer_lines: int = 500
+
     log_level: str = "info"
     enable_outgoing_trace: bool = False
     port: int = 8000
