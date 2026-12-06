@@ -1790,6 +1790,28 @@ class TestAracFleet:
         resp = client.get("/v1/arac/fleet/C-1753/detail")
         assert resp.status_code == 401
 
+    def test_arac_bus_detail_empty_session_header_returns_401(self, client: TestClient) -> None:
+        resp = client.get("/v1/arac/fleet/C-1753/detail", headers={"X-Arac-Session-Key": ""})
+        assert resp.status_code == 401
+
+    def test_arac_bus_detail_openapi_exposes_optional_session_header(
+        self, client: TestClient
+    ) -> None:
+        schema = client.get("/openapi.json").json()
+        params = schema["paths"]["/v1/arac/fleet/{kapino}/detail"]["get"]["parameters"]
+        header_params = [
+            p for p in params if p.get("in") == "header" and p.get("name") == "X-Arac-Session-Key"
+        ]
+        assert len(header_params) == 1
+        assert header_params[0]["required"] is False
+
+    def test_arac_bus_stub_hidden_from_openapi_and_returns_501(self, client: TestClient) -> None:
+        schema = client.get("/openapi.json").json()
+        assert "/v1/arac/fleet/{kapino}" not in schema["paths"]
+        resp = client.get("/v1/arac/fleet/C-1753")
+        assert resp.status_code == 501
+        assert "/v1/arac/fleet/{kapino}/detail" in resp.json()["detail"]
+
     def test_400_when_session_key_invalid_json(self, client: TestClient) -> None:
         resp = client.get(
             "/v1/arac/fleet/C-1753/detail",

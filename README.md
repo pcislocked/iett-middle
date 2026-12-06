@@ -1,12 +1,12 @@
 # iett-middle
 
-[![Tests](https://img.shields.io/badge/tests-454%20passed-brightgreen)](#testleri-çalıştırma)
+[![Tests](https://img.shields.io/badge/tests-502%20passed-brightgreen)](#-testleri-çalıştırma)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688?logo=fastapi)](https://fastapi.tiangolo.com/)
 [![Version](https://img.shields.io/badge/version-0.4.13-orange)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-CC%20BY%204.0-blue)](https://data.ibb.gov.tr/license)
 
-[🇹🇷 Türkçe (Turkish)](#türkçe) | [🇬🇧 English](#english)
+[🇹🇷 Türkçe (Turkish)](#-türkçe) | [🇬🇧 English](#-english)
 
 ---
 
@@ -27,7 +27,7 @@
 
 - **🔀 Tek İstekte Çoklu Veri Konsolidasyonu (API Data Aggregator):**
   İETT SOAP servisleri, Mobiett JSON altyapısı ve `arac.iett.gov.tr` şifreli API'lerindeki parçalı verileri arka planda harmanlayarak ön yüze **tek bir HTTP yanıtında** (ör: `/v1/fleet/{kapino}/detail` ile anlık konum, hat bilgisi, sıralı durak listesi ve araç teknik donanımı) sunar. Mobil cihazların ardışık onlarca ağ isteği yapmasını (N+1 problemi) ve hücresel veri gecikmelerini engeller.
-- **⚡ Akıllı Bellek İçi TTL Önbellekleme (In-Memory Cache):** Filo (~7k araç: 15s), Durak Varışları (20s), Sefer Saatleri (1sa), Duyurular (5dk), Resmi Duyurular (1sa + 24sa stale) ve Garajlar (24sa) için optimize edilmiş TTL önbellekleme.
+- **⚡ Akıllı Bellek İçi TTL Önbellekleme (In-Memory Cache):** Filo (~7k araç: 30s), Durak Varışları (20s), Hat Otobüsleri (5s), Sefer Saatleri (1sa), Duyurular (5dk), Resmi Duyurular (1sa + 24sa stale) ve Garajlar (24sa) için optimize edilmiş TTL önbellekleme.
 - **🔄 Otomatik Mobiett & SOAP Fallback (Failover):** İBB açık verilerindeki SOAP kısıtlamalarını ve veri karartmalarını aşmak için arka planda Mobiett JSON servisleri, SOAP XML ve BeautifulSoup HTML kazıma altyapıları arasında otomatik veri birleştirme ve kesintisiz geçiş.
 - **🔒 ARAÇ Oturum & Otomatik Captcha Çözücü (`arac.iett.gov.tr`):** Dahili `ddddocr` OCR modeli ile otomatik captcha yanıtı üretme, istemci bazlı izole oturum yönetimi (`X-Arac-Session-Key`), manuel captcha doğrulaması ve `server_time` / `cached` zaman damgası metaverisi.
 - **📍 Canlı & Bellek İçi Yakın Durak İndeksi (Haversine & NTCAPI Failover):** NTCAPI `mainGetBusStopNearby` canlı servisi ve sunucu başlangıcında yüklenen bellek içi Haversine mekansal indeksi sayesinde kullanıcının koordinatına en yakın durakları milisaniyeler içinde hesaplama (`GET /v1/stops/nearby`).
@@ -69,8 +69,12 @@ uvicorn app.main:app --reload --port 8000
 | `NTCAPI_CLIENT_SECRET` | `JERLUJg...` | Mobiett OAuth2 Client Secret |
 | `STOP_CACHE_PATH` | `data/stops.db` | Kalıcı SQLite durak önbellek dosyası |
 | `VEHICLE_CACHE_PATH` | `data/vehicles.db` | Kalıcı SQLite araç/plaka önbellek dosyası |
-| `CACHE_TTL_FLEET` | `15` | Filo önbellek süresi (saniye) |
-| `CACHE_TTL_ARRIVALS` | `20` | Varış süreleri önbellek süresi |
+| `CACHE_TTL_FLEET` | `30` | Filo önbellek süresi (saniye) |
+| `CACHE_TTL_ARRIVALS` | `20` | Varış süreleri önbellek süresi (saniye) |
+| `CACHE_STALE_TTL` | `60` | Stale önbellek geçerlilik süresi (saniye) |
+| `FLEET_POLL_INTERVAL` | `30` | Arka plan filo yenileme aralığı (saniye) |
+| `SOAP_PROXY_URLS` | *(boş)* | Virgüle ayrılmış yedek HTTP proxy havuzu |
+| `IBB_DATA_API_KEY` | *(boş)* | Opsiyonel İBB Açık Veri CKAN API anahtarı |
 | `ENABLE_OUTGOING_TRACE` | `false` | Ayrıntılı giden istek izleme logları |
 | `PORT` | `8000` | Dinleme portu |
 
@@ -79,16 +83,17 @@ uvicorn app.main:app --reload --port 8000
 ### 📡 Temel API Uç Noktaları
 
 ```
-GET  /v1/fleet                                 tüm aktif otobüsler (~7k kayıt, 15s önbellek)
+GET  /v1/fleet                                 tüm aktif otobüsler (~7k kayıt, 30s önbellek)
 GET  /v1/fleet/meta                            hafif filo durumu: otobüs sayısı + son güncelleme zamanı
 POST /v1/fleet/refresh                        filo verilerini anında yeniden çekmeyi tetikle
 GET  /v1/fleet/{kapino}                        kapı numarasına göre tek otobüsün konumu ve izi
 GET  /v1/fleet/{kapino}/detail                 kapı numarasına göre tek otobüs, çözümlenmiş hat kodu ve durak listesi
 
-POST /v1/arac/session/captcha                 captcha doğrulama görseli ve önerilen OCR yanıtı al
-POST /v1/arac/session/create                  captcha cevabından ARAÇ oturumu oluştur
-GET  /v1/arac/fleet/{kapino}/auto-detail      otomatik OCR captcha ile ARAÇ araç profili ve görevleri (30s önbellek)
-GET  /v1/arac/fleet/{kapino}/detail           ARAÇ otobüs detayları, görevleri ve özellikleri (oturum başlıkları gerektirir)
+GET  /v1/arac/suggest?q={q}                    plaka veya kapı numarasına göre otomatik tamamlama önerileri
+GET|POST /v1/arac/session/captcha              captcha doğrulama görseli ve önerilen OCR yanıtı al
+POST /v1/arac/session/create                   captcha cevabından ARAÇ oturumu oluştur
+GET  /v1/arac/fleet/{kapino}/auto-detail       otomatik OCR captcha ile ARAÇ araç profili ve görevleri (30s önbellek)
+GET  /v1/arac/fleet/{kapino}/detail            ARAÇ otobüs detayları, görevleri ve özellikleri (oturum başlıkları gerektirir)
 
 GET  /v1/stops/search?q={name}                 durak arama
 GET  /v1/stops/nearby?lat={lat}&lon={lon}      yakındaki duraklar (konum araması, limit 5-1000)
@@ -101,15 +106,19 @@ GET  /v1/stops/{dcode}/announcements           durak bazlı ve hattan gelen akti
 
 GET  /v1/routes/search?q={name}                hat arama (örn: 14M)
 GET  /v1/routes/{hat_kodu}                     hat varyant ve yön metaverileri
-GET  /v1/routes/{hat_kodu}/buses               bir hattaki otobüslerin canlı GPS konumları (15s önbellek)
+GET  /v1/routes/{hat_kodu}/info                hat resmi uzunluk/süre/tarife bilgisi (24sa önbellek)
+GET  /v1/routes/{hat_kodu}/buses               bir hattaki otobüslerin canlı GPS konumları (5s önbellek)
 GET  /v1/routes/{hat_kodu}/stops               koordinatlarla birlikte sıralı durak listesi
 GET  /v1/routes/{hat_kodu}/schedule            planlanan kalkış saatleri (1sa önbellek)
 GET  /v1/routes/{hat_kodu}/announcements       aktif aksama duyuruları
+GET  /v1/routes/announcements/batch?routes=... birden fazla hat için toplu duyuru sorgusu
 
 GET  /v1/announcements/global                  önbelleğe alınmış genel sistem duyuruları
-GET  /v1/announcements/official?page={n}       iett.istanbul resmi kurumsal duyuruları (1sa önbellek, 24sa stale)
+GET  /v1/announcements/official?page={n}       iett.istanbul/tr/Announcement resmi duyuruları (1sa önbellek, 24sa stale)
 GET  /v1/garages                               tüm İETT otobüs garaj konumları (24sa önbellek)
 GET  /v1/traffic/index                         şehir geneli trafik yoğunluk % indeksi (30s önbellek)
+GET  /v1/traffic/segments                      yol segment bazlı canlı hız ve yoğunluk verileri (30s önbellek)
+GET  /v1/time                                  TÜBİTAK NTP senkronlu sunucu saati
 GET  /health                                   sürüm, çalışma süresi + önbellek istatistikleri
 ```
 
@@ -118,8 +127,9 @@ GET  /health                                   sürüm, çalışma süresi + ön
 ### 🧪 Testleri Çalıştırma
 
 ```bash
-pytest                                         # Tüm backend testlerini çalıştır (454/454 green)
-ruff check                                     # Linter denetimi
+# Tek başına klonlanan repoda (.venv\Scripts\python.exe) veya workspace üst dizininde (..\.venv\Scripts\python.exe):
+pytest                                         # Tüm backend testlerini çalıştır (502 green)
+ruff check app tests                           # Linter denetimi
 pyright                                        # Statik tip denetimi
 ```
 
@@ -163,7 +173,7 @@ Backend component of a three-repository stack:
 
 - **🔀 Unified Data Aggregation (API Aggregator):**
   Harmonizes fragmented data from IETT SOAP services, Mobiett JSON endpoints, and `arac.iett.gov.tr` APIs into a **single HTTP payload** (e.g. `/v1/fleet/{kapino}/detail` combining live position, resolved route, ordered stop list, and vehicle specs). Completely eliminates mobile N+1 request waterfalls and network latency.
-- **⚡ Smart In-Memory TTL Caching:** Optimized per-endpoint TTL caching (Fleet ~7k buses: 15s, ETAs: 20s, Timetables: 1h, Announcements: 5m, Garages: 24h).
+- **⚡ Smart In-Memory TTL Caching:** Optimized per-endpoint TTL caching (Fleet ~7k buses: 30s, ETAs: 20s, Route Buses: 5s, Timetables: 1h, Announcements: 5m, Official Notices: 1h + 24h stale, Garages: 24h).
 - **🔄 Automatic Mobiett & SOAP Failover:** Merges Mobiett JSON endpoints, SOAP XML APIs, and BeautifulSoup HTML parsers in real-time to bypass municipal public API restrictions.
 - **🔒 ARAC Session & Captcha Engine (`arac.iett.gov.tr`):** Built-in `ddddocr` OCR engine for automated captcha solving, client-isolated session authentication (`X-Arac-Session-Key`), and manual captcha verification endpoints.
 - **📍 Live & In-Memory Spatial Nearby Stop Index (Haversine & NTCAPI Failover):** Live NTCAPI `mainGetBusStopNearby` lookup with sub-millisecond in-memory Haversine distance calculations and graceful fallback (`GET /v1/stops/nearby`).
@@ -186,9 +196,35 @@ pip install -r requirements-dev.txt
 uvicorn app.main:app --reload --port 8000
 ```
 
-- **Swagger UI API Docs:** [https://iettapi.pcislocked.net/docs](https://iettapi.pcislocked.net/docs)
-- **ReDoc Docs:** [https://iettapi.pcislocked.net/redoc](https://iettapi.pcislocked.net/redoc)
-- **Health Metrics:** [https://iettapi.pcislocked.net/health](https://iettapi.pcislocked.net/health)
+- **Swagger UI API Docs:** [http://localhost:8000/docs](http://localhost:8000/docs) (live: [https://iettapi.pcislocked.net/docs](https://iettapi.pcislocked.net/docs))
+- **ReDoc Docs:** [http://localhost:8000/redoc](http://localhost:8000/redoc)
+- **Health Metrics:** [http://localhost:8000/health](http://localhost:8000/health)
+
+---
+
+### ⚙️ Configuration (`.env`)
+
+Copy `.env.example` to `.env` and adjust as needed (`CACHE_TTL_FLEET=30`, `CACHE_TTL_ARRIVALS=20`, `STOP_CACHE_PATH=data/stops.db`, `VEHICLE_CACHE_PATH=data/vehicles.db`, optional `SOAP_PROXY_URLS`, `IBB_DATA_API_KEY`, `PORT=8000`).
+
+---
+
+### 🧪 Running Tests & Checks
+
+```bash
+pytest
+ruff check app tests
+pyright
+```
+
+---
+
+### 📦 Docker (Production)
+
+```bash
+docker compose build middle
+docker compose up -d middle
+docker compose logs -f middle
+```
 
 ---
 

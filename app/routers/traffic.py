@@ -74,4 +74,5 @@ async def get_traffic_segments() -> list[dict[str, Any]]:
 @router.get("/segments", response_model=list[TrafficSegment])
 @limiter.limit("30/minute")
 async def get_traffic_segments_endpoint(request: Request) -> list[dict[str, Any]]:
+    """Get live traffic speeds and congestion levels for all Istanbul road segments (30s TTL)."""
     return await get_traffic_segments()
