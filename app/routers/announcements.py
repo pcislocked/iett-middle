@@ -35,7 +35,7 @@ async def get_official_announcements(
     page: int = Query(0, ge=0, le=100, description="Page number (0-indexed)"),
     session=Depends(get_session),
 ) -> OfficialAnnouncementsResponse:
-    """Get official announcements published on iett.istanbul/announcement/Index.
+    """Get official announcements published on iett.istanbul/tr/Announcement.
 
     Cached for 1 hour (3600s) with 24-hour (86400s) stale fallback resilience.
     """

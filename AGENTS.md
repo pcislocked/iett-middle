@@ -54,7 +54,6 @@ This document is the permanent operational constitution for any AI agent working
      If the user writes `"onaylıyorum"`, `"evet"`, `"merge et"`, `"sürüm çık"`, `"hadi çık release"`, or `"tmm. sürüm çık bugünlük işimiz bitsin"` without providing the current valid timestamp:
      - You MUST **REFUSE** to execute the action and reply:
        > `"Bu kritik işlemi gerçekleştirebilmem için güncel tarih ve saat ile 'onaylıyorum, dd/mm/yyyy hh:mm' formatında onay vermeniz gerekiyor."`
-       > `"Bu kritik işlemi gerçekleştirebilmem için güncel tarih ve saat ile 'onaylıyorum, dd/mm/yyyy hh:mm' formatında onay vermeniz gerekiyor."`
 5. **No Autonomous Panic Actions / Rollbacks:**
    - If you realize an unapproved git action or mistake occurred, you are strictly forbidden from attempting autonomous rollbacks, `git reset --hard`, force pushes (`git push --force`), or branch deletions on your own initiative.
    - Stop immediately, freeze all modifications, report the exact state honestly to the user, and wait for explicit instructions.
@@ -143,26 +142,28 @@ Before reporting that work is complete or asking for merge approval, you MUST co
 Run the full verification suite for every modified repository:
 
 - **`iett-middle`:**
-  ```bash
-  python -m ruff check app tests
-  python -m pytest --cov=app --cov-report=term-missing
+  ```powershell
+  ..\.venv\Scripts\python.exe -m ruff check app tests
+  ..\.venv\Scripts\python.exe -m pyright
+  ..\.venv\Scripts\python.exe -m pytest --cov=app --cov-report=term-missing
   ```
 - **`iett-pwa`:**
-  ```bash
+  ```powershell
   npm run typecheck
+  npm run lint
   npm test
   npm run build
   ```
   *(Note: Always run `npm run build` in addition to `npm test` because Vite/Rollup production bundling catches minification, temporal-dead-zone, and import issues that dev mode misses.)*
 - **`iett-hacs`:**
-  ```bash
-  python -m ruff check .
-  python -m pytest --cov=custom_components.iett --cov-report=term-missing
+  ```powershell
+  ..\.venv\Scripts\python.exe -m ruff check .
+  ..\.venv\Scripts\python.exe -m pytest --cov=custom_components.iett --cov-report=term-missing
   node --check custom_components/iett/frontend/iett-card.js
   ```
 
 ### Step 2: Independent Subagent Peer Review
-- Spawn an isolated **Reviewer Subagent** and instruct it to audit the full git diff (`git diff master...HEAD`) strictly following the 9-section template in the review prompt.
+- Spawn an isolated **Reviewer Subagent** and instruct it to audit the full git diff (`git diff master...HEAD`) strictly following the 9-section template in `aidocs/reviewer prompt.user.txt`.
 - If the Reviewer Subagent returns `REQUEST_CHANGES` or identifies any `CRITICAL`, `HIGH`, or `MEDIUM` issues, fix them immediately, re-run Step 1 tests, and re-verify with the reviewer in a loop until the verdict is **`APPROVE`**.
 
 ### Step 3: Push Branch & Open/Update Pull Request
@@ -182,8 +183,8 @@ Run the full verification suite for every modified repository:
 ### 4.1 Discovering the Current Version
 Never guess or rely on hardcoded version numbers. Always inspect the live files first:
 - `git describe --tags --abbrev=0`
-- `iett-pwa/package.json` (`"version"`)
-- `iett-middle/app/config.py` (`app_version`)
+- `iett-pwa/package.json` (`"version"`) & `iett-pwa/public/changelog.json`
+- `iett-middle/pyproject.toml` (`version`) & `iett-middle/app/config.py` (`app_version`)
 - `iett-hacs/custom_components/iett/manifest.json` (`"version"`)
 
 ### 4.2 Tag & Release Format Rules
@@ -193,7 +194,7 @@ GitHub Actions Docker build workflows (`docker.yml`) are configured to trigger *
 
 ### 4.3 Step-by-Step Release Execution (After Approval)
 1. **Merge Approved PR:** Merge the approved PR into `master` (`gh pr merge --merge` or `--squash` as appropriate) and pull `master` locally (`git checkout master && git pull origin master`).
-2. **Bump Version Files:** Update the version strings across the target repository's manifest files (and README version badges if applicable, using native file editing tools).
+2. **Bump Version Files & Update Changelog:** Update the version strings across the target repository's manifest files (and README version badges if applicable, using native file editing tools). For `iett-pwa`, also prepend the release entry into `public/changelog.json`.
 3. **Commit & Tag:**
    ```bash
    git add <updated-version-files>

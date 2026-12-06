@@ -12,7 +12,7 @@ from typing import Any, cast
 
 import aiohttp
 from cachetools import TTLCache
-from fastapi import APIRouter, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Header, HTTPException, Path, Query, Request
 
 from app.deps import limiter
 from app.models.arac import (
@@ -427,12 +427,13 @@ async def get_arac_bus_auto_detail(
 async def get_arac_bus_detail(
     request: Request,
     kapino: str = Path(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,39}$"),
+    x_arac_session_key: str | None = Header(default=None, alias="X-Arac-Session-Key"),
 ) -> dict[str, Any]:
     """Get vehicle profile + missions in a single call.
 
     Requires X-Arac-Session-Key header with JSON-encoded cookies.
     """
-    session_key_raw = request.headers.get("X-Arac-Session-Key")
+    session_key_raw = x_arac_session_key or request.headers.get("X-Arac-Session-Key")
     if not session_key_raw:
         raise HTTPException(401, detail="Missing X-Arac-Session-Key header.")
 
@@ -494,12 +495,12 @@ async def get_arac_bus_detail(
     }
 
 
-@router.get("/fleet/{kapino}", response_model=BusPosition)
+@router.get("/fleet/{kapino}", response_model=BusPosition, deprecated=True, include_in_schema=False)
 @limiter.limit("60/minute")
 async def get_arac_bus(
     request: Request,
     kapino: str = Path(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,39}$"),
     x_arac_session_key: str | None = None,
 ) -> BusPosition:
-    """Get vehicle profile from ARAC API using stored session cookies."""
-    raise HTTPException(501, detail="Use /fleet/{kapino}/detail instead")
+    """Deprecated stub. Use /v1/arac/fleet/{kapino}/detail instead."""
+    raise HTTPException(501, detail="Use /v1/arac/fleet/{kapino}/detail instead")

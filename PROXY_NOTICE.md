@@ -1,12 +1,12 @@
 # IETT Upstream Proxy Notice / Proxy Trafiği Bilgilendirmesi
 
-[🇹🇷 Türkçe](#türkçe) | [🇬🇧 English](#english)
+[🇹🇷 Türkçe](#-türkçe) | [🇬🇧 English](#-english)
 
 ---
 
 ## 🇹🇷 Türkçe
 
-Bu bilgilendirme metni, İBB / İETT sunucularına (`api.ibb.gov.tr`) `iett-middle` servisinden veya yetkili proxy ağ geçitlerinden yönlendirilen ağ istekleri (`User-Agent: iett-middle/... (via proxy)`) için hazırlanmıştır.
+Bu bilgilendirme metni, İBB / İETT sunucularına (`api.ibb.gov.tr`) `iett-middle` servisinden veya yetkili proxy ağ geçitlerinden yönlendirilen ağ istekleri (`User-Agent: iett-middle/... (via proxy; +https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md)`) için hazırlanmıştır.
 
 ### 1. Bu İstekler Nedir?
 `iett-middle`, İstanbul Büyükşehir Belediyesi'nin [Açık Veri Portalı](https://data.ibb.gov.tr/) lisansı (CC-BY 4.0) kapsamında geliştirilen açık kaynaklı, kar amacı gütmeyen sivil bir toplu taşıma API proxy'si ve önbellekleme servisidir. [İETT PWA](https://github.com/pcislocked/iett-pwa) ve [Home Assistant](https://github.com/pcislocked/iett-hacs) kullanıcılarına anlık otobüs ve hat bilgilerini optimize ederek ulaştırır.
@@ -19,7 +19,7 @@ Bulut veri merkezlerinden (örn. Avrupa sunucuları) belediye SOAP servislerine 
 * **Doğrudan Hat Önceliği:** Doğrudan bağlantı düzenli aralıklarla test edilir; doğrudan erişim mümkün olduğu anda proxy kullanımı derhal durdurulur.
 * **Sıkı Aralık Kısıtı:** Proxy başına yapılan ardışık istekler arasında **en az 2 saniye** zorunlu bekleme uygulanır.
 * **Pencere İstek Tavanı:** Her bir proxy ağ geçidi üzerinden 2 dakikada **en fazla 45 istek** gönderilir; kota dolduğunda istekler kuyruğa alınmaz, reddedilir.
-* **Agresif Önbellekleme:** Tüm filo, durak ve varış verileri bellek içinde 15 saniyeden 24 saate kadar önbelleğe alınarak İBB sunucularına gereksiz mükerrer yük binmesi engellenir.
+* **Agresif Önbellekleme:** Tüm filo, durak ve varış verileri bellek içinde 5 saniyeden 24 saate kadar önbelleğe alınarak İBB sunucularına gereksiz mükerrer yük binmesi engellenir.
 
 ### 4. İletişim & Koordinasyon
 Trafik akışımızla ilgili herhangi bir teknik öneri, soru veya düzenleme talebiniz için lütfen GitHub üzerinden bizimle iletişime geçin:
@@ -30,7 +30,7 @@ Trafik akışımızla ilgili herhangi bir teknik öneri, soru veya düzenleme ta
 
 ## 🇬🇧 English
 
-This notice clarifies incoming requests directed to IBB / IETT servers (`api.ibb.gov.tr`) originating from `iett-middle` or its authorized proxy relays (`User-Agent: iett-middle/... (via proxy)`).
+This notice clarifies incoming requests directed to IBB / IETT servers (`api.ibb.gov.tr`) originating from `iett-middle` or its authorized proxy relays (`User-Agent: iett-middle/... (via proxy; +https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md)`).
 
 ### 1. What is this service?
 `iett-middle` is an open-source, non-commercial public transit API cache and proxy service developed under the Istanbul Metropolitan Municipality [Open Data License](https://data.ibb.gov.tr/license) (CC-BY 4.0). It powers the open-source [IETT PWA](https://github.com/pcislocked/iett-pwa) and [Home Assistant](https://github.com/pcislocked/iett-hacs) integrations for Istanbul commuters.
