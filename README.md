@@ -1,3 +1,6 @@
+﻿> **⚠️ API & Erişim Politikası:**
+> Kötüye kullanım ve İETT ile olan trafiğin olumsuz etkilenmesi sebebiyle ekiplerle yapılan görüşmeler sonucunda; an itibarıyla iett-pwa uç noktalarına otomatik botlar yoluyla geldiği ve kötü niyetli olduğu değerlendirilen istekler önceden uyarı olmaksızın engellenecektir. Hayır hizmeti yapıyoruz, bokunu çıkarmayın. Normal tarayıcı kullanımı etkilenmeyecektir. Kendi projeniz için iett-middle'ı makul limitler içinde kullanabilir veya self-host edebilirsiniz.
+
 # iett-middle
 
 [![Tests](https://img.shields.io/badge/tests-502%20passed-brightgreen)](#-testleri-çalıştırma)
@@ -233,3 +236,4 @@ docker compose logs -f middle
 Under the [IBB Open Data License](https://data.ibb.gov.tr/license):
 > **Contains public sector information licensed under CC BY 4.0.**  
 Full Data & Privacy Policy: [https://pcislocked.net/kvkk/#iett-pwa](https://pcislocked.net/kvkk/#iett-pwa)
+
