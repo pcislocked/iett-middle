@@ -6,8 +6,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ---
 
 ## [0.5.0.4] - 2026-12-20
-### Fixed
+### Added & Fixed
 - **MCP Protocol Version Negotiation (`2025-11-25` Google Gemini Compatibility):** Expanded Streamable HTTP `/mcp` support to revisions `2025-11-25`, `2025-06-18`, and `2025-03-26`, echoing negotiated versions in both `initialize` results and `MCP-Protocol-Version` response headers and gracefully negotiating newer client revisions on `initialize` instead of returning HTTP `400`.
+- **MCP Branding, Icons & Read-Only Tool Metadata (`2025-11-25`):** Added `serverInfo` display identity (`title: "İETT Canlı Otobüs"`, `description`, `websiteUrl`, `icons`), served same-origin Sarı Hat brand icons on `/icon.png`, `/icon.svg`, and `/favicon.ico` (with `deploy/api-proxy/nginx.conf` pass-through), and added Turkish display `title` + `readOnlyHint` annotations to all 8 MCP tools.
 
 ---
 

@@ -55,7 +55,7 @@ To allow international AI assistants to reach `/mcp` and discovery docs without 
    - Exempt **only** requests where `http.host eq "iettapi.pcislocked.net"` AND one of the following matches:
      - `http.request.uri.path eq "/mcp"` and `http.request.method eq "POST"` and `http.request.headers["content-type"][0] contains "application/json"`
      - `http.request.uri.path eq "/mcp"` and `http.request.method in {"GET" "OPTIONS"}`
-     - `http.request.uri.path in {"/" "/llms.txt" "/v1/policy"}` and `http.request.method in {"GET" "HEAD"}`
+     - `http.request.uri.path in {"/" "/llms.txt" "/v1/policy" "/icon.png" "/icon.svg" "/favicon.ico"}` and `http.request.method in {"GET" "HEAD"}`
 2. **Do NOT add blanket ASN exemptions** (e.g., do not exempt `AS13335` / Cloudflare WARP globally).
 3. **Edge-cache discovery docs:** Optionally cache `GET /llms.txt`, `GET /`, and `GET /v1/policy` briefly at the Cloudflare edge.
 4. **Emergency Kill-Switch (M2):** If anonymous international `/mcp` traffic experiences abuse, set `MCP_REQUIRE_API_KEY_FOR_FOREIGN=true` on `iett-middle` (no Cloudflare rule changes required). Anonymous non-TR `/mcp` calls immediately require `X-API-Key`, while TR keyless `/mcp` and keyed international clients remain unaffected.
