@@ -27,7 +27,7 @@ from email.utils import parsedate_to_datetime
 import aiohttp
 
 from app.config import settings
-from app.utils.http import read_bounded_text
+from app.utils.http import ResponseTooLargeError, read_bounded_text
 from app.utils.lock import LazyLock
 
 logger = logging.getLogger(__name__)
@@ -140,6 +140,8 @@ class SoapRouteManager:
     def __init__(self) -> None:
         self._direct_healthy: bool = True
         self._last_direct_failure: float = 0.0
+        self._get_direct_healthy: bool = True
+        self._last_get_direct_failure: float = 0.0
         self._throttled_until = 0.0
         self._endpoints: dict[str, ProxyEndpoint] = {}
         self._lock = LazyLock()
@@ -148,6 +150,11 @@ class SoapRouteManager:
     def is_direct_healthy(self) -> bool:
         """Return True if direct upstream is currently assumed healthy."""
         return self._direct_healthy
+
+    @property
+    def is_get_direct_healthy(self) -> bool:
+        """Return True if direct GET upstream is currently assumed healthy."""
+        return self._get_direct_healthy
 
     def get_endpoint(self, url: str) -> ProxyEndpoint:
         """Get or initialize state tracker for a proxy URL."""
@@ -163,6 +170,15 @@ class SoapRouteManager:
             return False
         now = time.monotonic()
         return (now - self._last_direct_failure) >= settings.soap_direct_probe_interval
+
+    def should_probe_get_direct(self) -> bool:
+        """Check if direct GET connection should be attempted."""
+        if self._get_direct_healthy:
+            return True
+        if settings.soap_direct_probe_interval <= 0:
+            return False
+        now = time.monotonic()
+        return (now - self._last_get_direct_failure) >= settings.soap_direct_probe_interval
 
     async def _select_available_proxy(
         self,
@@ -424,6 +440,179 @@ class SoapRouteManager:
             f"SOAP upstream unavailable (direct: {direct_exc}, proxies: {last_proxy_exc})"
             if direct_exc
             else f"SOAP proxy call failed: {last_proxy_exc}"
+        )
+        raise IettApiError(err_msg)
+
+    async def get(
+        self,
+        session: aiohttp.ClientSession,
+        url: str,
+        headers: dict[str, str],
+        timeout: aiohttp.ClientTimeout,
+    ) -> str:
+        """Execute GET request with direct-first priority and shared proxy-pool fallback.
+
+        Uses independent direct-health tracking and does not share SOAP's Layer7
+        throttle gate so geo-blocked IBB JSON endpoints (e.g. TKM traffic index)
+        fail over quickly to the residential TR proxy pool.
+        """
+        proxy_urls = settings.effective_soap_proxy_urls
+
+        # Mode 1: No proxies configured — pure direct call
+        if not proxy_urls:
+            direct_headers = dict(headers)
+            direct_headers.setdefault("User-Agent", settings.user_agent(via_proxy=False))
+            for k, v in settings.contact_headers().items():
+                direct_headers.setdefault(k, v)
+            async with session.get(url, headers=direct_headers, timeout=timeout) as resp:
+                resp.raise_for_status()
+                return await read_bounded_text(resp)
+
+        # Mode 2: Direct connection attempt (preferred if healthy or due for periodic probe)
+        direct_exc: Exception | None = None
+        if self.should_probe_get_direct():
+            is_probe = not self._get_direct_healthy
+            conn_cap = 1.5 if is_probe else 2.5
+            conn_timeout = conn_cap if timeout.connect is None else min(conn_cap, timeout.connect)
+            sock_timeout = (
+                conn_cap if timeout.sock_connect is None else min(conn_cap, timeout.sock_connect)
+            )
+            probe_limit = 3.0 if is_probe else 8.0
+            probe_total = (
+                min(timeout.total, probe_limit) if timeout.total is not None else probe_limit
+            )
+            direct_timeout = aiohttp.ClientTimeout(
+                total=probe_total,
+                connect=conn_timeout,
+                sock_connect=sock_timeout,
+                sock_read=timeout.sock_read,
+            )
+            direct_headers = dict(headers)
+            direct_headers["User-Agent"] = settings.user_agent(via_proxy=False)
+            for k, v in settings.contact_headers().items():
+                direct_headers.setdefault(k, v)
+            try:
+                async with session.get(
+                    url,
+                    headers=direct_headers,
+                    timeout=direct_timeout,
+                ) as resp:
+                    resp.raise_for_status()
+                    text = await read_bounded_text(resp)
+                    if is_probe:
+                        logger.info(
+                            "Direct GET connection restored for %s; resuming direct routing.",
+                            url,
+                        )
+                        self._get_direct_healthy = True
+                    return text
+            except ResponseTooLargeError:
+                raise
+            except aiohttp.ClientResponseError as resp_exc:
+                if resp_exc.status not in (403, 429):
+                    raise
+                self._get_direct_healthy = False
+                self._last_get_direct_failure = time.monotonic()
+                direct_exc = resp_exc
+                logger.warning(
+                    "Direct GET failed with HTTP %s; attempting proxy pool fallback.",
+                    resp_exc.status,
+                )
+            except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+                self._get_direct_healthy = False
+                self._last_get_direct_failure = time.monotonic()
+                direct_exc = exc
+                logger.warning(
+                    "Direct GET failed (%s); attempting proxy pool fallback.",
+                    type(exc).__name__,
+                )
+
+        # Mode 3: Proxy pool fallback (reuses shared endpoint health & per-proxy pacing)
+        excluded_urls: set[str] = set()
+        last_proxy_exc: Exception | None = None
+        proxy_conn_cap = 2.5 if timeout.connect is None else min(2.5, timeout.connect)
+        proxy_sock_cap = 2.5 if timeout.sock_connect is None else min(2.5, timeout.sock_connect)
+        proxy_timeout = aiohttp.ClientTimeout(
+            total=timeout.total,
+            connect=proxy_conn_cap,
+            sock_connect=proxy_sock_cap,
+            sock_read=timeout.sock_read,
+        )
+        max_attempts = max(1, int(settings.soap_proxy_max_attempts))
+        attempts = 0
+
+        while len(excluded_urls) < len(proxy_urls) and attempts < max_attempts:
+            attempts += 1
+            try:
+                ep, wait_sec = await self._select_available_proxy(proxy_urls, excluded_urls)
+            except Exception as select_exc:
+                last_proxy_exc = select_exc
+                break
+
+            if wait_sec > 0:
+                logger.debug("Spacing GET requests for proxy %s by %.2fs", ep.url, wait_sec)
+                await asyncio.sleep(wait_sec)
+
+            proxy_headers = dict(headers)
+            proxy_headers["User-Agent"] = settings.user_agent(via_proxy=True)
+            for k, v in settings.contact_headers().items():
+                proxy_headers.setdefault(k, v)
+
+            try:
+                async with session.get(
+                    url,
+                    headers=proxy_headers,
+                    timeout=proxy_timeout,
+                    proxy=ep.url,
+                ) as resp:
+                    resp.raise_for_status()
+                    text = await read_bounded_text(resp)
+                    ep.mark_success()
+                    return text
+            except ResponseTooLargeError:
+                ep.mark_success()
+                raise
+            except aiohttp.ClientHttpProxyError as proxy_exc:
+                cooldown = ep.mark_failure()
+                excluded_urls.add(ep.url)
+                last_proxy_exc = proxy_exc
+                logger.warning(
+                    "Proxy %s GET tunnel failed (%s). Marked degraded for %.0fs; trying next proxy.",
+                    ep.url,
+                    proxy_exc,
+                    cooldown,
+                )
+            except aiohttp.ClientResponseError as resp_exc:
+                if resp_exc.status in (403, 429):
+                    cooldown = ep.mark_failure()
+                    excluded_urls.add(ep.url)
+                    last_proxy_exc = resp_exc
+                    logger.warning(
+                        "Proxy %s GET blocked/rate-limited (HTTP %s). Marked degraded for %.0fs; trying next proxy.",
+                        ep.url,
+                        resp_exc.status,
+                        cooldown,
+                    )
+                else:
+                    ep.mark_success()
+                    raise
+            except Exception as proxy_exc:
+                cooldown = ep.mark_failure()
+                excluded_urls.add(ep.url)
+                last_proxy_exc = proxy_exc
+                logger.warning(
+                    "Proxy %s GET failed (%s). Marked degraded for %.0fs; trying next proxy.",
+                    ep.url,
+                    type(proxy_exc).__name__,
+                    cooldown,
+                )
+
+        from app.services.iett_client import IettApiError
+
+        err_msg = (
+            f"HTTP GET upstream unavailable (direct: {direct_exc}, proxies: {last_proxy_exc})"
+            if direct_exc
+            else f"HTTP GET proxy call failed: {last_proxy_exc}"
         )
         raise IettApiError(err_msg)
 

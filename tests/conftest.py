@@ -24,6 +24,7 @@ from app.routers import mcp as mcp_router
 from app.routers import stops as stops_router
 from app.services import external_policy, ntcapi_client, vehicle_cache
 from app.services.cache import _inflight, _store
+from app.services.soap_router import soap_router
 
 settings.vehicle_cache_path = ":memory:"
 settings.require_pwa_client_header = False
@@ -41,6 +42,12 @@ def clear_cache():
     external_policy.reset_external_policy_state()
     mcp_router.reset_mcp_stats()
     ntcapi_client.reset_rate_governor()
+    soap_router._direct_healthy = True
+    soap_router._last_direct_failure = 0.0
+    soap_router._get_direct_healthy = True
+    soap_router._last_get_direct_failure = 0.0
+    soap_router._throttled_until = 0.0
+    soap_router._endpoints.clear()
     stops_router._reset_arrivals_force_cooldown()
     vehicle_cache.clear_cache()
     deps.clear_fleet_store()

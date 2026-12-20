@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import sys
+import time
 from collections.abc import AsyncIterator
+from unittest.mock import AsyncMock, Mock, patch
 
+import aiohttp
 import pytest
 from aioresponses import aioresponses
 
 from app.services.iett_client import IettApiError
+from app.services.soap_router import soap_router
 from app.services.traffic import TrafficClient
 
 
@@ -166,3 +170,56 @@ class TestTrafficClient:
             result = await tc.get_traffic_index()
         assert result.percent == 48
         assert result.description == "Moderate"
+
+    async def test_get_traffic_index_falls_back_to_proxy_pool_on_direct_timeout(self) -> None:
+        from app.config import settings
+
+        proxy_url = "http://proxy1.test:8888"
+        proxy_resp = Mock()
+        proxy_resp.status = 200
+        proxy_resp.raise_for_status = Mock()
+        proxy_resp.text = AsyncMock(return_value='{"TI": 37, "TI_An": 31, "TI_Av": 42}')
+
+        session = AsyncMock(spec=aiohttp.ClientSession)
+        session.get.side_effect = [
+            TimeoutError("direct timed out"),
+            AsyncMock(__aenter__=AsyncMock(return_value=proxy_resp), __aexit__=AsyncMock()),
+            AsyncMock(__aenter__=AsyncMock(return_value=proxy_resp), __aexit__=AsyncMock()),
+        ]
+
+        tc = TrafficClient(session)
+        with (
+            patch.object(settings, "soap_proxy_urls", proxy_url),
+            patch.object(settings, "soap_proxy_min_interval", 0.0),
+        ):
+            # SOAP Layer7 throttling must NOT block TKM traffic GET requests.
+            soap_router._throttled_until = time.monotonic() + 120.0
+
+            first = await tc.get_traffic_index()
+            assert first.percent == 37
+            assert first.anatolia_percent == 31
+            assert first.europe_percent == 42
+            assert soap_router.is_get_direct_healthy is False
+            assert session.get.call_count == 2
+            assert "proxy" not in session.get.call_args_list[0].kwargs
+            assert session.get.call_args_list[1].kwargs["proxy"] == proxy_url
+
+            # Subsequent call skips dead direct probe and routes straight through proxy.
+            second = await tc.get_traffic_index()
+            assert second.percent == 37
+            assert session.get.call_count == 3
+            assert session.get.call_args_list[2].kwargs["proxy"] == proxy_url
+
+    async def test_get_traffic_index_raises_when_direct_and_proxies_fail(self) -> None:
+        from app.config import settings
+
+        session = AsyncMock(spec=aiohttp.ClientSession)
+        session.get.side_effect = TimeoutError("all timed out")
+
+        tc = TrafficClient(session)
+        with (
+            patch.object(settings, "soap_proxy_urls", "http://proxy1.test:8888"),
+            patch.object(settings, "soap_proxy_min_interval", 0.0),
+        ):
+            with pytest.raises(IettApiError):
+                await tc.get_traffic_index()
