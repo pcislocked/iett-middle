@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from contextlib import closing
 from typing import Any
 
 # Windows: aiohttp needs SelectorEventLoop
@@ -15,6 +16,7 @@ if sys.platform == "win32":
 # Clear cache fixture
 # ---------------------------------------------------------------------------
 import pytest
+from fastapi.testclient import TestClient
 
 from app import deps
 from app.config import settings
@@ -43,6 +45,16 @@ def clear_cache():
     vehicle_cache.clear_cache()
     deps.clear_fleet_store()
     deps.clear_stop_store()
+
+
+@pytest.fixture
+def client():
+    """Run endpoint tests without starting the live pollers or SQLite preloader."""
+    from app.main import app
+
+    # Entering TestClient itself runs the app lifespan, covered in test_main.py.
+    with closing(TestClient(app)) as test_client:
+        yield test_client
 
 
 # ---------------------------------------------------------------------------

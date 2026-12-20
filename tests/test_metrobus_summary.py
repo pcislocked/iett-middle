@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from unittest.mock import AsyncMock, patch
 
-import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app
 from app.services import external_policy
-from app.services.cache import cache_clear
 from app.services.metrobus_summary import group_departure_frequencies
 
 
@@ -42,14 +38,6 @@ def test_frequency_grouping_handles_midnight_rollover():
     assert res["first_departure"] == "06:00"
     assert res["last_departure"] == "00:10"
     assert res["next_departure"] == "00:10"
-
-
-@pytest.fixture
-def client():
-    asyncio.run(cache_clear())
-    with TestClient(app) as c:
-        yield c
-    asyncio.run(cache_clear())
 
 
 def test_metrobus_summary_endpoint_merges_regimes_and_lines(client: TestClient):

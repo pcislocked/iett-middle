@@ -10,9 +10,7 @@ from fastapi.testclient import TestClient
 
 from app import deps
 from app.config import settings
-from app.main import app
 from app.models.stop import NearbyStop
-from app.services import external_policy
 from app.services.ntcapi_client import ExternalNtcApiBudgetError
 
 _MCP_HEADERS = {
@@ -20,14 +18,6 @@ _MCP_HEADERS = {
     "Accept": "application/json, text/event-stream",
     "MCP-Protocol-Version": "2025-11-25",
 }
-
-
-@pytest.fixture
-def client():
-    external_policy.reset_external_policy_state()
-    with TestClient(app) as c:
-        yield c
-    external_policy.reset_external_policy_state()
 
 
 def test_stop_search_prioritizes_matching_district_over_rural_exact_name():

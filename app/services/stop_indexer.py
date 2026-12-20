@@ -23,11 +23,17 @@ async def index_stops_forever() -> None:
     from app.services.iett_client import IettApiError, IettClient  # noqa: PLC0415
 
     logger.info("Stop indexer started — preloading persistent stop cache…")
+    preload = asyncio.create_task(asyncio.to_thread(stop_cache.get_all_stops))
     try:
-        cached_stops = await asyncio.to_thread(stop_cache.get_all_stops)
+        cached_stops = await asyncio.shield(preload)
         if cached_stops:
             record_stops_batch(cached_stops, persist=False)
             logger.info("Preloaded %d stops from persistent stop cache", len(cached_stops))
+    except asyncio.CancelledError:
+        # Cancelling to_thread cannot stop a running SQLite read. Finish it before
+        # lifespan closes the worker's connection, even if the read itself fails.
+        await asyncio.gather(preload, return_exceptions=True)
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to preload persistent stop cache: %s", exc)
 

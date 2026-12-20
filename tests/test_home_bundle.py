@@ -4,18 +4,10 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, patch
 
-import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app
 from app.services import external_policy
 from app.services.cache import cache_hit_time
-
-
-@pytest.fixture
-def client():
-    with TestClient(app) as c:
-        yield c
 
 
 def test_home_bundle_returns_stops_nearby_routes_and_isolates_errors(client: TestClient):
