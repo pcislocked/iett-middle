@@ -1,5 +1,5 @@
-﻿> **⚠️ API & Erişim Politikası:**
-> Kötüye kullanım ve İETT ile olan trafiğin olumsuz etkilenmesi sebebiyle ekiplerle yapılan görüşmeler sonucunda; an itibarıyla iett-pwa uç noktalarına otomatik botlar yoluyla geldiği ve kötü niyetli olduğu değerlendirilen istekler önceden uyarı olmaksızın engellenecektir. Hayır hizmeti yapıyoruz, bokunu çıkarmayın. Normal tarayıcı kullanımı etkilenmeyecektir. Kendi projeniz için iett-middle'ı makul limitler içinde kullanabilir veya self-host edebilirsiniz.
+﻿> **⚠️ Dış API Erişimi Kapatıldı:**
+> Yoğun kötüye kullanım nedeniyle dış erişim kalıcı olarak kapatılmıştır. Normal uygulama kullanımı etkilenmez. Kendi projeleriniz için bu repoyu (`iett-middle`) kendi sunucunuzda self-host edebilirsiniz.
 
 # iett-middle
 
@@ -199,7 +199,7 @@ pip install -r requirements-dev.txt
 uvicorn app.main:app --reload --port 8000
 ```
 
-- **Swagger UI API Docs:** [http://localhost:8000/docs](http://localhost:8000/docs) (live: [https://iettapi.pcislocked.net/docs](https://iettapi.pcislocked.net/docs))
+- **Swagger UI API Docs:** [http://localhost:8000/docs](http://localhost:8000/docs)
 - **ReDoc Docs:** [http://localhost:8000/redoc](http://localhost:8000/redoc)
 - **Health Metrics:** [http://localhost:8000/health](http://localhost:8000/health)
 
