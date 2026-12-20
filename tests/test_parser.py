@@ -79,6 +79,7 @@ class TestParseRouteFleet:
         assert bus.route_name == "TUZLA ŞİFA MAHALLESİ - 4. LEVENT METRO"
         assert bus.direction == "ŞİFA SONDURAK"
         assert bus.nearest_stop == "113333"
+        assert bus.route_variant == "500T_D_D0"
         assert bus.plate is None  # not present in route-fleet endpoint
 
     def test_empty_response(self):

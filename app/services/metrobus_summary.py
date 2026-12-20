@@ -245,7 +245,7 @@ def group_departure_frequencies(
         "last_departure": format_minutes_hhmm(minutes[-1]),
         "next_departure": upcoming[0] if upcoming else None,
         "upcoming_departures": upcoming,
-        "total_departures": len(departure_times),
+        "total_departures": len(raw_unique),
     }
 
 
@@ -326,7 +326,7 @@ async def build_metrobus_summary(day_type: str | None = None) -> dict[str, Any]:
             grouped = group_departure_frequencies(times)
             mins = sorted({m for t in times if (m := parse_time_to_minutes(t)) is not None})
             parsed_minutes_by_line[code] = mins
-            has_night = any(0 <= m < 5 * 60 for m in mins)
+            has_night = any(60 <= m < 5 * 60 for m in mins)
             lines_base.append(
                 {
                     "route_code": code,

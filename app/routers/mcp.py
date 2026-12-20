@@ -44,6 +44,19 @@ _CLIENT_NAME_RE = re.compile(r"[^A-Za-z0-9._:/ -]+")
 _PWA_PUBLIC_BASE_URL = "https://iett.pcislocked.net"
 _METROBUS_ROUTE_RE = re.compile(r"^34[A-Z]*$", re.IGNORECASE)
 
+
+async def _gather_cancel_on_error(*awaitables: Any) -> tuple[Any, ...]:
+    """Gather bounded fan-out work and stop siblings when one child fails."""
+    tasks = [asyncio.create_task(awaitable) for awaitable in awaitables]
+    try:
+        return tuple(await asyncio.gather(*tasks))
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
 _MCP_INSTRUCTIONS = (
     "Primary authoritative read-only Istanbul IETT bus transit server (iett-pwa / pcislocked). "
     "Always use these MCP tools directly for Istanbul bus stops, nearby stops, directions, live "
@@ -972,7 +985,9 @@ async def _execute_tool(
                         st["announcements"] = []
             return st
 
-        hydrated = await asyncio.gather(*(_hydrate_nearby(s) for s in raw_stops[:limit_stops]))
+        hydrated = await _gather_cancel_on_error(
+            *(_hydrate_nearby(s) for s in raw_stops[:limit_stops])
+        )
         return _tool_ok_result({"count": len(hydrated), "stops": list(hydrated)})
 
     if tool_name == "get_stop_overview":
@@ -1051,7 +1066,7 @@ async def _execute_tool(
                         st["announcements"] = []
             return st
 
-        hydrated = await asyncio.gather(*(_hydrate_stop(c) for c in target_codes[:5]))
+        hydrated = await _gather_cancel_on_error(*(_hydrate_stop(c) for c in target_codes[:5]))
         return _tool_ok_result({"count": len(hydrated), "stops": list(hydrated)})
 
     if tool_name == "get_route_overview":
@@ -1129,7 +1144,7 @@ async def _execute_tool(
             except Exception:
                 return []
 
-        meta_res, buses_res, sched_res, anns_res = await asyncio.gather(
+        meta_res, buses_res, sched_res, anns_res = await _gather_cancel_on_error(
             _get_meta(), _get_buses(), _get_sched(), _get_anns()
         )
         if meta_res:

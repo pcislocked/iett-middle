@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
@@ -11,7 +12,7 @@ from fastapi.testclient import TestClient
 from app import deps
 from app.config import settings
 from app.models.stop import NearbyStop
-from app.routers.mcp import _enrich_route
+from app.routers.mcp import _enrich_route, _gather_cancel_on_error
 from app.services.ntcapi_client import ExternalNtcApiBudgetError
 
 _MCP_HEADERS = {
@@ -26,6 +27,29 @@ def test_metrobus_link_opens_the_whole_corridor_separately_from_route():
     assert route["live_url"].endswith("/routes/34G")
     assert route["metrobus_url"].endswith("/metrobus")
     assert "metrobus_url" not in _enrich_route({"hat_kodu": "134G"})
+
+
+@pytest.mark.asyncio
+async def test_composite_fanout_cancels_siblings_after_budget_failure():
+    sibling_cancelled = asyncio.Event()
+    sibling_started = asyncio.Event()
+
+    async def sibling() -> None:
+        sibling_started.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            sibling_cancelled.set()
+            raise
+
+    async def budget_failure() -> None:
+        await sibling_started.wait()
+        raise ExternalNtcApiBudgetError("external cap")
+
+    with pytest.raises(ExternalNtcApiBudgetError):
+        await _gather_cancel_on_error(sibling(), budget_failure())
+
+    assert sibling_cancelled.is_set()
 
 
 @pytest.mark.parametrize(

@@ -460,6 +460,22 @@ def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> Non
         if prev is not None:
             if not dumped.get("plate") and prev.get("plate"):
                 dumped["plate"] = prev["plate"]
+            current_route = (dumped.get("route_code") or "").strip().upper()
+            previous_route = (prev.get("route_code") or "").strip().upper()
+            current_direction = (dumped.get("direction_letter") or "").strip().upper()
+            previous_direction = (prev.get("direction_letter") or "").strip().upper()
+            same_trip_identity = bool(current_route and previous_route and current_route == previous_route)
+            if same_trip_identity and current_direction and previous_direction:
+                same_trip_identity = current_direction == previous_direction
+            if (
+                dumped.get("route_variant") is None
+                and prev.get("route_variant") is not None
+                and same_trip_identity
+            ):
+                # Some SOAP/YBS partial payloads omit guzergahkodu. Preserve the
+                # last variant only while the vehicle remains on the same route
+                # and direction, so a reassignment cannot carry stale trip data.
+                dumped["route_variant"] = prev["route_variant"]
             if not is_full_snapshot:
                 for field in (
                     "speed",

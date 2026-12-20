@@ -40,6 +40,11 @@ def test_frequency_grouping_handles_midnight_rollover():
     assert res["next_departure"] == "00:10"
 
 
+def test_frequency_grouping_counts_clean_unique_departures():
+    res = group_departure_frequencies(["06:00", "06:00", "06:05", "bad-time"])
+    assert res["total_departures"] == 2
+
+
 def test_metrobus_summary_endpoint_merges_regimes_and_lines(client: TestClient):
     async def fake_schedule(code: str):
         if code == "34G":
