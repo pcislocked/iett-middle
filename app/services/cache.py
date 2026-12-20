@@ -42,6 +42,16 @@ MAX_BG_REFRESH_TASKS = 16
 MAX_CONCURRENT_BG_REFRESH = 8
 
 
+_SENSITIVE_KEY_PREFIXES = ("stops:nearby:", "stops:search:", "routes:search:")
+
+
+def _safe_log_key(key: str) -> str:
+    for prefix in _SENSITIVE_KEY_PREFIXES:
+        if key.startswith(prefix):
+            return f"{prefix}<redacted>"
+    return key
+
+
 def _namespace(key: str) -> str:
     return key.split(":")[0]
 
@@ -199,7 +209,7 @@ async def cache_get_or_fetch(
             if len(_bg_tasks) >= MAX_BG_REFRESH_TASKS:
                 logger.debug(
                     "Skipping background SWR refresh for '%s': %d tasks already active",
-                    key,
+                    _safe_log_key(key),
                     len(_bg_tasks),
                 )
                 return value
@@ -222,8 +232,8 @@ async def cache_get_or_fetch(
             except Exception as e:
                 logger.warning(
                     "Background refresh failed for cache key '%s': %s. Keeping stale fallback.",
-                    key,
-                    e,
+                    _safe_log_key(key),
+                    type(e).__name__,
                 )
                 if not fut.done():
                     fut.set_result((value, stale_created_at))
@@ -234,6 +244,8 @@ async def cache_get_or_fetch(
                             fut.cancel()
                         del _inflight[key]
 
+        # create_task copies request_surface. An external budget failure therefore
+        # follows the same stale fallback above without spending PWA capacity.
         task = asyncio.create_task(background_fetch())
         _bg_tasks.add(task)
 
@@ -267,10 +279,18 @@ async def _coalesced_fetch(
     *,
     pop_on_error: bool,
     error_log_prefix: str,
+    _retried_external_budget: bool = False,
 ) -> T:
     """Shared stampede-coalesced fetch carrying (value, created_at) from leader to followers."""
     async with _lock:
         stored_entry = _store.get(key)
+        # Another PWA follower may already have completed the retry without yielding.
+        if _retried_external_budget and stored_entry is not None:
+            value, fresh_exp, _, created_at = stored_entry
+            if time.monotonic() < fresh_exp:
+                if key.startswith(_DYNAMIC_PREFIXES):
+                    _set_cache_hit_time(created_at)
+                return value
         if key in _inflight:
             fut = _inflight[key]
             is_leader = False
@@ -281,25 +301,35 @@ async def _coalesced_fetch(
             is_leader = True
 
     if not is_leader:
+        from app.services.ntcapi_client import ExternalNtcApiBudgetError, request_surface
+
         try:
             res = await asyncio.shield(fut)
             val, created_at = res
             if key.startswith(_DYNAMIC_PREFIXES) and created_at is not None:
                 _set_cache_hit_time(created_at)
             return val
+        except ExternalNtcApiBudgetError:
+            if request_surface.get() != "pwa" or _retried_external_budget:
+                raise
+            _retried_external_budget = True
         except asyncio.CancelledError:
-            # If the leader cancelled it (e.g. client disconnect), retry cleanly.
-            if fut.cancelled():
-                return await _coalesced_fetch(
-                    key,
-                    ttl,
-                    fetcher,
-                    effective_stale,
-                    jitter,
-                    pop_on_error=pop_on_error,
-                    error_log_prefix=error_log_prefix,
-                )
-            raise
+            if not fut.cancelled():
+                raise
+
+        # A failed leader may still be removing its entry. Never rejoin that future.
+        while _inflight.get(key) is fut:
+            await asyncio.sleep(0)
+        return await _coalesced_fetch(
+            key,
+            ttl,
+            fetcher,
+            effective_stale,
+            jitter,
+            pop_on_error=pop_on_error,
+            error_log_prefix=error_log_prefix,
+            _retried_external_budget=_retried_external_budget,
+        )
 
     try:
         val = await fetcher()
@@ -319,8 +349,8 @@ async def _coalesced_fetch(
             logger.warning(
                 "%s for cache key '%s': %s. Serving cached fallback.",
                 error_log_prefix,
-                key,
-                e,
+                _safe_log_key(key),
+                type(e).__name__,
             )
             if key.startswith(_DYNAMIC_PREFIXES):
                 _set_cache_hit_time(created_at)

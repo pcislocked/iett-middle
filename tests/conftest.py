@@ -18,8 +18,9 @@ import pytest
 
 from app import deps
 from app.config import settings
+from app.routers import mcp as mcp_router
 from app.routers import stops as stops_router
-from app.services import ntcapi_client, vehicle_cache
+from app.services import external_policy, ntcapi_client, vehicle_cache
 from app.services.cache import _inflight, _store
 
 settings.vehicle_cache_path = ":memory:"
@@ -35,6 +36,8 @@ def clear_cache():
     _inflight.clear()
     deps.limiter.reset()
     deps.reset_route_cardinality_tracker()
+    external_policy.reset_external_policy_state()
+    mcp_router.reset_mcp_stats()
     ntcapi_client.reset_rate_governor()
     stops_router._reset_arrivals_force_cooldown()
     vehicle_cache.clear_cache()

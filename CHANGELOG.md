@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [0.5.0.3] - 2026-12-20
+### Added
+- **Public Rate-Limited Streamable HTTP `/mcp` (`2025-06-18`):** Added stateless JSON-RPC `/mcp` endpoint with 8 bounded read-only transit tools (`search_stops`, `get_nearby_stops`, `get_stop_arrivals`, `search_routes`, `get_route_buses`, `get_route_schedule`, `get_announcements`, `get_traffic_index`), `16 KiB` body cap, `Origin` validation + MCP-isolated CORS preflight, M1 international pool limits + single-env M2 kill-switch (`MCP_REQUIRE_API_KEY_FOR_FOREIGN`), privacy-safe telemetry (`ua_family`, `initialize` `clientInfo.name`, pseudonymized `ip_hash`), and `/health` `mcp` counters.
+- **Controlled External REST Surface & Startup-Only Private Policy:** Added `EXTERNAL_POLICY_FILE` startup loader (fail-closed for external surface on invalid/missing config without impacting `iett-pwa`), scoped `X-API-Key` authentication with shared REST+MCP principal RPM/route cardinality quotas, time-boxed multi-signal legacy grace migration rules emitting RFC 9745 `Deprecation` + RFC 8594 `Sunset` headers, and canonical endpoint/query blocking (`/v1/fleet`, `/v1/arac/*`, `/v1/health`, `/arrivals/raw`, `/v1/traffic/segments`, `?force=true`).
+- **Standalone External Proxy Template & Agentic Discovery:** Added `deploy/api-proxy/nginx.conf` (External-Only Topology B stripping privileged internal headers) plus `GET /llms.txt`, `GET /v1/policy`, informative `GET /`, `external_policy.example.json`, and updated `AGENTS.md` / `PUBLIC_USAGE_POLICY.txt` / `PROXY_NOTICE.md`.
+
+### Changed & Fixed
+- **PWA-First Atomic `ntcapi` Dispatch Budget & Unified Governor:** Consolidated `MobiettClient` onto the shared `ntcapi_client` governor, raised staged outbound limits (`4` concurrent / `0.35s` interval / `60 req / 60s`, reserving `<= 2` concurrent and `15 req / 60s` for external traffic), isolated mixed-surface singleflight/Watchdog handling on `ExternalNtcApiBudgetError`, and relaxed CGNAT-safe inbound limits (`600/240/60`, `40` distinct routes / `5m`).
+- **Multi-Layer Log Hygiene:** Added production `403`/`429` access log suppression with query-string stripping on Uvicorn access logs, throttled `429` warnings, and removed raw coordinates/free-text search queries from operational logs.
+
+---
+
 ## [0.5.0.2] - 2026-12-20
 ### Security & Rate-Limit Hardening
 - **Direct-Only `ntcapi.iett.istanbul` & `iett.istanbul` Rollback:** Reverted TR proxy fallback on `ntcapi_client.py` and `iett_scraper.py`; `SOAP_PROXY_URLS` is strictly reserved for `api.ibb.gov.tr` SOAP requests only.

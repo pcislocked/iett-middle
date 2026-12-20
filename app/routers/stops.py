@@ -30,7 +30,7 @@ from app.models.stop import NearbyStop, StopDetail, StopInfo, StopSearchResult
 from app.services import normalizers, ntcapi_client, stop_cache
 from app.services.cache import SkipCache, cache_force_refresh, cache_get_or_fetch
 from app.services.iett_client import IettApiError, IettClient
-from app.services.ntcapi_client import NtcApiError
+from app.services.ntcapi_client import ExternalNtcApiBudgetError, NtcApiError, request_surface
 from app.utils.http import call_optional_async
 from app.utils.search_normalize import compact_key, score_match, tokenize
 
@@ -57,16 +57,8 @@ def _haversine_m(user_lat: float, user_lon: float, stop_lat: float, stop_lon: fl
     return R * 2 * _math.atan2(_math.sqrt(a), _math.sqrt(max(0.0, 1 - min(1.0, a))))
 
 
-@router.get("/search", response_model=list[StopSearchResult])
-@limiter.limit("60/minute")
-async def search_stops(
-    request: Request,
-    q: str = Query(..., min_length=2, max_length=50),
-):
-    """Search for stops by name or code with Turkish/space/hyphen normalization.
-
-    Returns a relevance-ranked list of matching stops. Minimum query length is 2 characters.
-    """
+async def search_stops_data(q: str) -> list[dict[str, Any]]:
+    """Search stops by name or code using local memory index when warm or upstream fallback."""
     q_compact = compact_key(q)
     if not q_compact:
         return []
@@ -74,8 +66,6 @@ async def search_stops(
     key = f"stops:search:{q_compact}:{'_'.join(q_tokens)}"
 
     async def _fetch():
-        # Primary when full stop catalogue is loaded in memory: fast local normalized search
-        # Return local matches directly (including []) — do not hit Mobiett on typos.
         if has_stop_search_index():
             local_matches = await asyncio.to_thread(search_stops_in_memory, q, 30)
             out_local: list[dict[str, Any]] = []
@@ -103,7 +93,9 @@ async def search_stops(
         try:
             results = await client.search_stops(q)
         except IettApiError as exc:
-            logger.warning("search_stops upstream failed for q=%s, checking stop cache: %s", q, exc)
+            logger.warning(
+                "search_stops upstream failed, checking stop cache: %s", type(exc).__name__
+            )
             fallback = await asyncio.to_thread(stop_cache.search_stops, q)
             if fallback:
                 return [
@@ -154,8 +146,6 @@ async def search_stops(
 
     from app.deps import get_stop_index_updated_at
 
-    # If full stop index has not yet completed initial load on startup,
-    # skip 300s caching to prevent poisoning cache with un-enriched stops.
     if get_stop_index_updated_at() is None or not has_stop_search_index():
         return await _fetch()
 
@@ -168,29 +158,33 @@ async def search_stops(
     )
 
 
-@router.get("/nearby", response_model=list[NearbyStop])
-@limiter.limit("30/minute")
-async def nearby_stops(
+@router.get("/search", response_model=list[StopSearchResult])
+@limiter.limit("60/minute")
+async def search_stops(
     request: Request,
-    lat: float = Query(..., ge=-90, le=90),
-    lon: float = Query(..., ge=-180, le=180),
-    radius: float = Query(default=500, ge=50, le=3000),
-    limit: int = Query(default=15, ge=5, le=1000),
+    q: str = Query(..., min_length=2, max_length=50),
 ):
-    """Find nearby stops within a given radius.
+    """Search for stops by name or code with Turkish/space/hyphen normalization.
 
-    Returns a list of stops within `radius` meters of the provided `(lat, lon)` coordinates,
-    sorted by distance (closest first).
-
-    - Primary source: Local in-memory spatial index (Haversine distance, 0 upstream calls when warm).
-    - Cold-start fallback: Exact-coordinate cached NTCAPI nearby lookup (60s TTL) before index warms.
+    Returns a relevance-ranked list of matching stops. Minimum query length is 2 characters.
     """
+    return await search_stops_data(q)
+
+
+async def fetch_nearby_stops_data(
+    lat: float,
+    lon: float,
+    radius: float = 500.0,
+    limit: int = 15,
+) -> list[Any]:
+    """Find nearby stops using warm local Haversine index or cached cold-start NTCAPI lookup."""
     from app.deps import get_nearby_stops as _get_nearby  # noqa: PLC0415
     from app.deps import get_stop_index_updated_at  # noqa: PLC0415
 
     # ── primary: full in-memory spatial index (zero ntcapi traffic once full catalogue loaded) ──
     if has_stop_search_index():
-        return _get_nearby(lat, lon, radius)[:limit]
+        local_nearby = await asyncio.to_thread(_get_nearby, lat, lon, radius)
+        return local_nearby[:limit]
 
     # ── cold-start fallback: exact-coordinate cached ntcapi mainGetBusStopNearby ──
     session = get_session()
@@ -199,15 +193,15 @@ async def nearby_stops(
     async def _fetch_nearby_ntcapi() -> list[dict[str, Any]]:
         try:
             raw_stops = await ntcapi_client.get_nearby_stops(lat, lon, radius / 1000.0, session)
+        except ExternalNtcApiBudgetError:
+            raise
         except NtcApiError as exc:
             logger.warning(
-                "ntcapi nearby stops failed during cold start (lat=%s lon=%s): %s",
-                lat,
-                lon,
-                exc,
+                "ntcapi nearby stops failed during cold start: %s",
+                type(exc).__name__,
             )
             if get_stop_index_updated_at() is not None:
-                fallback = _get_nearby(lat, lon, radius)
+                fallback = await asyncio.to_thread(_get_nearby, lat, lon, radius)
                 dumped_fb = [
                     s.model_dump() if isinstance(s, NearbyStop) else dict(s) for s in fallback
                 ]
@@ -234,7 +228,6 @@ async def nearby_stops(
                 continue
 
             stop_code = str(c.get("stop_code") or "").strip()
-            # Ignore invalid stops (e.g. -1523 or non-numeric station codes from Marmaray/Metro)
             if not stop_code.isdigit() or len(stop_code) < 4:
                 continue
 
@@ -279,6 +272,26 @@ async def nearby_stops(
     return [NearbyStop.model_validate(item) for item in cached_results[:limit]]
 
 
+@router.get("/nearby", response_model=list[NearbyStop])
+@limiter.limit("60/minute")
+async def nearby_stops(
+    request: Request,
+    lat: float = Query(..., ge=-90, le=90),
+    lon: float = Query(..., ge=-180, le=180),
+    radius: float = Query(default=500, ge=50, le=3000),
+    limit: int = Query(default=15, ge=5, le=1000),
+):
+    """Find nearby stops within a given radius.
+
+    Returns a list of stops within `radius` meters of the provided `(lat, lon)` coordinates,
+    sorted by distance (closest first).
+
+    - Primary source: Local in-memory spatial index (Haversine distance, 0 upstream calls when warm).
+    - Cold-start fallback: Exact-coordinate cached NTCAPI nearby lookup (60s TTL) before index warms.
+    """
+    return await fetch_nearby_stops_data(lat, lon, radius=radius, limit=limit)
+
+
 @router.get("/{dcode}/arrivals/raw", include_in_schema=False)
 @limiter.limit("10/minute")
 async def get_arrivals_raw(
@@ -316,27 +329,14 @@ async def get_arrivals_raw(
     return PlainTextResponse(content=html)
 
 
-@router.get("/{dcode}/arrivals", response_model=list[Arrival])
-@limiter.limit("120/minute")
-async def get_arrivals(
-    request: Request,
-    dcode: str = Path(..., pattern=r"^\d{4,10}$"),
-    via: str | None = Query(default=None, pattern=r"^\d{4,10}$"),
-    force: bool = Query(
-        default=False,
-        description="Bypass fresh cache and fetch live arrivals from IETT (subject to per-stop cooldown).",
-    ),
-):
+async def fetch_stop_arrivals_data(
+    dcode: str,
+    *,
+    via: str | None = None,
+    force: bool = False,
+) -> list[Arrival]:
+    """Fetch live bus arrivals for stop *dcode* with optional *via* filter and cooldown-guarded force."""
     dcode = dcode.strip()
-    """Get live bus arrivals (ETAs) for a specific stop.
-
-    Fetches real-time estimated arrival times for all buses approaching the stop.
-    Optionally, you can filter the arrivals by passing a `via` stop code to only see buses 
-    that will eventually pass through that destination stop.
-
-    - Primary source: NTCAPI (includes door numbers `kapino` and live coordinates).
-    - Fallback: Legacy IETT HTML endpoint (no coordinates, basic ETAs only).
-    """
     key = f"stops:arrivals:{dcode}" + (f":via:{via}" if via else "")
 
     async def _fetch():
@@ -344,13 +344,10 @@ async def get_arrivals(
         arrivals_data = []
         ntcapi_failed = False
 
-        # ———————————————————————— primary: ntcapi ybs (has kapino + live bus location) ———————
         try:
             raw_items = await ntcapi_client.get_stop_arrivals(dcode, session)
             canonical = [normalizers.arrivals.from_ntcapi_ybs(r) for r in raw_items]
 
-            # Enrich empty or incomplete destinations via route search fallback
-            # Resolve missing destinations per-route to avoid cache stampede
             missing_routes = list(
                 {
                     rc
@@ -401,13 +398,11 @@ async def get_arrivals(
                         if enriched:
                             a["destination"] = enriched
 
-            # If any incomplete destinations could not be enriched, strip trailing/leading hyphens
             for a in canonical:
                 d = a.get("destination")
                 if d and normalizers.arrivals.is_destination_incomplete(d):
                     a["destination"] = re.sub(r"^[\s-]+|[\s-]+$", "", d).strip()
 
-            # Enrich missing plates via in-memory fleet/cache or NTCAPI bus location
             missing_plates = [
                 k
                 for a in canonical
@@ -424,7 +419,7 @@ async def get_arrivals(
                 except Exception as exc:
                     logger.debug("Failed to resolve plate for %s: %s", k, exc)
 
-            if missing_plates:
+            if missing_plates and request_surface.get() == "pwa":
                 max_enrich = max(0, int(settings.arrivals_plate_enrichment_max))
                 unique_missing = sorted(set(missing_plates))[:max_enrich]
                 if unique_missing:
@@ -445,11 +440,12 @@ async def get_arrivals(
 
             canonical.sort(key=_sort_by_eta)
             arrivals_data = list(canonical)
+        except ExternalNtcApiBudgetError:
+            raise
         except NtcApiError as exc:
             ntcapi_failed = True
             logger.warning("ntcapi arrivals failed for %s, falling back to HTML: %s", dcode, exc)
 
-        # ———————————————————————— fallback: legacy IETT HTML (no kapino, no location) ————————
         if ntcapi_failed:
             client = IettClient(session)
             try:
@@ -464,7 +460,6 @@ async def get_arrivals(
                 normalizers.arrivals.from_iett_html(a.model_dump()) for a in iett_arrivals
             ]
 
-        # ———————————————————————— via filter (applied after ntcapi fetch if needed) ——————————
         if via and arrivals_data:
             try:
                 routes_via = await get_routes_at_stop(via)
@@ -485,7 +480,6 @@ async def get_arrivals(
     use_force = False
     if force:
         now_mono = time.monotonic()
-        # Key cooldown strictly by stop code (dcode) so rotating ?via= cannot bypass it.
         last_forced = _arrivals_force_last.get(dcode)
         cooldown = max(0, settings.arrivals_force_refresh_cooldown)
         if last_forced is None or (now_mono - last_forced) >= cooldown:
@@ -519,13 +513,35 @@ async def get_arrivals(
             jitter=False,
         )
 
-    # Enrich with plate from in-memory fleet store (free, O(1) by kapino).
     result = []
     for a in arrivals_data:
         kapino = a.get("kapino")
         plate = a.get("plate") or (get_plate_by_kapino(kapino) if kapino else None)
         result.append(Arrival.model_validate({**a, "plate": plate}))
     return result
+
+
+@router.get("/{dcode}/arrivals", response_model=list[Arrival])
+@limiter.limit("240/minute")
+async def get_arrivals(
+    request: Request,
+    dcode: str = Path(..., pattern=r"^\d{4,10}$"),
+    via: str | None = Query(default=None, pattern=r"^\d{4,10}$"),
+    force: bool = Query(
+        default=False,
+        description="Bypass fresh cache and fetch live arrivals from IETT (subject to per-stop cooldown).",
+    ),
+):
+    """Get live bus arrivals (ETAs) for a specific stop.
+
+    Fetches real-time estimated arrival times for all buses approaching the stop.
+    Optionally, you can filter the arrivals by passing a `via` stop code to only see buses
+    that will eventually pass through that destination stop.
+
+    - Primary source: NTCAPI (includes door numbers `kapino` and live coordinates).
+    - Fallback: Legacy IETT HTML endpoint (no coordinates, basic ETAs only).
+    """
+    return await fetch_stop_arrivals_data(dcode, via=via, force=force)
 
 
 async def get_routes_at_stop(dcode: str) -> list[str]:
@@ -555,7 +571,7 @@ async def get_routes_at_stop(dcode: str) -> list[str]:
 
 
 @router.get("/{dcode}/routes", response_model=list[str])
-@limiter.limit("120/minute")
+@limiter.limit("240/minute")
 async def get_routes_at_stop_endpoint(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
@@ -564,7 +580,7 @@ async def get_routes_at_stop_endpoint(
 
 
 @router.get("/{dcode}", response_model=StopDetail)
-@limiter.limit("240/minute")
+@limiter.limit("600/minute")
 async def get_stop_detail(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
@@ -636,21 +652,9 @@ async def get_stop_detail(
     return StopDetail.model_validate(detail_data)
 
 
-@router.get("/{dcode}/announcements", response_model=list[Announcement])
-@limiter.limit("120/minute")
-async def get_stop_announcements(
-    request: Request,
-    dcode: str = Path(..., pattern=r"^\d{4,10}$"),
-) -> list[Announcement]:
+async def fetch_stop_announcements_data(dcode: str) -> list[Announcement]:
+    """Fetch merged route disruptions and stop-level traffic notices for *dcode*."""
     dcode = dcode.strip()
-    """Live traffic and route announcements for a specific stop.
-    
-    This endpoint gives you all alerts that might affect a passenger waiting at this stop.
-
-    **Merged Sources:**
-      1) **Route Disruptions:** Global route disruptions for **all routes** passing through this stop.
-      2) **Stop Traffic:** Stop-specific real-time traffic/congestion notices (e.g., "TRAFİK YOĞUNLUĞU").
-    """
     key = f"stops:announcements:{dcode}"
 
     async def _fetch() -> list[dict[str, Any]]:
@@ -678,7 +682,6 @@ async def get_stop_announcements(
                 logger.warning(f"Global announcements failed for stop {dcode}: {e}")
                 return []
 
-        # Fetch global announcements (routes + SOAP) concurrently with Mobiett stop-specific announcements
         try:
             global_anns, stop_anns = await asyncio.gather(
                 _fetch_global_anns(),
@@ -686,18 +689,20 @@ async def get_stop_announcements(
                 return_exceptions=True,
             )
 
+            if isinstance(stop_anns, ExternalNtcApiBudgetError):
+                raise stop_anns
             global_list: list[dict[str, Any]] = global_anns if isinstance(global_anns, list) else []
             stop_list: list[Any] = stop_anns if isinstance(stop_anns, list) else []
 
+        except ExternalNtcApiBudgetError:
+            raise
         except Exception as e:
             logger.error(f"Error fetching combined announcements for stop {dcode}: {e}")
             global_list, stop_list = [], []
 
-        # 3. Merge and deduplicate
         combined: list[dict[str, Any]] = []
         seen = set()
 
-        # Add global announcements
         for ann in global_list:
             if not isinstance(ann, dict):
                 continue
@@ -710,7 +715,6 @@ async def get_stop_announcements(
                 combined.append(ann_copy)
                 seen.add(key_tuple)
 
-        # Add stop-specific announcements
         for ann in stop_list:
             if not isinstance(ann, dict):
                 continue
@@ -737,6 +741,23 @@ async def get_stop_announcements(
     return [Announcement.model_validate(a) for a in announcements_data]
 
 
+@router.get("/{dcode}/announcements", response_model=list[Announcement])
+@limiter.limit("240/minute")
+async def get_stop_announcements(
+    request: Request,
+    dcode: str = Path(..., pattern=r"^\d{4,10}$"),
+) -> list[Announcement]:
+    """Live traffic and route announcements for a specific stop.
+
+    This endpoint gives you all alerts that might affect a passenger waiting at this stop.
+
+    **Merged Sources:**
+      1) **Route Disruptions:** Global route disruptions for **all routes** passing through this stop.
+      2) **Stop Traffic:** Stop-specific real-time traffic/congestion notices (e.g., "TRAFİK YOĞUNLUĞU").
+    """
+    return await fetch_stop_announcements_data(dcode)
+
+
 def _has_stop_info_fields(info: dict[str, Any] | None) -> bool:
     return bool(
         info
@@ -749,7 +770,7 @@ def _has_stop_info_fields(info: dict[str, Any] | None) -> bool:
 
 
 @router.get("/{dcode}/info", response_model=StopInfo)
-@limiter.limit("120/minute")
+@limiter.limit("240/minute")
 async def get_stop_info(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),

@@ -4,6 +4,21 @@ This document is the permanent operational constitution for any AI agent working
 
 ---
 
+## For External AI Agents & API Consumers
+
+If you are an external AI agent, LLM tool, or automated API consumer querying Istanbul bus / IETT transit data (rather than contributing code to this repository):
+
+- **Start with Discovery Docs:** Read **`https://iettapi.pcislocked.net/llms.txt`** (human/LLM guide, mirrored in [`llms.txt`](./llms.txt)) and **`https://iettapi.pcislocked.net/v1/policy`** (machine-readable policy).
+- **Recommended AI Interface (`/mcp`):** Use the stateless, public rate-limited Streamable HTTP MCP endpoint at **`https://iettapi.pcislocked.net/mcp`** (protocol revision `2025-06-18`, `Accept: application/json, text/event-stream`, 16 KiB max body, 8 read-only tools).
+  - **TR keyless limits:** `30` tool calls/min, `15` distinct routes/5m per IP.
+  - **International (non-TR, M1) keyless limits:** `20` tool calls/min, `10` distinct routes/5m per IP, `60` tool calls/min combined global international pool (subject to M2 emergency `X-API-Key` requirement during abuse).
+- **Scoped REST API (`X-API-Key`):** Direct calls to `https://iettapi.pcislocked.net/v1/*` require an `X-API-Key` header. Request a key privately via **`admin@pcislocked.net`** with your app name, expected req/min, and target routes/stops (never post keys or private IPs in public GitHub issues).
+- **Same-Origin PWA Boundary:** Never call `https://iett.pcislocked.net/v1/*` from external scripts or agents; it is strictly reserved for the official `iett-pwa` web app.
+- **Backoff & Prohibited Behavior:** Honor `HTTP 429` and `Retry-After` headers immediately; never run retry loops on `403`/`429`, never sweep all 811 routes, never send `?force=true`, and never probe blocked bulk/internal endpoints (`/v1/fleet`, `/v1/arac/*`, `/v1/traffic/segments`, `/arrivals/raw`).
+- **Self-Hosting:** For custom dashboards, continuous polling, or heavy workloads, deploy your own instance of `iett-middle` (see [`README.md`](./README.md) and [`PUBLIC_USAGE_POLICY.txt`](./PUBLIC_USAGE_POLICY.txt)).
+
+---
+
 ## 0. Absolute Red Lines (Zero-Tolerance Rules)
 
 ### Rule 0.0: Absolute Ban on Server Intervention & Remote Host Access (Never Touch the Server)

@@ -6,5 +6,9 @@ __pycache__
 *.pyo
 tests/
 .env*
+external_policy.json
+external_policy.*.json
+data/external_policy*.json
+!external_policy.example.json
 .ruff_cache
 .pytest_cache

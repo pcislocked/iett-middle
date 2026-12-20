@@ -1,10 +1,29 @@
 """Application configuration via environment variables / .env file."""
 
+import ipaddress
 import re
 import sys
+from functools import lru_cache
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_Network = ipaddress.IPv4Network | ipaddress.IPv6Network
+_DEFAULT_PROXY_IPS = (
+    "127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fd7a:115c:a1e0::/48"
+)
+
+
+@lru_cache(maxsize=8)
+def _proxy_networks(raw: str) -> tuple[_Network, ...]:
+    networks: list[_Network] = []
+    for token in raw.split(","):
+        try:
+            networks.append(ipaddress.ip_network(token.strip()))
+        except ValueError:
+            # A malformed explicit allowlist must never restore the default networks.
+            continue
+    return tuple(networks)
 
 
 class Settings(BaseSettings):
@@ -30,8 +49,8 @@ class Settings(BaseSettings):
     cache_ttl_search: int = 300
     cache_stale_ttl: int = 60
 
-    # Anti-scraping cardinality cap on /v1/routes/{hat_kodu}/buses per real IP
-    route_buses_distinct_limit: int = 15
+    # Anti-scraping cardinality cap on /v1/routes/{hat_kodu}/buses per client
+    route_buses_distinct_limit: int = 40
     route_buses_distinct_window_seconds: float = 300.0
 
     # On-demand fleet refresh — stale threshold (seconds)
@@ -47,9 +66,11 @@ class Settings(BaseSettings):
     ntcapi_ybs_username: str = "netuce"
     ntcapi_ybs_password: str = "n1!t8c7M1"
     ntcapi_user_agent: str | None = None
-    ntcapi_max_concurrency: int = 3
+    ntcapi_max_concurrency: int = 4
     ntcapi_min_interval: float = 0.35
-    ntcapi_max_per_window: int = 45
+    ntcapi_max_per_window: int = 60
+    external_ntcapi_max_concurrency: int = 2
+    external_ntcapi_max_per_window: int = 15
     ntcapi_window_seconds: float = 60.0
     ntcapi_ban_cooldown_seconds: float = 120.0
     ntcapi_consecutive_timeout_threshold: int = 3
@@ -110,6 +131,46 @@ class Settings(BaseSettings):
     allowed_referer_hosts: str = "iett.pcislocked.net,localhost,127.0.0.1"
     internal_api_token: str | None = None
     enable_docs: bool = False
+    trusted_proxy_ips: str = ""
+    trusted_pwa_proxy_ips: str = ""
+
+    @property
+    def effective_trusted_proxy_networks(self) -> tuple[_Network, ...]:
+        return _proxy_networks(self.trusted_proxy_ips.strip() or _DEFAULT_PROXY_IPS)
+
+    @property
+    def effective_trusted_pwa_proxy_networks(self) -> tuple[_Network, ...]:
+        if self.trusted_pwa_proxy_ips.strip():
+            return _proxy_networks(self.trusted_pwa_proxy_ips)
+        return self.effective_trusted_proxy_networks
+
+    enable_external_api_surface: bool = False
+    external_policy_file: str | None = None
+    allow_legacy_known_consumers: bool = False
+    external_public_base_url: str = "https://iettapi.pcislocked.net"
+    external_auth_fail_limit_per_min: int = 20
+    external_log_pseudonym_salt: str | None = None
+    rate_limit_log_interval_seconds: float = 10.0
+
+    enable_mcp: bool = False
+    mcp_max_body_bytes: int = 16384
+    mcp_allowed_origins: str = ""
+    mcp_require_api_key_for_foreign: bool = False
+    mcp_public_rpm_tr: int = 30
+    mcp_public_distinct_routes_tr: int = 15
+    mcp_public_rpm_foreign: int = 30
+    mcp_public_distinct_routes_foreign: int = 15
+    mcp_public_global_foreign_rpm: int = 180
+    mcp_control_rpm: int = 60
+    mcp_log_sample_rate: float = 1.0
+
+    @property
+    def effective_mcp_allowed_origins(self) -> frozenset[str]:
+        return frozenset(
+            origin
+            for item in self.mcp_allowed_origins.split(",")
+            if (origin := item.strip().rstrip("/"))
+        )
 
     @property
     def effective_allowed_referer_hosts(self) -> frozenset[str]:
@@ -134,7 +195,7 @@ class Settings(BaseSettings):
     vehicle_cache_path: str = "data/vehicles.db"
     stop_cache_path: str = "data/stops.db"
 
-    app_version: str = "0.5.0.2"
+    app_version: str = "0.5.0.3"
     proxy_notice_url: str = "https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md"
     usage_policy_url: str = (
         "https://github.com/pcislocked/iett-middle/blob/master/PUBLIC_USAGE_POLICY.txt"
