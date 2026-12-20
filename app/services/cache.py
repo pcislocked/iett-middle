@@ -16,7 +16,21 @@ logger = logging.getLogger(__name__)
 cache_hit_time: contextvars.ContextVar[Union[dict, float, None]] = contextvars.ContextVar(
     "cache_hit_time", default=None
 )
+_dep_deadlines: contextvars.ContextVar[list[float | None] | None] = contextvars.ContextVar(
+    "cache_dep_deadlines", default=None
+)
 _DYNAMIC_PREFIXES = ("stops:arrivals", "routes:announcements", "traffic", "arac:autodetail")
+
+
+def _record_dep_deadline(fresh_exp: float, stale_exp: float) -> None:
+    """Propagate minimum dependency expiration deadlines to an enclosing derived cache fetch."""
+    bounds = _dep_deadlines.get()
+    if bounds is None:
+        return
+    if bounds[0] is None or fresh_exp < bounds[0]:
+        bounds[0] = fresh_exp
+    if bounds[1] is None or stale_exp < bounds[1]:
+        bounds[1] = stale_exp
 
 
 def _set_cache_hit_time(val: float) -> None:
@@ -57,12 +71,14 @@ async def _cache_get_internal(key: str) -> tuple[Any, bool] | None:
                     _hits[ns] = _hits.get(ns, 0) + 1
                 if key.startswith(_DYNAMIC_PREFIXES):
                     _set_cache_hit_time(created_at)
+                _record_dep_deadline(fresh_exp, stale_exp)
                 return (value, True)
             elif now < stale_exp:
                 if len(_hits) < MAX_STATS_SIZE or ns in _hits:
                     _hits[ns] = _hits.get(ns, 0) + 1
                 if key.startswith(_DYNAMIC_PREFIXES):
                     _set_cache_hit_time(created_at)
+                _record_dep_deadline(fresh_exp, stale_exp)
                 return (value, False)
             # Expired: don't pop immediately so cache_get_or_fetch can fallback if upstream fails
         if len(_misses) < MAX_STATS_SIZE or ns in _misses:
@@ -109,6 +125,7 @@ async def cache_peek_unexpired(
                     _hits[ns] = _hits.get(ns, 0) + 1
                 if key.startswith(_DYNAMIC_PREFIXES):
                     _set_cache_hit_time(created_at)
+                _record_dep_deadline(fresh_exp, stale_exp)
                 return (value, is_fresh, entry)
         if len(_misses) < MAX_STATS_SIZE or ns in _misses:
             _misses[ns] = _misses.get(ns, 0) + 1
@@ -146,7 +163,14 @@ def track_background_task(task: asyncio.Task[Any]) -> None:
 
 
 async def cache_set(
-    key: str, value: Any, ttl: int, stale_ttl: int = 0, jitter: bool = False
+    key: str,
+    value: Any,
+    ttl: int,
+    stale_ttl: int = 0,
+    jitter: bool = False,
+    *,
+    max_fresh_exp: float | None = None,
+    max_stale_exp: float | None = None,
 ) -> None:
     if ttl < 0 or stale_ttl < 0:
         raise ValueError("ttl must be >= 0")
@@ -178,13 +202,22 @@ async def cache_set(
 
         now = time.monotonic()
         now_time = time.time()
+        fresh_exp = now + actual_ttl
+        stale_exp = now + actual_ttl + actual_stale
+        if max_fresh_exp is not None:
+            fresh_exp = min(fresh_exp, max_fresh_exp)
+        if max_stale_exp is not None:
+            stale_exp = min(stale_exp, max_stale_exp)
+        if stale_exp < fresh_exp:
+            stale_exp = fresh_exp
         _store.pop(key, None)
         _store[key] = (
             value,
-            now + actual_ttl,
-            now + actual_ttl + actual_stale,
+            fresh_exp,
+            stale_exp,
             now_time,
         )
+        _record_dep_deadline(fresh_exp, stale_exp)
         if key.startswith(_DYNAMIC_PREFIXES):
             _set_cache_hit_time(now_time)
     return None
@@ -417,16 +450,31 @@ async def cache_get_or_fetch_strict(
 
         async def _bg_refresh() -> None:
             try:
-                new_val, is_degraded = await fetcher()
-                if not is_degraded:
-                    await cache_set(key, new_val, ttl, effective_stale, jitter)
+                dep_bounds: list[float | None] = [None, None]
+                dep_token = _dep_deadlines.set(dep_bounds)
+                try:
+                    new_val, is_degraded = await fetcher()
+                finally:
+                    _dep_deadlines.reset(dep_token)
+                now_mono = time.monotonic()
+                dep_fresh_expired = dep_bounds[0] is not None and dep_bounds[0] <= now_mono
+                if not is_degraded and not dep_fresh_expired:
+                    await cache_set(
+                        key,
+                        new_val,
+                        ttl,
+                        effective_stale,
+                        jitter,
+                        max_fresh_exp=dep_bounds[0],
+                        max_stale_exp=dep_bounds[1],
+                    )
                     entry = _store.get(key)
                     created_at = entry[3] if entry is not None else None
                     if not fut.done():
                         fut.set_result((new_val, created_at, False))
                 else:
                     if not fut.done():
-                        fut.set_result((new_val, None, True))
+                        fut.set_result((new_val, None, is_degraded))
             except SkipCache as e:
                 if not fut.done():
                     fut.set_result((e.value, None, False))
@@ -494,10 +542,25 @@ async def _coalesced_strict_fetch(
             raise
 
     try:
-        val, is_degraded = await fetcher()
+        dep_bounds: list[float | None] = [None, None]
+        dep_token = _dep_deadlines.set(dep_bounds)
+        try:
+            val, is_degraded = await fetcher()
+        finally:
+            _dep_deadlines.reset(dep_token)
         created_at_val: float | None = None
-        if not is_degraded:
-            await cache_set(key, val, ttl, effective_stale, jitter)
+        now_mono = time.monotonic()
+        dep_fresh_expired = dep_bounds[0] is not None and dep_bounds[0] <= now_mono
+        if not is_degraded and not dep_fresh_expired:
+            await cache_set(
+                key,
+                val,
+                ttl,
+                effective_stale,
+                jitter,
+                max_fresh_exp=dep_bounds[0],
+                max_stale_exp=dep_bounds[1],
+            )
             entry = _store.get(key)
             created_at_val = entry[3] if entry is not None else None
         if not fut.done():

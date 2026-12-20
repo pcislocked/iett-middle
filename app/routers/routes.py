@@ -33,6 +33,11 @@ from app.services.cache import (
     track_background_task,
 )
 from app.services.iett_client import IettApiError, IettClient
+from app.services.iett_parser import (
+    SoapPayloadError,
+    has_upstream_error_indicator,
+    validate_utf8_text,
+)
 from app.services.mobiett_client import MobiettClient
 from app.services.ntcapi_client import NtcApiError
 from app.utils.http import call_optional_async
@@ -290,16 +295,20 @@ async def get_route_buses(
                 logger.warning("Failed to get route metadata for hat_id: %s", exc)
                 hat_id = None
             if hat_id is not None:
+                from app.deps import get_fleet_generation, get_plate_by_kapino_async, update_fleet
+
+                fleet_gen_before = get_fleet_generation()
                 buses = await ntcapi_client.get_route_buses_ybs(hat_id, hat_kodu, session)
                 if buses:
-                    from app.deps import get_plate_by_kapino_async, update_fleet
-
+                    plate_memo: dict[str, str | None] = {}
                     for i, b in enumerate(buses):
                         if not b.plate and b.kapino:
-                            pl = await get_plate_by_kapino_async(b.kapino)
+                            if b.kapino not in plate_memo:
+                                plate_memo[b.kapino] = await get_plate_by_kapino_async(b.kapino)
+                            pl = plate_memo[b.kapino]
                             if pl:
                                 buses[i] = b.model_copy(update={"plate": pl})
-                    update_fleet(buses, is_full_snapshot=False)
+                    update_fleet(buses, is_full_snapshot=False, expected_gen=fleet_gen_before)
                     return buses
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -310,15 +319,16 @@ async def get_route_buses(
 
         # ── secondary: IETT SOAP GetHatOtoKonum ────────────────────────────────
         try:
+            from app.deps import get_fleet_generation, update_fleet
+
+            fleet_gen_soap = get_fleet_generation()
             client = IettClient(session)
             buses = await asyncio.wait_for(
                 client.get_route_buses(hat_kodu, use_mobiett=False),
                 timeout=8.0,
             )
             if buses:
-                from app.deps import update_fleet
-
-                update_fleet(buses, is_full_snapshot=False)
+                update_fleet(buses, is_full_snapshot=False, expected_gen=fleet_gen_soap)
                 return buses
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -588,7 +598,17 @@ async def _fetch_global_anns_shared(
     try:
         client = IettClient(get_session())
         announcements = await asyncio.wait_for(client.get_announcements(), timeout=3.0)
-        raw_items = [a.model_dump() for a in announcements]
+        raw_items: list[dict[str, Any]] = []
+        for a in announcements:
+            dumped = a.model_dump()
+            for field_name in ("route_code", "route_name", "type", "updated_at", "message"):
+                val = dumped.get(field_name)
+                if isinstance(val, str):
+                    try:
+                        validate_utf8_text(val, field_name)
+                    except SoapPayloadError as exc:
+                        raise IettApiError(f"Invalid Unicode in global announcement: {exc}") from exc
+            raw_items.append(dumped)
         # Serialize positive cache write & negative-marker clear under _global_anns_lock
         # (strict lock order: _global_anns_lock -> cache._lock) so a concurrent /batch
         # negative write cannot interleave and leave an unmarked negative entry in _store.
@@ -804,7 +824,7 @@ async def get_route_announcements(
                     stop_malformed = False
                     parsed_for_stop: list[dict[str, Any]] = []
                     for item in res_list:
-                        if not isinstance(item, dict):
+                        if not isinstance(item, dict) or has_upstream_error_indicator(item):
                             stop_malformed = True
                             break
                         hat_raw = item.get("HAT")
@@ -815,6 +835,17 @@ async def get_route_announcements(
                             or (bilgi_raw is not None and not isinstance(bilgi_raw, str))
                             or (upd_raw is not None and not isinstance(upd_raw, str))
                         ):
+                            stop_malformed = True
+                            break
+                        try:
+                            for fname, fval in (
+                                ("HAT", hat_raw),
+                                ("BILGI", bilgi_raw),
+                                ("GUNCELLEME_SAATI", upd_raw),
+                            ):
+                                if fval is not None:
+                                    validate_utf8_text(fval, fname)
+                        except SoapPayloadError:
                             stop_malformed = True
                             break
                         if hat_raw and _normalize_hat_kodu(hat_raw) == hat_kodu:
@@ -841,24 +872,38 @@ async def get_route_announcements(
                 if failed_stop_fetches > 0:
                     stops_failed = True
 
-            # 4. Merge, validate, and deduplicate BEFORE caching
+            # 4. Merge, validate (including UTF-8), and deduplicate BEFORE caching
             seen_messages: set[str] = set()
             final_anns: list[dict[str, Any]] = []
 
-            for ann in global_anns + stop_anns:
-                if not isinstance(ann, dict):
-                    continue
-                normalized = {
-                    "route_code": str(ann.get("route_code") or ""),
-                    "route_name": str(ann.get("route_name") or ""),
-                    "type": str(ann.get("type") or ""),
-                    "updated_at": str(ann.get("updated_at") or ""),
-                    "message": str(ann.get("message") or ""),
-                }
-                msg = normalized["message"].strip()
-                if msg and msg not in seen_messages:
-                    seen_messages.add(msg)
-                    final_anns.append(Announcement.model_validate(normalized).model_dump())
+            for is_global, source_list in ((True, global_anns), (False, stop_anns)):
+                for ann in source_list:
+                    if not isinstance(ann, dict):
+                        if is_global:
+                            global_failed = True
+                        else:
+                            stops_failed = True
+                        continue
+                    normalized = {
+                        "route_code": str(ann.get("route_code") or ""),
+                        "route_name": str(ann.get("route_name") or ""),
+                        "type": str(ann.get("type") or ""),
+                        "updated_at": str(ann.get("updated_at") or ""),
+                        "message": str(ann.get("message") or ""),
+                    }
+                    try:
+                        for fname, fval in normalized.items():
+                            validate_utf8_text(fval, fname)
+                    except SoapPayloadError:
+                        if is_global:
+                            global_failed = True
+                        else:
+                            stops_failed = True
+                        continue
+                    msg = normalized["message"].strip()
+                    if msg and msg not in seen_messages:
+                        seen_messages.add(msg)
+                        final_anns.append(Announcement.model_validate(normalized).model_dump())
 
             # Only fail with 502 when upstream error leaves zero usable announcements;
             # preserve usable notices from surviving sources with degraded header & SkipCache.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from typing import Any
 
 import aiohttp
@@ -97,6 +98,21 @@ async def read_bounded_text(
             return raw_b.decode(charset, errors="replace")
 
     raise TypeError(f"Unsupported response type for read_bounded_text: {type(resp)}")
+
+
+async def read_bounded_json(
+    resp: Any,
+    max_bytes: int = MAX_UPSTREAM_RESPONSE_BYTES,
+) -> Any:
+    """Read and JSON-decode an upstream response with bounded bytes and offloaded parsing."""
+    if isinstance(resp, aiohttp.ClientResponse):
+        text = await read_bounded_text(resp, max_bytes=max_bytes)
+        return await asyncio.to_thread(json.loads, text)
+    if hasattr(resp, "json") and callable(resp.json):
+        res: Any = resp.json()
+        return await res if inspect.isawaitable(res) else res
+    text = await read_bounded_text(resp, max_bytes=max_bytes)
+    return await asyncio.to_thread(json.loads, text)
 
 
 async def call_optional_async(

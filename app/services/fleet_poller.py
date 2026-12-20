@@ -21,25 +21,11 @@ async def refresh_fleet_once() -> None:
 
     logger.debug("Fleet refresh triggered")
     try:
-        import math
-
-        from app.models.bus import BusPosition  # noqa: PLC0415
+        from app.services.iett_parser import is_valid_bus_position  # noqa: PLC0415
 
         client = IettClient(get_session())
         raw_buses = await client.get_all_buses()
-        buses = [
-            b
-            for b in raw_buses
-            if not isinstance(b, BusPosition)
-            or (
-                bool((b.kapino or "").strip())
-                and math.isfinite(b.latitude)
-                and math.isfinite(b.longitude)
-                and not (b.latitude == 0.0 and b.longitude == 0.0)
-                and -90.0 <= b.latitude <= 90.0
-                and -180.0 <= b.longitude <= 180.0
-            )
-        ]
+        buses = [b for b in raw_buses if is_valid_bus_position(b)]
         # Empty and unparseable/corrupt SOAP responses both yield zero usable buses.
         if not buses:
             logger.warning("Fleet refresh returned no usable buses, keeping current snapshot")

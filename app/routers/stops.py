@@ -14,7 +14,6 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from app.config import settings
 from app.deps import (
-    get_plate_by_kapino,
     get_plate_by_kapino_async,
     get_session,
     get_stop_info_by_code,
@@ -24,7 +23,6 @@ from app.deps import (
     record_stops_batch,
     search_stops_in_memory,
 )
-from app.deps import get_plate_by_kapino as _deps_get_plate_by_kapino
 from app.models.bus import Arrival
 from app.models.canonical import CanonicalArrival
 from app.models.route import Announcement
@@ -37,6 +35,11 @@ from app.services.cache import (
     cache_get_or_fetch_strict,
 )
 from app.services.iett_client import IettApiError, IettClient
+from app.services.iett_parser import (
+    SoapPayloadError,
+    has_upstream_error_indicator,
+    validate_utf8_text,
+)
 from app.services.ntcapi_client import NtcApiError
 from app.utils.http import call_optional_async
 from app.utils.search_normalize import compact_key, score_match, tokenize
@@ -52,13 +55,6 @@ _MAX_FORCE_TRACKED = 5000
 def _reset_arrivals_force_cooldown() -> None:
     """Clear per-stop force-refresh cooldown map (for tests)."""
     _arrivals_force_last.clear()
-
-
-async def _lookup_plate_async(kapino: str) -> str | None:
-    """Resolve plate off the event loop while remaining compatible with test patches on get_plate_by_kapino."""
-    if get_plate_by_kapino is not _deps_get_plate_by_kapino:
-        return get_plate_by_kapino(kapino)
-    return await get_plate_by_kapino_async(kapino)
 
 
 def _haversine_m(user_lat: float, user_lon: float, stop_lat: float, stop_lon: float) -> float:
@@ -401,12 +397,16 @@ async def get_arrivals(
                 if d and normalizers.arrivals.is_destination_incomplete(d):
                     a["destination"] = re.sub(r"^[\s-]+|[\s-]+$", "", d).strip()
 
-            # Enrich missing plates via in-memory fleet/cache or NTCAPI bus location
+            # Enrich missing plates via deduplicated async fleet/cache lookups or NTCAPI bus location
+            plate_memo: dict[str, str | None] = {}
             missing_plates: list[str] = []
             for a in canonical:
                 k = a.get("kapino")
-                if k and not a.get("plate") and not await _lookup_plate_async(k):
-                    missing_plates.append(k)
+                if k and not a.get("plate"):
+                    if k not in plate_memo:
+                        plate_memo[k] = await get_plate_by_kapino_async(k)
+                    if not plate_memo[k]:
+                        missing_plates.append(k)
 
             async def _resolve_plate(k: str) -> None:
                 try:
@@ -415,11 +415,12 @@ async def get_arrivals(
                     )
                     if loc and loc.get("plate"):
                         record_plate_mapping(k, loc["plate"])
+                        plate_memo[k] = loc["plate"]
                 except Exception as exc:
                     logger.debug("Failed to resolve plate for %s: %s", k, exc)
 
             if missing_plates:
-                unique_missing = list(set(missing_plates))
+                unique_missing = list(dict.fromkeys(missing_plates))
                 await asyncio.gather(
                     *[_resolve_plate(k) for k in unique_missing], return_exceptions=True
                 )
@@ -427,7 +428,9 @@ async def get_arrivals(
             for a in canonical:
                 k = a.get("kapino")
                 if not a.get("plate") and k:
-                    pl = await _lookup_plate_async(k)
+                    if k not in plate_memo or plate_memo[k] is None:
+                        plate_memo[k] = await get_plate_by_kapino_async(k)
+                    pl = plate_memo[k]
                     if pl:
                         a["plate"] = pl
 
@@ -511,11 +514,16 @@ async def get_arrivals(
             jitter=False,
         )
 
-    # Enrich with plate from in-memory fleet store (free, O(1) by kapino).
+    # Enrich with plate using request-local deduplicated async lookups.
+    response_plate_memo: dict[str, str | None] = {}
     result = []
     for a in arrivals_data:
         kapino = a.get("kapino")
-        plate = a.get("plate") or (await _lookup_plate_async(kapino) if kapino else None)
+        plate = a.get("plate")
+        if not plate and kapino:
+            if kapino not in response_plate_memo:
+                response_plate_memo[kapino] = await get_plate_by_kapino_async(kapino)
+            plate = response_plate_memo[kapino]
         result.append(Arrival.model_validate({**a, "plate": plate}))
     return result
 
@@ -708,7 +716,7 @@ async def get_stop_announcements(
 
             # Add global announcements
             for ann in global_list:
-                if not isinstance(ann, dict):
+                if not isinstance(ann, dict) or has_upstream_error_indicator(ann):
                     global_failed = True
                     continue
                 msg_raw = ann.get("message")
@@ -718,17 +726,21 @@ async def get_stop_announcements(
                 ):
                     global_failed = True
                     continue
-                msg = (msg_raw or "").strip()
-                route_code = (rc_raw or "").strip().upper()
-                key_tuple = (route_code, msg)
-                if msg and key_tuple not in seen:
-                    normalized = {
-                        "route_code": route_code,
-                        "route_name": str(ann.get("route_name") or ""),
-                        "type": str(ann.get("type") or ""),
-                        "updated_at": str(ann.get("updated_at") or ""),
-                        "message": msg,
-                    }
+                normalized = {
+                    "route_code": (rc_raw or "").strip().upper(),
+                    "route_name": str(ann.get("route_name") or ""),
+                    "type": str(ann.get("type") or ""),
+                    "updated_at": str(ann.get("updated_at") or ""),
+                    "message": (msg_raw or "").strip(),
+                }
+                try:
+                    for fname, fval in normalized.items():
+                        validate_utf8_text(fval, fname)
+                except SoapPayloadError:
+                    global_failed = True
+                    continue
+                key_tuple = (normalized["route_code"], normalized["message"])
+                if normalized["message"] and key_tuple not in seen:
                     combined.append(Announcement.model_validate(normalized).model_dump())
                     seen.add(key_tuple)
 
@@ -736,7 +748,7 @@ async def get_stop_announcements(
             stop_entries: list[dict[str, Any]] = []
             stop_malformed = False
             for ann in stop_list:
-                if not isinstance(ann, dict):
+                if not isinstance(ann, dict) or has_upstream_error_indicator(ann):
                     stop_malformed = True
                     break
                 msg_raw = ann.get("BILGI")
@@ -747,6 +759,17 @@ async def get_stop_announcements(
                     or (rc_raw is not None and not isinstance(rc_raw, str))
                     or (upd_raw is not None and not isinstance(upd_raw, str))
                 ):
+                    stop_malformed = True
+                    break
+                try:
+                    for fname, fval in (
+                        ("BILGI", msg_raw),
+                        ("HAT", rc_raw),
+                        ("GUNCELLEME_SAATI", upd_raw),
+                    ):
+                        if fval is not None:
+                            validate_utf8_text(fval, fname)
+                except SoapPayloadError:
                     stop_malformed = True
                     break
                 msg = (msg_raw or "").strip()

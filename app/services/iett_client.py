@@ -389,7 +389,10 @@ class IettClient:
             f"{settings.iett_rest_base}/tr/RouteStation/GetRouteByStation",
             params={"dcode": dcode, "langid": "1"},
         )
-        return await asyncio.to_thread(parse_routes_from_html, html)
+        try:
+            return await asyncio.to_thread(parse_routes_from_html, html, strict=True)
+        except SoapPayloadError as exc:
+            raise IettApiError(f"Malformed routes HTML for stop {dcode}: {exc}") from exc
 
     async def get_stop_arrivals_via(self, dcode_origin: str, dcode_via: str) -> list[Arrival]:
         """Arrivals at origin that will also pass through via stop."""

@@ -211,9 +211,16 @@ def close_connection() -> None:
         _is_fallback = False
 
 
-def _count_rows_readonly(db_file: Path, table_name: str) -> tuple[bool, int]:
-    """Open an existing SQLite file strictly read-only without creating files or running DDL."""
-    uri = f"{db_file.resolve().as_uri()}?mode=ro"
+def _count_rows_readonly(
+    db_file: Path, table_name: str, *, immutable: bool = False
+) -> tuple[bool, int]:
+    """Open an existing SQLite file strictly read-only without creating files or running DDL.
+
+    When `immutable=True`, SQLite performs zero write/WAL/SHM creation syscalls, making
+    cold inspection safe even on read-only filesystem mounts.
+    """
+    query = "mode=ro&immutable=1" if immutable else "mode=ro"
+    uri = f"{db_file.resolve().as_uri()}?{query}"
     conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
     try:
         conn.row_factory = sqlite3.Row
@@ -232,8 +239,10 @@ def _count_rows_readonly(db_file: Path, table_name: str) -> tuple[bool, int]:
 def get_cache_info() -> dict[str, Any]:
     """Return sanitized, strictly read-only diagnostics for the persistent vehicle SQLite cache.
 
-    Never initializes the database, creates directories/files, executes DDL, or pins fallbacks.
+    Never initializes the database, creates directories/files/WAL sidecars, executes DDL,
+    or pins fallbacks.
     """
+    is_fallback = False
     try:
         with _init_lock:
             initialized = _initialized
@@ -242,6 +251,7 @@ def get_cache_info() -> dict[str, Any]:
             storage = _storage_kind
             is_fallback = _is_fallback
             primary_conn = _primary_conn
+            cur_gen = _conn_gen
 
         if initialized:
             if is_mem:
@@ -263,8 +273,23 @@ def get_cache_info() -> dict[str, Any]:
                     "is_fallback": is_fallback,
                     "count": count,
                 }
+            # Active WAL-enabled SQLite: prefer this thread's already-open connection if valid,
+            # else open strictly read-only (falling back to immutable=1 on read-only mounts).
+            local_conn = getattr(_local, "conn", None)
+            if local_conn is not None and getattr(_local, "conn_gen", -1) == cur_gen:
+                row = local_conn.execute("SELECT COUNT(*) AS cnt FROM vehicle_cache;").fetchone()
+                return {
+                    "backend": "sqlite",
+                    "storage": storage,
+                    "is_fallback": is_fallback,
+                    "count": int(row["cnt"]) if row else 0,
+                }
             if active_path:
-                _, count = _count_rows_readonly(Path(active_path), "vehicle_cache")
+                db_p = Path(active_path)
+                try:
+                    _, count = _count_rows_readonly(db_p, "vehicle_cache", immutable=False)
+                except sqlite3.Error:
+                    _, count = _count_rows_readonly(db_p, "vehicle_cache", immutable=True)
                 return {
                     "backend": "sqlite",
                     "storage": storage,
@@ -296,7 +321,16 @@ def get_cache_info() -> dict[str, Any]:
                 "is_fallback": False,
                 "count": 0,
             }
-        has_table, count = _count_rows_readonly(p, "vehicle_cache")
+        # Avoid opening an uncheckpointed cold WAL file (which would attempt O_RDWR|O_CREAT on -wal/-shm).
+        if Path(f"{p}-wal").exists():
+            return {
+                "backend": "sqlite",
+                "storage": "uninitialized",
+                "is_fallback": False,
+                "count": 0,
+            }
+        # Checkpointed cold file: immutable=1 performs zero write/WAL/SHM syscalls.
+        has_table, count = _count_rows_readonly(p, "vehicle_cache", immutable=True)
         return {
             "backend": "sqlite",
             "storage": "configured" if has_table else "uninitialized",
@@ -308,7 +342,7 @@ def get_cache_info() -> dict[str, Any]:
         return {
             "backend": "error",
             "storage": "error",
-            "is_fallback": True,
+            "is_fallback": is_fallback,
             "count": 0,
         }
 

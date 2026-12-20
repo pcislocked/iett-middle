@@ -135,6 +135,7 @@ class TrafficClient:
                 if not ep.is_available():
                     continue
 
+                dispatch_gen = ep.failure_gen
                 attempt_budget = min(6.0, remaining)
                 try:
                     async with self._session.get(
@@ -148,7 +149,7 @@ class TrafficClient:
                         ),
                     ) as resp:
                         if resp.status == 429:
-                            ep.mark_success()
+                            ep.mark_success(expected_gen=dispatch_gen)
                             delay = parse_retry_after(resp.headers.get("Retry-After"))
                             _traffic_throttled_until = max(
                                 _traffic_throttled_until, time.monotonic() + delay
@@ -158,7 +159,7 @@ class TrafficClient:
                             )
                         resp.raise_for_status()
                         text = await read_bounded_text(resp)
-                        ep.mark_success()
+                        ep.mark_success(expected_gen=dispatch_gen)
                     return await asyncio.to_thread(json.loads, text)
                 except _TrafficThrottled as exc:
                     raise IettApiError("Traffic API rate limit exceeded") from exc
@@ -167,6 +168,7 @@ class TrafficClient:
                         delay = parse_retry_after(
                             proxy_exc.headers.get("Retry-After") if proxy_exc.headers else None
                         )
+                        ep.mark_connect_throttled(delay)
                         _traffic_throttled_until = max(
                             _traffic_throttled_until, time.monotonic() + delay
                         )
@@ -188,7 +190,7 @@ class TrafficClient:
                         )
                     else:
                         # Healthy tunnel reached upstream; do not cascade across proxies on upstream error
-                        ep.mark_success()
+                        ep.mark_success(expected_gen=dispatch_gen)
                         logger.warning(
                             "Traffic API upstream HTTP %s via proxy for %s; not retrying pool.",
                             resp_exc.status,
@@ -256,13 +258,18 @@ class TrafficClient:
                     or isinstance(cong_raw, bool)
                 ):
                     continue
+                seg_id = int(seg_raw)
+                speed_kmh = int(spd_raw)
+                congestion = int(cong_raw)
+                if seg_id <= 0 or not (0 <= speed_kmh <= 250) or congestion not in _CONGESTION_LABELS:
+                    continue
                 ts_raw = r.get("D", "")
                 ts = ts_raw if isinstance(ts_raw, str) else ""
                 result.append(
                     TrafficSegment(
-                        segment_id=int(seg_raw),
-                        speed_kmh=int(spd_raw),
-                        congestion=int(cong_raw),
+                        segment_id=seg_id,
+                        speed_kmh=speed_kmh,
+                        congestion=congestion,
                         timestamp=ts,
                     )
                 )

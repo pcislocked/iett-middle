@@ -6,6 +6,7 @@ All functions take raw text (XML/HTML string) and return typed lists.
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, cast
 from xml.etree import ElementTree as ET
@@ -26,7 +27,11 @@ _KAPINO_RE = re.compile(r"\b[A-Z]+-?\d+\b")
 
 
 def _normalize_kapino(raw: Any) -> str:
-    k = str(raw or "").strip()
+    if not isinstance(raw, str):
+        return ""
+    k = raw.strip()
+    if not k:
+        return ""
     m = re.match(r"^([A-Za-z]{1,2})(\d+)$", k)
     if m:
         return f"{m.group(1)}-{m.group(2)}"
@@ -35,6 +40,52 @@ def _normalize_kapino(raw: Any) -> str:
 
 class SoapPayloadError(ValueError):
     """Raised when a SOAP XML envelope or its embedded JSON payload is malformed."""
+
+
+def validate_utf8_text(text: str, field_name: str = "text") -> str:
+    """Reject lone Unicode surrogates or unencodable strings before caching or serialization."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise SoapPayloadError(f"Invalid Unicode surrogate in {field_name}") from exc
+    return text
+
+
+def has_upstream_error_indicator(obj: dict[str, Any]) -> bool:
+    """Return True if an upstream JSON object carries an explicit nonempty error indicator."""
+    for err_key in ("error", "Error", "ERROR", "errorMessage", "hata", "HATA"):
+        if err_key in obj:
+            val = obj[err_key]
+            if val not in (None, False, "", [], {}):
+                return True
+    if obj.get("isSuccess") is False or obj.get("success") is False:
+        return True
+    return False
+
+
+def is_valid_coordinates(lat: Any, lon: Any) -> tuple[float, float] | None:
+    """Validate and coerce finite, non-(0,0), in-range WGS-84 coordinates."""
+    if lat is None or lon is None or isinstance(lat, bool) or isinstance(lon, bool):
+        return None
+    try:
+        lat_f = float(lat)
+        lon_f = float(lon)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (math.isfinite(lat_f) and math.isfinite(lon_f)):
+        return None
+    if (lat_f == 0.0 and lon_f == 0.0) or not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
+        return None
+    return (lat_f, lon_f)
+
+
+def is_valid_bus_position(bus: Any) -> bool:
+    """Return True iff bus is a BusPosition with valid non-empty string kapino and valid coordinates."""
+    if not isinstance(bus, BusPosition):
+        return False
+    if not isinstance(bus.kapino, str) or not bus.kapino.strip():
+        return False
+    return is_valid_coordinates(bus.latitude, bus.longitude) is not None
 
 
 def _extract_soap_json(xml_text: str, result_tag: str) -> list[dict[str, Any]]:
@@ -83,8 +134,6 @@ def parse_all_fleet_xml(xml_text: str) -> list[BusPosition]:
 
     Keys are CAPITALISED in this endpoint.
     """
-    import math
-
     records = _extract_soap_json(xml_text, "GetFiloAracKonum_jsonResult")
     result: list[BusPosition] = []
     for r in records:
@@ -92,24 +141,10 @@ def parse_all_fleet_xml(xml_text: str) -> list[BusPosition]:
             continue
         try:
             kapino = _normalize_kapino(r.get("KapiNo"))
-            lat_raw = r.get("Enlem")
-            lon_raw = r.get("Boylam")
-            if (
-                not kapino
-                or lat_raw is None
-                or lon_raw is None
-                or isinstance(lat_raw, bool)
-                or isinstance(lon_raw, bool)
-            ):
+            coords = is_valid_coordinates(r.get("Enlem"), r.get("Boylam"))
+            if not kapino or coords is None:
                 continue
-            latitude = float(lat_raw)
-            longitude = float(lon_raw)
-            if (
-                not (math.isfinite(latitude) and math.isfinite(longitude))
-                or (latitude == 0.0 and longitude == 0.0)
-                or not (-90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0)
-            ):
-                continue
+            latitude, longitude = coords
             # IETT API uses Turkish dotless-ı: key may be "Hız", "HIZ", or "Hiz"
             speed_raw = next(
                 (r[k] for k in ("Hiz", "H\u0131z", "HIZ", "hiz", "h\u0131z") if k in r),
@@ -148,8 +183,6 @@ def parse_route_fleet_xml(xml_text: str) -> list[BusPosition]:
 
     Keys are lowercase in this endpoint (different from all-fleet!).
     """
-    import math
-
     records = _extract_soap_json(xml_text, "GetHatOtoKonum_jsonResult")
     result: list[BusPosition] = []
     for r in records:
@@ -157,24 +190,10 @@ def parse_route_fleet_xml(xml_text: str) -> list[BusPosition]:
             continue
         try:
             kapino = _normalize_kapino(r.get("kapino"))
-            lat_raw = r.get("enlem")
-            lon_raw = r.get("boylam")
-            if (
-                not kapino
-                or lat_raw is None
-                or lon_raw is None
-                or isinstance(lat_raw, bool)
-                or isinstance(lon_raw, bool)
-            ):
+            coords = is_valid_coordinates(r.get("enlem"), r.get("boylam"))
+            if not kapino or coords is None:
                 continue
-            latitude = float(lat_raw)
-            longitude = float(lon_raw)
-            if (
-                not (math.isfinite(latitude) and math.isfinite(longitude))
-                or (latitude == 0.0 and longitude == 0.0)
-                or not (-90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0)
-            ):
-                continue
+            latitude, longitude = coords
             guzergah_raw = r.get("guzergahkodu")
             guzergah = guzergah_raw if isinstance(guzergah_raw, str) else ""
             # Extract G/D from e.g. "14M_G_D0" or "14M_D_D0"
@@ -242,14 +261,34 @@ def parse_stop_arrivals_html(html: str) -> list[Arrival]:
 # ---------------------------------------------------------------------------
 
 
-def parse_routes_from_html(html: str) -> set[str]:
-    """Parse GetRouteByStation HTML fragment — returns set of route codes."""
+def parse_routes_from_html(html: str, *, strict: bool = False) -> set[str]:
+    """Parse GetRouteByStation HTML fragment — returns set of route codes.
+
+    When `strict=True`, distinguishes legitimate empty route fragments from
+    full error pages or unrecognized service-unavailable HTML.
+    """
+    if strict and html is not None:
+        validate_utf8_text(html, "GetRouteByStation HTML")
     soup = BeautifulSoup(html, "html.parser")
-    return {
+    routes = {
         span.text.strip()
         for item in soup.select("div.line-item")
         for span in item.select("a > span:first-child")
+        if span.text.strip()
     }
+    if routes or not strict:
+        return routes
+
+    stripped = html.strip()
+    if not stripped:
+        return set()
+
+    # Recognized empty fragment from IETT RouteStation widget
+    if soup.select_one("div.line-list, div.line-item") is not None:
+        return set()
+
+    # Any non-empty unrecognized markup (e.g., HTTP 200 service-unavailable / WAF / HTML error shell)
+    raise SoapPayloadError("Unrecognized GetRouteByStation HTML payload (missing line-list markup)")
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +344,8 @@ def parse_announcements_xml(xml_text: str, *, strict: bool = False) -> list[Anno
                 raise SoapPayloadError("Announcement entry in SOAP JSON is not an object")
             continue
         if strict:
+            if has_upstream_error_indicator(r):
+                raise SoapPayloadError("Announcement record contains upstream error indicator")
             raw_hatkodu = r.get("HATKODU")
             raw_mesaj = r.get("MESAJ")
             if not isinstance(raw_hatkodu, str) or not isinstance(raw_mesaj, str):
@@ -323,6 +364,14 @@ def parse_announcements_xml(xml_text: str, *, strict: bool = False) -> list[Anno
                     raise SoapPayloadError(
                         f"Announcement record field {field_name} must be string or null"
                     )
+            validate_utf8_text(raw_hatkodu, "HATKODU")
+            validate_utf8_text(raw_mesaj, "MESAJ")
+            if raw_hat is not None:
+                validate_utf8_text(raw_hat, "HAT")
+            if raw_tip is not None:
+                validate_utf8_text(raw_tip, "TIP")
+            if raw_upd is not None:
+                validate_utf8_text(raw_upd, "GUNCELLEME_SAATI")
             try:
                 result.append(
                     Announcement(

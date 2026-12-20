@@ -91,7 +91,9 @@ class MobiettClient:
                 timeout=aiohttp.ClientTimeout(total=8.0, connect=3.0, sock_connect=3.0),
             ) as resp:
                 resp.raise_for_status()
-                return await resp.json()
+                from app.utils.http import read_bounded_json
+
+                return await read_bounded_json(resp)
         except aiohttp.ClientResponseError as e:
             if e.status == 401:
                 MobiettClient._access_token = None
@@ -162,6 +164,11 @@ class MobiettClient:
     async def get_stop_announcements(self, dcode: str) -> list[dict[str, Any]]:
         """Get stop-status traffic announcements from ybs."""
         from app.services.iett_client import IettApiError
+        from app.services.iett_parser import (
+            SoapPayloadError,
+            has_upstream_error_indicator,
+            validate_utf8_text,
+        )
 
         res = await self._post_service(
             "ybs",
@@ -177,6 +184,8 @@ class MobiettClient:
 
         if not isinstance(res, dict):
             raise IettApiError(f"Malformed Mobiett stop-status response type: {type(res).__name__}")
+        if has_upstream_error_indicator(res):
+            raise IettApiError(f"Mobiett stop-status returned top-level error envelope for {dcode}")
         if not res:
             return []
         key = str(dcode)
@@ -188,7 +197,7 @@ class MobiettClient:
             return []
         if not isinstance(data, dict):
             raise IettApiError(f"Malformed Mobiett stop-status entry for {key}")
-        if "error" in data and "duyuru" not in data:
+        if has_upstream_error_indicator(data):
             raise IettApiError(f"Mobiett stop-status returned error envelope for {key}")
 
         duyuru = data.get("duyuru")
@@ -201,11 +210,20 @@ class MobiettClient:
         for item in duyuru:
             if not isinstance(item, dict):
                 raise IettApiError(f"Malformed Mobiett announcement entry for {key}")
+            if has_upstream_error_indicator(item):
+                raise IettApiError(f"Mobiett announcement entry returned error for {key}")
             for field in ("HAT", "BILGI", "GUNCELLEME_SAATI"):
                 val = item.get(field)
-                if val is not None and not isinstance(val, str):
-                    raise IettApiError(
-                        f"Malformed Mobiett announcement field {field} for {key}"
-                    )
+                if val is not None:
+                    if not isinstance(val, str):
+                        raise IettApiError(
+                            f"Malformed Mobiett announcement field {field} for {key}"
+                        )
+                    try:
+                        validate_utf8_text(val, field)
+                    except SoapPayloadError as exc:
+                        raise IettApiError(
+                            f"Invalid Unicode in Mobiett announcement field {field} for {key}"
+                        ) from exc
             validated.append(item)
         return validated

@@ -1582,3 +1582,363 @@ class TestAstraRound3Hardening:
         finally:
             vehicle_cache.close_connection()
             stop_cache.close_connection()
+
+
+class TestAstraRound4Hardening:
+    def test_mobiett_explicit_error_with_empty_duyuru_is_uncached(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        empty_soap_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">'
+            '<soap:Body><GetDuyurular_jsonResponse xmlns="http://tempuri.org/">'
+            "<GetDuyurular_jsonResult>[]</GetDuyurular_jsonResult>"
+            "</GetDuyurular_jsonResponse></soap:Body></soap:Envelope>"
+        )
+
+        async def mock_soap_post(*args, **kwargs):
+            return empty_soap_xml
+
+        async def mock_get_routes(*args, **kwargs):
+            return ["500T"]
+
+        monkeypatch.setattr("app.services.iett_client.IettClient._soap_post", mock_soap_post)
+        monkeypatch.setattr("app.routers.stops.get_routes_at_stop", mock_get_routes)
+        monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
+        monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
+
+        for payload in (
+            {"error": "down", "225652": None},
+            {"225652": {"error": "down", "duyuru": []}},
+            {"225652": {"duyuru": [{"error": "down"}]}},
+        ):
+            _store.clear()
+
+            async def mock_mobiett_post(self, service: str, params: dict, _p=payload):
+                return _p
+
+            monkeypatch.setattr(
+                "app.services.mobiett_client.MobiettClient._post_service",
+                mock_mobiett_post,
+            )
+            r = client.get("/v1/stops/225652/announcements")
+            assert r.status_code == 502, f"Expected 502 for payload {payload!r}, got {r.status_code}"
+            assert "stops:announcements:225652" not in _store
+
+    def test_invalid_unicode_never_enters_announcement_cache(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        surrogate_soap_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">'
+            '<soap:Body><GetDuyurular_jsonResponse xmlns="http://tempuri.org/">'
+            '<GetDuyurular_jsonResult>[{"HATKODU":"500T","MESAJ":"bad \\ud800 surrogate"}]</GetDuyurular_jsonResult>'
+            "</GetDuyurular_jsonResponse></soap:Body></soap:Envelope>"
+        )
+
+        async def mock_soap_post(*args, **kwargs):
+            return surrogate_soap_xml
+
+        async def mock_get_routes(*args, **kwargs):
+            return ["500T"]
+
+        async def mock_empty_mobiett(self, dcode: str):
+            return []
+
+        monkeypatch.setattr("app.services.iett_client.IettClient._soap_post", mock_soap_post)
+        monkeypatch.setattr("app.routers.stops.get_routes_at_stop", mock_get_routes)
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+            mock_empty_mobiett,
+        )
+        monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
+        monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
+
+        r_stop = client.get("/v1/stops/225652/announcements")
+        assert r_stop.status_code == 502
+        assert "stops:announcements:225652" not in _store
+        assert "routes:announcements:global" not in _store
+
+        # Batch returns degraded empty without 500 or caching invalid surrogate
+        r_batch = client.get("/v1/routes/announcements/batch?routes=500T")
+        assert r_batch.status_code == 200
+        assert r_batch.json() == []
+
+        # Mobiett lone surrogate must also return 502 cleanly (never 500) and stay uncached
+        _store.clear()
+        valid_soap_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">'
+            '<soap:Body><GetDuyurular_jsonResponse xmlns="http://tempuri.org/">'
+            "<GetDuyurular_jsonResult>[]</GetDuyurular_jsonResult>"
+            "</GetDuyurular_jsonResponse></soap:Body></soap:Envelope>"
+        )
+
+        async def mock_valid_soap(*args, **kwargs):
+            return valid_soap_xml
+
+        async def mock_surrogate_mobiett(self, dcode: str):
+            return [{"HAT": "500T", "BILGI": "bad \ud800 surrogate"}]
+
+        monkeypatch.setattr("app.services.iett_client.IettClient._soap_post", mock_valid_soap)
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+            mock_surrogate_mobiett,
+        )
+        r_stop2 = client.get("/v1/stops/225652/announcements")
+        assert r_stop2.status_code == 502
+        assert "stops:announcements:225652" not in _store
+
+    async def test_malformed_fleet_identity_and_ybs_coordinates_preserve_snapshot(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.services import ntcapi_client as ntc_mod
+        from app.services.iett_parser import parse_all_fleet_xml
+
+        corrupt_id_xml = (
+            "<soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'>"
+            "<soap:Body><GetFiloAracKonum_jsonResponse xmlns='http://tempuri.org/'>"
+            '<GetFiloAracKonum_jsonResult>['
+            '{"KapiNo":true,"Enlem":41.05,"Boylam":29.01},'
+            '{"KapiNo":{"bad":1},"Enlem":41.05,"Boylam":29.01},'
+            '{"KapiNo":["A-1"],"Enlem":41.05,"Boylam":29.01}'
+            "]</GetFiloAracKonum_jsonResult>"
+            "</GetFiloAracKonum_jsonResponse></soap:Body></soap:Envelope>"
+        )
+        assert parse_all_fleet_xml(corrupt_id_xml) == []
+
+        async def mock_ybs_call(session, alias, data):
+            return [
+                {"K_ARAC_KAPINUMARASI": "C-466", "ENLEM": 0, "BOYLAM": 0, "SISTEMSAATI": "10:00:00"},
+                {"K_ARAC_KAPINUMARASI": True, "ENLEM": 41.05, "BOYLAM": 29.01, "SISTEMSAATI": "10:00:00"},
+                {"K_ARAC_KAPINUMARASI": "C-467", "ENLEM": 41.05, "BOYLAM": 29.01, "SISTEMSAATI": "10:00:05"},
+            ]
+
+        monkeypatch.setattr(ntc_mod, "_call_service", mock_ybs_call)
+        positions = await ntc_mod.get_route_buses_ybs(497, "14M", MagicMock())
+        assert [p.kapino for p in positions] == ["C-467"]
+
+    async def test_delayed_plate_lookup_cannot_overwrite_newer_fleet(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.deps import clear_fleet_store, get_fleet_snapshot, get_trail, update_fleet
+        from app.models.bus import BusPosition
+
+        clear_fleet_store()
+        try:
+            update_fleet(
+                [
+                    BusPosition(
+                        kapino="C-466",
+                        latitude=41.00,
+                        longitude=29.00,
+                        last_seen="09:59:55",
+                        route_code="14M",
+                    )
+                ],
+                is_full_snapshot=True,
+            )
+
+            plate_lookup_started = asyncio.Event()
+            release_plate_lookup = asyncio.Event()
+
+            async def slow_plate_lookup(kapino: str) -> str | None:
+                plate_lookup_started.set()
+                await release_plate_lookup.wait()
+                return "34 HO 3200"
+
+            async def mock_ybs(hat_id, hat_kodu, session):
+                return [
+                    BusPosition(
+                        kapino="C-466",
+                        latitude=41.01,
+                        longitude=29.01,
+                        last_seen="10:00:00",
+                        route_code="14M",
+                    )
+                ]
+
+            monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
+            monkeypatch.setattr("app.deps.get_plate_by_kapino_async", slow_plate_lookup)
+            monkeypatch.setattr("app.routers.routes.ntcapi_client.get_route_buses_ybs", mock_ybs)
+            monkeypatch.setattr(
+                "app.routers.routes.ntcapi_client.get_route_metadata",
+                AsyncMock(return_value=[{"hat_id": 497}]),
+            )
+
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                route_task = asyncio.create_task(ac.get("/v1/routes/14M/buses"))
+                await plate_lookup_started.wait()
+
+                update_fleet(
+                    [
+                        BusPosition(
+                            kapino="C-466",
+                            latitude=41.05,
+                            longitude=29.05,
+                            last_seen="10:00:04",
+                            route_code="14M",
+                        )
+                    ],
+                    is_full_snapshot=True,
+                )
+
+                release_plate_lookup.set()
+                resp = await route_task
+                assert resp.status_code == 200
+
+            snap = {b["kapino"]: b for b in get_fleet_snapshot()}
+            assert snap["C-466"]["latitude"] == 41.05
+            assert snap["C-466"]["longitude"] == 29.05
+            assert snap["C-466"]["last_seen"] == "10:00:04"
+            assert snap["C-466"]["plate"] == "34 HO 3200"
+            trail_ts = [pt["ts"] for pt in get_trail("C-466")]
+            assert "10:00:04" not in trail_ts
+        finally:
+            clear_fleet_store()
+
+    def test_derived_announcement_expiry_is_bounded_by_source(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = time.monotonic()
+        global_fresh_exp = now + 1.5
+        global_stale_exp = now + 31.5
+        _store["routes:announcements:global"] = (
+            [],
+            global_fresh_exp,
+            global_stale_exp,
+            time.time(),
+        )
+
+        async def mock_route_stops(*args, **kwargs):
+            return []
+
+        monkeypatch.setattr("app.routers.routes.get_route_stops", mock_route_stops)
+        r = client.get("/v1/routes/500T/announcements")
+        assert r.status_code == 200
+        assert r.json() == []
+        assert "routes:announcements:500T" in _store
+        _, derived_fresh_exp, derived_stale_exp, _ = _store["routes:announcements:500T"]
+        assert derived_fresh_exp <= global_fresh_exp + 1e-6
+        assert derived_stale_exp <= global_stale_exp + 1e-6
+
+    async def test_proxy_late_success_and_cross_client_connect_backoff(
+        self,
+        session: aiohttp.ClientSession,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        p1 = "http://admin:supersecretpw@10.147.20.49:8888"
+        router = soap_router_mod.SoapRouteManager()
+        ep = router.get_endpoint(p1)
+
+        dispatch_gen = ep.failure_gen
+        ep.mark_failure()
+        assert ep.is_healthy is False
+        ep.mark_success(expected_gen=dispatch_gen)
+        assert ep.is_healthy is False
+        assert ep.is_available() is False
+
+        router2 = soap_router_mod.SoapRouteManager()
+        router2._direct_healthy = False
+        router2._last_direct_failure = time.monotonic()
+        monkeypatch.setattr(soap_router_mod, "soap_router", router2)
+        monkeypatch.setattr(settings, "soap_proxy_urls", p1)
+        monkeypatch.setattr(settings, "soap_proxy_min_interval", 0.0)
+
+        def fail_connect_429(url, *, data=None, headers=None, timeout=None, proxy=None):
+            raise aiohttp.ClientHttpProxyError(
+                request_info=MagicMock(),
+                history=(),
+                status=429,
+                message="Too Many Requests",
+                headers={"Retry-After": "120"},
+            )
+
+        monkeypatch.setattr(session, "post", fail_connect_429)
+        with pytest.raises(soap_router_mod._UpstreamThrottled):
+            await router2.post(
+                session,
+                "https://api.ibb.gov.tr/test",
+                b"<req/>",
+                {},
+                aiohttp.ClientTimeout(total=5.0),
+            )
+        assert router2.get_endpoint(p1).is_available() is False
+
+        with pytest.raises(IettApiError, match="No healthy SOAP proxy available"):
+            await router2.acquire_proxy([p1], set(), max_wait=1.0)
+
+        router3 = soap_router_mod.SoapRouteManager()
+        router3._direct_healthy = False
+        router3._last_direct_failure = time.monotonic()
+
+        def fail_invalid_url(url, *, data=None, headers=None, timeout=None, proxy=None):
+            raise aiohttp.InvalidURL(p1)
+
+        monkeypatch.setattr(session, "post", fail_invalid_url)
+        with caplog.at_level("WARNING"):
+            with pytest.raises(IettApiError) as exc_info:
+                await router3.post(
+                    session,
+                    "https://api.ibb.gov.tr/test",
+                    b"<req/>",
+                    {},
+                    aiohttp.ClientTimeout(total=5.0),
+                )
+        assert "supersecretpw" not in str(exc_info.value)
+        assert "supersecretpw" not in caplog.text
+
+    def test_malformed_routes_html_and_invalid_traffic_bounds_preserve_integrity(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.services.iett_parser import SoapPayloadError, parse_routes_from_html
+
+        with pytest.raises(SoapPayloadError):
+            parse_routes_from_html(
+                "<html><body><h1>503 Service Unavailable</h1></body></html>", strict=True
+            )
+        assert parse_routes_from_html('<div class="line-list"></div>', strict=True) == set()
+
+        parsed = TrafficClient._parse_segments(
+            [
+                {"S": "1001", "V": "-10", "C": "3", "D": "ts"},
+                {"S": "1002", "V": "40", "C": "99", "D": "ts"},
+                {"S": "0", "V": "40", "C": "3", "D": "ts"},
+                {"S": "1003", "V": "45", "C": "3", "D": "ts"},
+            ]
+        )
+        assert [seg.segment_id for seg in parsed] == [1003]
+
+    def test_cold_health_checkpointed_wal_database_is_strictly_read_only(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        db_file = tmp_path / "vehicles_ro.db"
+        vehicle_cache.close_connection()
+        monkeypatch.setattr(settings, "vehicle_cache_path", str(db_file))
+        try:
+            vehicle_cache.upsert_vehicle("C-900", "34 RO 900")
+            conn = vehicle_cache.get_db_connection()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            vehicle_cache.close_connection()
+
+            wal_file = Path(f"{db_file}-wal")
+            shm_file = Path(f"{db_file}-shm")
+            if wal_file.exists():
+                wal_file.unlink()
+            if shm_file.exists():
+                shm_file.unlink()
+
+            info = vehicle_cache.get_cache_info()
+            assert info == {
+                "backend": "sqlite",
+                "storage": "configured",
+                "is_fallback": False,
+                "count": 1,
+            }
+            assert not wal_file.exists()
+            assert not shm_file.exists()
+            assert vehicle_cache._initialized is False
+        finally:
+            vehicle_cache.close_connection()

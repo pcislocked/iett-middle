@@ -13,7 +13,12 @@ from app.services.iett_client import IettApiError
 
 class TestRefreshFleetOnce:
     async def test_success_updates_fleet(self) -> None:
-        mock_buses = [MagicMock(), MagicMock()]
+        from app.models.bus import BusPosition
+
+        mock_buses = [
+            BusPosition(kapino="A-001", latitude=41.05, longitude=29.01, last_seen="10:00:00"),
+            BusPosition(kapino="C-325", latitude=41.08, longitude=29.02, last_seen="10:00:05"),
+        ]
         mock_client = AsyncMock()
         mock_client.get_all_buses.return_value = mock_buses
 

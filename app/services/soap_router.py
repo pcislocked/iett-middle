@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit, urlunsplit
@@ -32,6 +33,8 @@ from app.utils.http import read_bounded_text
 from app.utils.lock import LazyLock
 
 logger = logging.getLogger(__name__)
+
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
 
 
 def _redact_proxy_url(url: str) -> str:
@@ -47,6 +50,19 @@ def _redact_proxy_url(url: str) -> str:
         return urlunsplit((parts.scheme, f"***@{host}{port}", parts.path, parts.query, parts.fragment))
     except Exception:
         return "<redacted-proxy>"
+
+
+def _sanitize_exception(exc: BaseException | None) -> str:
+    """Format an exception cleanly with any embedded URL credentials stripped."""
+    if exc is None:
+        return "none"
+    if isinstance(exc, aiohttp.ClientResponseError):
+        status = getattr(exc, "status", None)
+        return f"{type(exc).__name__}(status={status})"
+    raw = _URL_USERINFO_RE.sub(r"\1***@", str(exc))
+    if not raw:
+        return type(exc).__name__
+    return f"{type(exc).__name__}: {raw}"
 
 
 class _UpstreamThrottled(aiohttp.ClientError):
@@ -82,6 +98,8 @@ class ProxyEndpoint:
         self.is_healthy: bool = True
         self.last_failure: float = 0.0
         self.consecutive_failures: int = 0
+        self.failure_gen: int = 0
+        self.throttled_until: float = 0.0
         self.last_call: float = 0.0
         self.history: list[float] = []
 
@@ -90,8 +108,10 @@ class ProxyEndpoint:
         exponent = min(max(0, self.consecutive_failures - 1), 10)
         return min(self.MAX_COOLDOWN_SECONDS, base_cooldown * (3**exponent))
 
-    def mark_success(self) -> None:
-        """Mark proxy healthy after an upstream TLS session succeeded."""
+    def mark_success(self, expected_gen: int | None = None) -> None:
+        """Mark proxy healthy unless a newer failure or throttle occurred after dispatch."""
+        if expected_gen is not None and self.failure_gen != expected_gen:
+            return
         self.is_healthy = True
         self.consecutive_failures = 0
 
@@ -100,13 +120,22 @@ class ProxyEndpoint:
         self.is_healthy = False
         self.last_failure = time.monotonic()
         self.consecutive_failures += 1
+        self.failure_gen += 1
         return self.effective_cooldown(base_cooldown)
 
+    def mark_connect_throttled(self, delay: float) -> None:
+        """Record a gateway-level CONNECT 429 throttle shared across SOAP and Traffic callers."""
+        self.throttled_until = max(self.throttled_until, time.monotonic() + max(0.0, delay))
+        self.failure_gen += 1
+
     def is_available(self, cooldown: float | None = None) -> bool:
-        """Check if endpoint is healthy or past its failure cooldown."""
+        """Check if endpoint is healthy, not CONNECT-throttled, and past its failure cooldown."""
+        now = time.monotonic()
+        if now < self.throttled_until:
+            return False
         if not self.is_healthy:
             wait = self.effective_cooldown() if cooldown is None else cooldown
-            if (time.monotonic() - self.last_failure) < wait:
+            if (now - self.last_failure) < wait:
                 return False
         return True
 
@@ -377,6 +406,7 @@ class SoapRouteManager:
                 logger.debug("SOAP proxy %s entered cooldown during spacing wait; skipping.", safe_proxy)
                 continue
 
+            dispatch_gen = ep.failure_gen
             proxy_headers = dict(headers)
             proxy_headers["User-Agent"] = settings.user_agent(via_proxy=True)
 
@@ -389,7 +419,7 @@ class SoapRouteManager:
                     proxy=ep.url,
                 ) as resp:
                     text = await self._read_response(resp)
-                    ep.mark_success()
+                    ep.mark_success(expected_gen=dispatch_gen)
                     return text
             except _UpstreamThrottled:
                 raise
@@ -398,6 +428,7 @@ class SoapRouteManager:
                     delay = _retry_delay(
                         proxy_exc.headers.get("Retry-After") if proxy_exc.headers else None
                     )
+                    ep.mark_connect_throttled(delay)
                     self._throttled_until = max(self._throttled_until, time.monotonic() + delay)
                     raise _UpstreamThrottled(
                         f"SOAP proxy CONNECT rate limit exceeded (Retry-After={delay:.0f}s)"
@@ -421,7 +452,7 @@ class SoapRouteManager:
                         cooldown,
                     )
                 else:
-                    ep.mark_success()
+                    ep.mark_success(expected_gen=dispatch_gen)
                     logger.warning(
                         "SOAP upstream returned HTTP %s via proxy %s; not retrying pool.",
                         resp_exc.status,
@@ -440,10 +471,12 @@ class SoapRouteManager:
 
         from app.services.iett_client import IettApiError
 
+        safe_direct = _sanitize_exception(direct_exc)
+        safe_proxy_err = _sanitize_exception(last_proxy_exc)
         err_msg = (
-            f"SOAP upstream unavailable (direct: {direct_exc}, proxies: {last_proxy_exc})"
+            f"SOAP upstream unavailable (direct: {safe_direct}, proxies: {safe_proxy_err})"
             if direct_exc
-            else f"SOAP proxy call failed: {last_proxy_exc}"
+            else f"SOAP proxy call failed: {safe_proxy_err}"
         )
         raise IettApiError(err_msg)
 

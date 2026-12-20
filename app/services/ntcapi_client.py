@@ -45,7 +45,11 @@ def _ntcapi_user_agent() -> str:
 
 
 def _normalize_kapino(raw: Any) -> str:
-    k = str(raw or "").strip()
+    if not isinstance(raw, str):
+        return ""
+    k = raw.strip()
+    if not k:
+        return ""
     m = re.match(r"^([A-Za-z]{1,2})(\d+)$", k)
     if m:
         return f"{m.group(1)}-{m.group(2)}"
@@ -154,7 +158,9 @@ async def _call_service(
                 text = await read_bounded_text(resp, max_bytes=64 * 1024)
                 raise NtcApiError(f"Service call '{alias}' failed {resp.status}: {text[:200]}")
             else:
-                return await resp.json()
+                from app.utils.http import read_bounded_json
+
+                return await read_bounded_json(resp)
     except NtcApiError:
         raise
     except Exception as exc:
@@ -390,16 +396,19 @@ async def get_route_buses_ybs(
     raw: list[dict] = await _call_service(session, "ybs", payload)
     if not isinstance(raw, list):
         return []
+    from app.services.iett_parser import is_valid_coordinates
+
     positions: list[BusPosition] = []
     for item in raw:
         if not isinstance(item, dict):
             continue
-        try:
-            lat = float(item["ENLEM"])
-            lon = float(item["BOYLAM"])
-        except (KeyError, TypeError, ValueError):
+        kapino = _normalize_kapino(item.get("K_ARAC_KAPINUMARASI"))
+        coords = is_valid_coordinates(item.get("ENLEM"), item.get("BOYLAM"))
+        if not kapino or coords is None:
             continue
-        guzergah = item.get("K_GUZERGAH_GUZERGAHKODU") or ""
+        lat, lon = coords
+        guzergah_raw = item.get("K_GUZERGAH_GUZERGAHKODU")
+        guzergah = guzergah_raw if isinstance(guzergah_raw, str) else ""
         direction_letter: str | None = None
         for p in guzergah.split("_"):
             if p in ("G", "D"):
@@ -407,15 +416,20 @@ async def get_route_buses_ybs(
                 break
         seq = item.get("H_GOREV_DURAK_GECIS_SIRANO")
         try:
-            stop_seq: int | None = int(seq) if seq is not None and str(seq).strip() else None
+            stop_seq: int | None = (
+                int(seq)
+                if seq is not None and not isinstance(seq, bool) and str(seq).strip()
+                else None
+            )
         except (ValueError, TypeError):
             stop_seq = None
+        last_seen_raw = item.get("SISTEMSAATI")
         positions.append(
             BusPosition(
-                kapino=_normalize_kapino(item.get("K_ARAC_KAPINUMARASI")),
+                kapino=kapino,
                 latitude=lat,
                 longitude=lon,
-                last_seen=item.get("SISTEMSAATI") or "",
+                last_seen=last_seen_raw if isinstance(last_seen_raw, str) else "",
                 route_code=hat_kodu or None,
                 direction_letter=direction_letter,
                 stop_sequence=stop_seq,

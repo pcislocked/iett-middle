@@ -99,7 +99,11 @@ def _safe_float(value: Any) -> float | None:
 
 def _normalize_kapino(raw: Any) -> str:
     """Ensure kapino follows the X-ZZZZ pattern if applicable."""
-    k = str(raw or "").strip()
+    if not isinstance(raw, str):
+        return ""
+    k = raw.strip()
+    if not k:
+        return ""
     m = re.match(r"^([A-Za-z]{1,2})(\d+)$", k)
     if m:
         return f"{m.group(1)}-{m.group(2)}"

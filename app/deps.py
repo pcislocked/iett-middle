@@ -85,21 +85,30 @@ _fleet_refresh_task: asyncio.Task | None = None
 # kapino (upper) → last known route_code (survives when bus parks / goes offline)
 _kapino_last_route: dict[str, str] = {}
 _kapino_updated_at: dict[str, float] = {}
+_fleet_update_gen: int = 0
+_kapino_update_gen: dict[str, int] = {}
 
 
 _known_plate_mappings: dict[str, str] = {}
 
 
+def get_fleet_generation() -> int:
+    """Return the current monotonic fleet update generation counter."""
+    return _fleet_update_gen
+
+
 def clear_fleet_store() -> None:
     """Clear all in-memory fleet state (used for test teardown)."""
-    global _fleet_updated_at, _fleet_updated_at_mono
+    global _fleet_updated_at, _fleet_updated_at_mono, _fleet_update_gen
     _fleet_updated_at = _fleet_updated_at_mono = None
+    _fleet_update_gen = 0
     _fleet.clear()
     _clean_fleet.clear()
     _plate_fleet.clear()
     _trail.clear()
     _kapino_last_route.clear()
     _kapino_updated_at.clear()
+    _kapino_update_gen.clear()
     _known_plate_mappings.clear()
 
 
@@ -400,9 +409,38 @@ def get_last_route_by_kapino(kapino: str) -> str | None:
     return _kapino_last_route.get(kapino.upper())
 
 
-def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> None:  # noqa: C901
-    """Called by the background poller.  Updates fleet dict and trail deques."""
-    global _fleet_updated_at, _fleet_updated_at_mono  # noqa: PLW0603
+def _parse_hhmmss_seconds(raw: Any) -> int | None:
+    """Extract HH:MM:SS time-of-day seconds from IETT last_seen strings for ordering checks."""
+    if not isinstance(raw, str):
+        return None
+    m = re.search(r"(\d{2}):(\d{2}):(\d{2})", raw)
+    if not m:
+        return None
+    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return None
+    return hh * 3600 + mm * 60 + ss
+
+
+def _is_strictly_older_observation(candidate_ts: Any, current_ts: Any) -> bool:
+    """Return True if candidate_ts is clearly older than current_ts (ignoring midnight wrap)."""
+    c_sec = _parse_hhmmss_seconds(candidate_ts)
+    cur_sec = _parse_hhmmss_seconds(current_ts)
+    if c_sec is None or cur_sec is None:
+        return False
+    diff = cur_sec - c_sec
+    # Within a 6-hour same-day window, positive diff means candidate is older than current
+    return 0 < diff < 6 * 3600
+
+
+def update_fleet(
+    buses: list[BusPosition],
+    is_full_snapshot: bool = True,
+    *,
+    expected_gen: int | None = None,
+) -> None:  # noqa: C901
+    """Called by the background poller or route enrichment. Updates fleet dict and trail deques."""
+    global _fleet_updated_at, _fleet_updated_at_mono, _fleet_update_gen  # noqa: PLW0603
     from app.config import settings  # noqa: PLC0415
 
     # Max trail entries = (trail_minutes * 60) / poll_interval, rounded up
@@ -411,9 +449,25 @@ def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> Non
         int(settings.fleet_trail_minutes * 60 / settings.fleet_poll_interval) + 1,
     )
 
+    _fleet_update_gen += 1
+    current_gen = _fleet_update_gen
+
     for b in buses:
         k = b.kapino
         prev = _fleet.get(k)
+
+        # Prevent delayed non-full enrichment (e.g. waiting on async plate lookup) from
+        # overwriting a newer fleet snapshot or corrupting trail history.
+        if not is_full_snapshot and prev is not None:
+            superseded_by_gen = (
+                expected_gen is not None and _kapino_update_gen.get(k, 0) > expected_gen
+            )
+            older_ts = _is_strictly_older_observation(b.last_seen, prev.get("last_seen"))
+            if superseded_by_gen or older_ts:
+                if b.plate and not prev.get("plate"):
+                    prev["plate"] = b.plate
+                continue
+
         prev_lat = prev.get("latitude") if prev is not None else None
         prev_lon = prev.get("longitude") if prev is not None else None
         # Append previous position to trail when bus actually moved
@@ -470,6 +524,7 @@ def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> Non
                 if dumped.get(field) is None and prev.get(field) is not None:
                     dumped[field] = prev[field]
         _fleet[k] = dumped
+        _kapino_update_gen[k] = current_gen
         # Persist last known route even when bus later goes offline / parks
         if b.route_code:
             _kapino_last_route[k.upper()] = b.route_code.strip().upper()
