@@ -697,7 +697,7 @@ async def get_usage_policy(request: Request) -> JSONResponse:
 
 @app.get("/v1/time", tags=["system"])
 @app.get("/time", tags=["system"], include_in_schema=False)
-@limiter.limit("120/minute")
+@limiter.limit("600/minute")
 async def get_server_time(request: Request):
     """Return the current server time synchronized via NTP (TÜBİTAK UME)."""
     now_utc = datetime.datetime.now(datetime.timezone.utc)

@@ -9,6 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Added & Fixed
 - **MCP Protocol Version Negotiation (`2025-11-25` Google Gemini Compatibility):** Expanded Streamable HTTP `/mcp` support to revisions `2025-11-25`, `2025-06-18`, and `2025-03-26`, echoing negotiated versions in both `initialize` results and `MCP-Protocol-Version` response headers and gracefully negotiating newer client revisions on `initialize` instead of returning HTTP `400`.
 - **MCP Branding, Icons & Read-Only Tool Metadata (`2025-11-25`):** Added `serverInfo` display identity (`title: "İETT Canlı Otobüs"`, `description`, `websiteUrl`, `icons`), served same-origin Sarı Hat brand icons on `/icon.png`, `/icon.svg`, and `/favicon.ico` (with `deploy/api-proxy/nginx.conf` pass-through), and added Turkish display `title` + `readOnlyHint` annotations to all 8 MCP tools.
+- **PWA Home/Favorites Rate-Limit & Governor Calibration:** Raised cached PWA inbound ceilings (`default_limits` & `/v1/stops/{dcode}` `1200/min`, `/arrivals`/`/routes`/`/announcements`/`/info`/`/time` `600/min`, `/nearby` `240/min`, `/announcements/global|official` `300/180/min`), bumped internal `ntcapi` governor defaults (`6` concurrent / `0.25s` interval / `90 req / 60s`, keeping external `2` conc / `15 req / 60s` and live-route `/buses` limits unchanged), and raised Watchdog `ntcapi:rate_limit` threshold from `5` to `25` throttles / `300s`.
 
 ---
 

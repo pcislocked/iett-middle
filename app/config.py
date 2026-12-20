@@ -66,9 +66,9 @@ class Settings(BaseSettings):
     ntcapi_ybs_username: str = "netuce"
     ntcapi_ybs_password: str = "n1!t8c7M1"
     ntcapi_user_agent: str | None = None
-    ntcapi_max_concurrency: int = 4
-    ntcapi_min_interval: float = 0.35
-    ntcapi_max_per_window: int = 60
+    ntcapi_max_concurrency: int = 6
+    ntcapi_min_interval: float = 0.25
+    ntcapi_max_per_window: int = 90
     external_ntcapi_max_concurrency: int = 2
     external_ntcapi_max_per_window: int = 15
     ntcapi_window_seconds: float = 60.0
@@ -91,7 +91,7 @@ class Settings(BaseSettings):
     watchdog_alert_cooldown_seconds: int = 900
     watchdog_error_spike_threshold: int = 15
     watchdog_error_window_seconds: int = 300
-    watchdog_ntcapi_throttle_threshold: int = 5
+    watchdog_ntcapi_throttle_threshold: int = 25
     watchdog_ntcapi_throttle_window_seconds: int = 300
     watchdog_fleet_stale_seconds: int = 1800
     watchdog_startup_grace_seconds: int = 180
