@@ -929,7 +929,7 @@ class TestStreamableHttpMcpAndDiscovery:
         assert init_gemini.json()["result"]["protocolVersion"] == "2025-11-25"
         assert init_gemini.headers.get("mcp-protocol-version") == "2025-11-25"
         server_info = init_gemini.json()["result"]["serverInfo"]
-        assert server_info["title"] == "İETT Canlı Otobüs"
+        assert server_info["title"] == "iett-pwa (pcislocked)"
         assert server_info["websiteUrl"] == "https://iett.pcislocked.net"
         assert server_info["icons"][0]["src"] == "https://iettapi.pcislocked.net/icon.png"
         assert server_info["icons"][0]["mimeType"] == "image/png"
@@ -975,6 +975,9 @@ class TestStreamableHttpMcpAndDiscovery:
             "get_route_schedule",
             "get_announcements",
             "get_traffic_index",
+            "get_nearby_departures",
+            "get_stop_overview",
+            "get_route_overview",
         ]
 
     def test_mcp_tools_m1_m2_limits_and_privacy_safe_logging(

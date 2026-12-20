@@ -579,17 +579,9 @@ async def get_routes_at_stop_endpoint(
     return await get_routes_at_stop(dcode)
 
 
-@router.get("/{dcode}", response_model=StopDetail)
-@limiter.limit("1200/minute")
-async def get_stop_detail(
-    request: Request,
-    dcode: str = Path(..., pattern=r"^\d{4,10}$"),
-) -> StopDetail:
+async def fetch_stop_detail_data(dcode: str) -> dict[str, Any]:
+    """Fetch cached stop detail dict (reused by /v1/stops/{dcode}, /v1/home/bundle, and MCP)."""
     dcode = dcode.strip()
-    """Get basic details for a specific stop.
-    
-    Returns the exact name and geographic coordinates of the stop. This data is heavily cached.
-    """
     key = f"stops:detail:{dcode}"
 
     async def _fetch() -> dict[str, Any]:
@@ -642,13 +634,23 @@ async def get_stop_detail(
         record_stops_batch([item_dict])
         return item_dict
 
-    detail_data = await cache_get_or_fetch(
+    return await cache_get_or_fetch(
         key,
         settings.cache_ttl_stops,
         _fetch,
         stale_ttl=settings.cache_stale_ttl,
         jitter=True,
     )
+
+
+@router.get("/{dcode}", response_model=StopDetail)
+@limiter.limit("1200/minute")
+async def get_stop_detail(
+    request: Request,
+    dcode: str = Path(..., pattern=r"^\d{4,10}$"),
+) -> StopDetail:
+    """Get basic details for a specific stop."""
+    detail_data = await fetch_stop_detail_data(dcode)
     return StopDetail.model_validate(detail_data)
 
 
