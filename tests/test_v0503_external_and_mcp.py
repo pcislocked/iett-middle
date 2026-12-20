@@ -696,6 +696,21 @@ class TestStreamableHttpMcpAndDiscovery:
         assert root.json()["docs"] == "/llms.txt"
         assert root.json()["mcp"] == "/mcp"
 
+        icon_png = client.get("/icon.png")
+        assert icon_png.status_code == 200
+        assert icon_png.headers["content-type"] == "image/png"
+        assert icon_png.content.startswith(b"\x89PNG\r\n\x1a\n")
+
+        favicon = client.head("/favicon.ico")
+        assert favicon.status_code == 200
+        assert favicon.headers["content-type"] == "image/png"
+        assert favicon.content == b""
+
+        icon_svg = client.get("/icon.svg")
+        assert icon_svg.status_code == 200
+        assert "image/svg+xml" in icon_svg.headers["content-type"]
+        assert b"<svg" in icon_svg.content
+
     def test_mcp_protocol_envelopes_origin_validation_and_methods(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -913,6 +928,12 @@ class TestStreamableHttpMcpAndDiscovery:
         assert init_gemini.status_code == 200
         assert init_gemini.json()["result"]["protocolVersion"] == "2025-11-25"
         assert init_gemini.headers.get("mcp-protocol-version") == "2025-11-25"
+        server_info = init_gemini.json()["result"]["serverInfo"]
+        assert server_info["title"] == "İETT Canlı Otobüs"
+        assert server_info["websiteUrl"] == "https://iett.pcislocked.net"
+        assert server_info["icons"][0]["src"] == "https://iettapi.pcislocked.net/icon.png"
+        assert server_info["icons"][0]["mimeType"] == "image/png"
+        assert server_info["icons"][1]["src"] == "https://iettapi.pcislocked.net/icon.svg"
 
         # Future client revision on initialize negotiates cleanly to latest supported revision
         init_future = client.post(
@@ -940,7 +961,11 @@ class TestStreamableHttpMcpAndDiscovery:
         )
         assert listed.status_code == 200
         assert listed.headers.get("mcp-protocol-version") == "2025-11-25"
-        tool_names = [t["name"] for t in listed.json()["result"]["tools"]]
+        tools = listed.json()["result"]["tools"]
+        assert all(
+            t.get("title") and t.get("annotations", {}).get("readOnlyHint") is True for t in tools
+        )
+        tool_names = [t["name"] for t in tools]
         assert tool_names == [
             "search_stops",
             "get_nearby_stops",

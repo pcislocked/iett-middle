@@ -15,7 +15,7 @@ from typing import Any, cast
 import aiohttp
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
@@ -29,6 +29,9 @@ _outgoing = logging.getLogger("iett.outgoing")
 _outgoing.setLevel(logging.INFO)
 
 _LLMS_TXT_PATH = Path(__file__).resolve().parent.parent / "llms.txt"
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_ICON_PNG_PATH = _STATIC_DIR / "icon-192.png"
+_ICON_SVG_PATH = _STATIC_DIR / "logo.svg"
 _LLMS_TXT_FALLBACK = (
     "# iett-middle\n\n"
     "Read-only Istanbul IETT transit gateway.\n"
@@ -45,7 +48,16 @@ def _load_llms_txt() -> str:
         return _LLMS_TXT_FALLBACK
 
 
+def _load_static_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return b""
+
+
 _LLMS_TXT_CONTENT = _load_llms_txt()
+_ICON_PNG_BYTES = _load_static_bytes(_ICON_PNG_PATH)
+_ICON_SVG_BYTES = _load_static_bytes(_ICON_SVG_PATH)
 
 _rate_limit_warn_last: float | None = None
 _rate_limit_warn_suppressed: int = 0
@@ -364,7 +376,9 @@ async def add_cache_timestamp_header(request: Request, call_next):
 
 _HEALTH_PATHS = frozenset({"/health", "/healthz", "/v1/health"})
 _DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
-_PUBLIC_DISCOVERY_PATHS = frozenset({"/", "/llms.txt", "/v1/policy"})
+_PUBLIC_DISCOVERY_PATHS = frozenset(
+    {"/", "/llms.txt", "/v1/policy", "/icon.png", "/icon.svg", "/favicon.ico"}
+)
 
 
 def _has_same_origin_browser_signal(request: Request) -> bool:
@@ -598,6 +612,41 @@ async def get_llms_txt(request: Request) -> PlainTextResponse:
         headers={
             "Cache-Control": "public, max-age=3600",
             "Link": f'<{base}/llms.txt>; rel="canonical"',
+        },
+    )
+
+
+@app.api_route("/icon.png", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/favicon.ico", methods=["GET", "HEAD"], include_in_schema=False)
+@limiter.limit("120/minute")
+async def get_brand_icon_png(request: Request) -> Response:
+    """Serve same-origin 192x192 PNG brand icon for MCP clients and favicons."""
+    if not _ICON_PNG_BYTES:
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    return Response(
+        content=_ICON_PNG_BYTES if request.method == "GET" else b"",
+        media_type="image/png",
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "Access-Control-Allow-Origin": "*",
+            "Content-Length": str(len(_ICON_PNG_BYTES)),
+        },
+    )
+
+
+@app.api_route("/icon.svg", methods=["GET", "HEAD"], include_in_schema=False)
+@limiter.limit("120/minute")
+async def get_brand_icon_svg(request: Request) -> Response:
+    """Serve same-origin SVG brand icon for MCP clients."""
+    if not _ICON_SVG_BYTES:
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    return Response(
+        content=_ICON_SVG_BYTES if request.method == "GET" else b"",
+        media_type="image/svg+xml",
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "Access-Control-Allow-Origin": "*",
+            "Content-Length": str(len(_ICON_SVG_BYTES)),
         },
     )
 

@@ -44,10 +44,19 @@ _MCP_INSTRUCTIONS = (
     "limits or upstream budget exhaustion, stop and report the limit instead of retrying."
 )
 
+_READ_ONLY_TOOL_ANNOTATIONS: dict[str, bool] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": True,
+}
+
 _MCP_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "name": "search_stops",
+        "title": "Durak Ara",
         "description": "Search Istanbul IETT bus stops by stop name or stop code.",
+        "annotations": {"title": "Durak Ara", **_READ_ONLY_TOOL_ANNOTATIONS},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -71,7 +80,9 @@ _MCP_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "get_nearby_stops",
+        "title": "Yakındaki Duraklar",
         "description": "Find Istanbul IETT bus stops near a latitude/longitude coordinate.",
+        "annotations": {"title": "Yakındaki Duraklar", **_READ_ONLY_TOOL_ANNOTATIONS},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -108,7 +119,9 @@ _MCP_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "get_stop_arrivals",
+        "title": "Durağa Yaklaşan Otobüsler",
         "description": "Get cached live bus arrival ETAs for a specific stop code.",
+        "annotations": {"title": "Durağa Yaklaşan Otobüsler", **_READ_ONLY_TOOL_ANNOTATIONS},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -129,7 +142,9 @@ _MCP_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "search_routes",
+        "title": "Hat Ara",
         "description": "Search Istanbul IETT bus routes by route code (e.g. 500T, 14M) or name.",
+        "annotations": {"title": "Hat Ara", **_READ_ONLY_TOOL_ANNOTATIONS},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -153,7 +168,9 @@ _MCP_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "get_route_buses",
+        "title": "Hattaki Canlı Otobüsler",
         "description": "Get cached live GPS bus positions currently operating on a single route.",
+        "annotations": {"title": "Hattaki Canlı Otobüsler", **_READ_ONLY_TOOL_ANNOTATIONS},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -170,7 +187,9 @@ _MCP_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "get_route_schedule",
+        "title": "Hat Hareket Saatleri",
         "description": "Get planned departure timetable for an IETT route.",
+        "annotations": {"title": "Hat Hareket Saatleri", **_READ_ONLY_TOOL_ANNOTATIONS},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -204,10 +223,12 @@ _MCP_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "get_announcements",
+        "title": "İETT Duyuruları",
         "description": (
             "Get active service announcements for a route_code, a stop_code, "
             "or system-wide global notices when neither is provided."
         ),
+        "annotations": {"title": "İETT Duyuruları", **_READ_ONLY_TOOL_ANNOTATIONS},
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -235,7 +256,9 @@ _MCP_TOOLS: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "get_traffic_index",
+        "title": "İstanbul Trafik Yoğunluğu",
         "description": "Get the current Istanbul citywide traffic congestion index percentage.",
+        "annotations": {"title": "İstanbul Trafik Yoğunluğu", **_READ_ONLY_TOOL_ANNOTATIONS},
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -1041,12 +1064,34 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
             status=200,
             latency_ms=round((time.monotonic() - started) * 1000, 1),
         )
+        base = settings.external_public_base_url.rstrip("/")
         return _jsonrpc_result(
             req_id,
             {
                 "protocolVersion": negotiated_version,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "iett-middle", "version": settings.app_version},
+                "serverInfo": {
+                    "name": "iett-canli",
+                    "title": "İETT Canlı Otobüs",
+                    "version": settings.app_version,
+                    "description": (
+                        "İstanbul İETT canlı otobüs konumları, durak varış süreleri, "
+                        "hareket saatleri, duyurular ve trafik yoğunluğu."
+                    ),
+                    "websiteUrl": "https://iett.pcislocked.net",
+                    "icons": [
+                        {
+                            "src": f"{base}/icon.png",
+                            "mimeType": "image/png",
+                            "sizes": ["192x192"],
+                        },
+                        {
+                            "src": f"{base}/icon.svg",
+                            "mimeType": "image/svg+xml",
+                            "sizes": ["any"],
+                        },
+                    ],
+                },
                 "instructions": _MCP_INSTRUCTIONS,
             },
             headers=init_headers,
