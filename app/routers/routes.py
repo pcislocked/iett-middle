@@ -220,7 +220,7 @@ async def get_route_metadata(hat_kodu: str) -> list[dict]:
 
     return await cache_get_or_fetch(
         key,
-        settings.cache_ttl_search,
+        settings.cache_ttl_route_metadata,
         _fetch,
         stale_ttl=86400,
         jitter=True,
@@ -228,7 +228,7 @@ async def get_route_metadata(hat_kodu: str) -> list[dict]:
 
 
 @router.get("/{hat_kodu}", response_model=list[RouteMetadata])
-@limiter.limit("60/minute")
+@limiter.limit("30/minute")
 async def get_route_metadata_endpoint(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
@@ -237,7 +237,7 @@ async def get_route_metadata_endpoint(
 
 
 @router.get("/{hat_kodu}/buses", response_model=list[BusPosition])
-@limiter.limit("60/minute")
+@limiter.limit("20/minute")
 async def get_route_buses(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
@@ -251,7 +251,25 @@ async def get_route_buses(
     - Fallback: Filters the global in-memory fleet store.
     """
     hat_kodu = _normalize_hat_kodu(hat_kodu)
-    from app.deps import ensure_fleet_fresh, get_buses_by_route  # noqa: PLC0415
+    from app.deps import (  # noqa: PLC0415
+        check_route_buses_cardinality,
+        ensure_fleet_fresh,
+        get_buses_by_route,
+        get_real_ip,
+    )
+
+    client_ip = get_real_ip(request)
+    if not check_route_buses_cardinality(client_ip, hat_kodu):
+        logger.warning(
+            "[RateLimit] Distinct-route cardinality exceeded on /v1/routes/%s/buses from %s",
+            hat_kodu,
+            client_ip,
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="Too many distinct routes queried in a short window.",
+            headers={"Retry-After": "60"},
+        )
 
     session = get_session()
 
@@ -318,9 +336,18 @@ async def get_route_buses(
 
         # ── last resort: in-memory fleet ───────────────────────────────────────
         await ensure_fleet_fresh()
-        return get_buses_by_route(hat_kodu)
+        fallback_buses = get_buses_by_route(hat_kodu)
+        if not fallback_buses:
+            raise SkipCache(fallback_buses)
+        return fallback_buses
 
-    return await cache_get_or_fetch(key, 5, _fetch, stale_ttl=settings.cache_stale_ttl, jitter=True)
+    return await cache_get_or_fetch(
+        key,
+        settings.cache_ttl_route_buses,
+        _fetch,
+        stale_ttl=settings.cache_stale_ttl_route_buses,
+        jitter=True,
+    )
 
 
 async def get_route_stops(hat_kodu: str) -> list[dict[str, Any]]:
@@ -423,7 +450,7 @@ async def get_route_stops(hat_kodu: str) -> list[dict[str, Any]]:
 
 
 @router.get("/{hat_kodu}/stops", response_model=list[RouteStop])
-@limiter.limit("60/minute")
+@limiter.limit("30/minute")
 async def get_route_stops_endpoint(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
@@ -432,7 +459,7 @@ async def get_route_stops_endpoint(
 
 
 @router.get("/{hat_kodu}/schedule", response_model=list[ScheduledDeparture])
-@limiter.limit("60/minute")
+@limiter.limit("30/minute")
 async def get_route_schedule(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
@@ -581,7 +608,7 @@ async def get_batch_announcements(
 
 
 @router.get("/{hat_kodu}/announcements", response_model=list[Announcement])
-@limiter.limit("60/minute")
+@limiter.limit("30/minute")
 async def get_route_announcements(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),

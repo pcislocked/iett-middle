@@ -169,7 +169,7 @@ async def search_stops(
 
 
 @router.get("/nearby", response_model=list[NearbyStop])
-@limiter.limit("60/minute")
+@limiter.limit("30/minute")
 async def nearby_stops(
     request: Request,
     lat: float = Query(..., ge=-90, le=90),
@@ -182,14 +182,37 @@ async def nearby_stops(
     Returns a list of stops within `radius` meters of the provided `(lat, lon)` coordinates,
     sorted by distance (closest first).
 
-    - Primary source: Live NTCAPI nearby lookup.
-    - Fallback: Local in-memory spatial index (Haversine distance) populated at server startup.
+    - Primary source: Local in-memory spatial index (Haversine distance, 0 upstream calls when warm).
+    - Cold-start fallback: Cached NTCAPI nearby lookup (rounded coordinate grid) before index warms.
     """
-    session = get_session()
+    from app.deps import get_nearby_stops as _get_nearby  # noqa: PLC0415
+    from app.deps import get_stop_index_updated_at  # noqa: PLC0415
 
-    # ———————————————————————— primary: ntcapi mainGetBusStopNearby ————————————————————————
-    try:
-        raw_stops = await ntcapi_client.get_nearby_stops(lat, lon, radius / 1000, session)
+    # ── primary: local in-memory spatial index (zero ntcapi traffic once warmed) ──
+    if get_stop_index_updated_at() is not None:
+        return _get_nearby(lat, lon, radius)[:limit]
+
+    # ── cold-start fallback: cached ntcapi mainGetBusStopNearby ──
+    session = get_session()
+    grid_lat = round(lat, 3)
+    grid_lon = round(lon, 3)
+    grid_radius = int(round(radius / 50.0) * 50)
+    cache_key = f"stops:nearby:{grid_lat:.3f}:{grid_lon:.3f}:{grid_radius}"
+
+    async def _fetch_nearby_ntcapi() -> list[dict[str, Any]]:
+        try:
+            raw_stops = await ntcapi_client.get_nearby_stops(lat, lon, radius / 1000, session)
+        except NtcApiError as exc:
+            logger.warning(
+                "ntcapi nearby stops failed during cold start (lat=%s lon=%s): %s",
+                lat,
+                lon,
+                exc,
+            )
+            raise HTTPException(
+                503, detail="Stop index not ready yet — try again in a moment"
+            ) from exc
+
         canonical = [normalizers.stops.from_ntcapi_nearby_processed(r) for r in raw_stops]
         nearby_results: list[NearbyStop] = []
         for c in canonical:
@@ -238,25 +261,19 @@ async def nearby_stops(
             )
 
         nearby_results.sort(key=lambda s: s.distance_m)
-        if nearby_results:
-            record_stops_batch([s.model_dump() for s in nearby_results])
-        return nearby_results[:limit]
-    except NtcApiError as exc:
-        logger.warning(
-            "ntcapi nearby stops failed (lat=%s lon=%s), falling back to index: %s",
-            lat,
-            lon,
-            exc,
-        )
+        dumped = [s.model_dump() for s in nearby_results]
+        if dumped:
+            record_stops_batch(dumped)
+        return dumped
 
-    # ———————————————————————— fallback: in-memory spatial index ———————————————————————————
-    from app.deps import get_nearby_stops as _get_nearby  # noqa: PLC0415
-    from app.deps import get_stop_index_updated_at
-
-    if get_stop_index_updated_at() is None:
-        raise HTTPException(503, detail="Stop index not ready yet — try again in a moment")
-    results = _get_nearby(lat, lon, radius)
-    return results[:limit]
+    cached_results = await cache_get_or_fetch(
+        cache_key,
+        60,
+        _fetch_nearby_ntcapi,
+        stale_ttl=settings.cache_stale_ttl,
+        jitter=True,
+    )
+    return [NearbyStop.model_validate(item) for item in cached_results[:limit]]
 
 
 @router.get("/{dcode}/arrivals/raw", include_in_schema=False)
@@ -297,7 +314,7 @@ async def get_arrivals_raw(
 
 
 @router.get("/{dcode}/arrivals", response_model=list[Arrival])
-@limiter.limit("60/minute")
+@limiter.limit("120/minute")
 async def get_arrivals(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
@@ -405,10 +422,12 @@ async def get_arrivals(
                     logger.debug("Failed to resolve plate for %s: %s", k, exc)
 
             if missing_plates:
-                unique_missing = list(set(missing_plates))
-                await asyncio.gather(
-                    *[_resolve_plate(k) for k in unique_missing], return_exceptions=True
-                )
+                max_enrich = max(0, int(settings.arrivals_plate_enrichment_max))
+                unique_missing = sorted(set(missing_plates))[:max_enrich]
+                if unique_missing:
+                    await asyncio.gather(
+                        *[_resolve_plate(k) for k in unique_missing], return_exceptions=True
+                    )
 
             for a in canonical:
                 k = a.get("kapino")
@@ -533,7 +552,7 @@ async def get_routes_at_stop(dcode: str) -> list[str]:
 
 
 @router.get("/{dcode}/routes", response_model=list[str])
-@limiter.limit("60/minute")
+@limiter.limit("120/minute")
 async def get_routes_at_stop_endpoint(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
@@ -542,7 +561,7 @@ async def get_routes_at_stop_endpoint(
 
 
 @router.get("/{dcode}", response_model=StopDetail)
-@limiter.limit("60/minute")
+@limiter.limit("240/minute")
 async def get_stop_detail(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
@@ -615,7 +634,7 @@ async def get_stop_detail(
 
 
 @router.get("/{dcode}/announcements", response_model=list[Announcement])
-@limiter.limit("60/minute")
+@limiter.limit("120/minute")
 async def get_stop_announcements(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
@@ -727,7 +746,7 @@ def _has_stop_info_fields(info: dict[str, Any] | None) -> bool:
 
 
 @router.get("/{dcode}/info", response_model=StopInfo)
-@limiter.limit("60/minute")
+@limiter.limit("120/minute")
 async def get_stop_info(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),

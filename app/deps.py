@@ -6,6 +6,7 @@ Import from here, never from main.py, to avoid circular imports.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import math
 import re
@@ -21,28 +22,104 @@ if TYPE_CHECKING:
 from fastapi import Request
 from slowapi import Limiter
 
+from app.config import settings
 from app.models.stop import NearbyStop
 from app.services.normalizers.plate import normalize_plate
 from app.utils.search_normalize import compact_key, extract_search_keys, score_match, tokenize
 
 logger = logging.getLogger(__name__)
 
+_TRUSTED_PROXY_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+)
+
+
+def _is_trusted_proxy_peer(host: str | None) -> bool:
+    """Return True when the direct TCP peer is a trusted local/Docker/Tailscale proxy."""
+    if not host:
+        return True
+    cleaned = host.strip().lower()
+    if cleaned in {"testclient", "localhost"}:
+        return True
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    return any(addr in net for net in _TRUSTED_PROXY_NETS)
+
 
 def get_real_ip(request: Request) -> str:
-    """Extract real client IP from headers.
-
-    WARNING: This assumes the app is fronted by a trusted proxy (like Cloudflare or Nginx)
-    that sanitizes and overrides CF-Connecting-IP/X-Forwarded-For headers. If exposed
-    directly to the public internet, this is vulnerable to client-side IP spoofing.
-    """
-    if cf_ip := request.headers.get("CF-Connecting-IP"):
-        return cf_ip.split(",")[0].strip()
-    if xfwd := request.headers.get("X-Forwarded-For"):
-        return xfwd.split(",")[0].strip()
-    return request.client.host if request.client else "127.0.0.1"
+    """Extract real client IP from proxy headers only when received from a trusted proxy peer."""
+    peer_host = request.client.host if request.client else None
+    if _is_trusted_proxy_peer(peer_host):
+        if cf_ip := request.headers.get("CF-Connecting-IP"):
+            return cf_ip.split(",")[0].strip()
+        if xfwd := request.headers.get("X-Forwarded-For"):
+            return xfwd.split(",")[0].strip()
+    return peer_host or "127.0.0.1"
 
 
-limiter = Limiter(key_func=get_real_ip, default_limits=["120/minute"])
+# key_style="endpoint" ensures parameterized endpoints like /v1/routes/{hat_kodu}/buses
+# share ONE rate-limit bucket per IP instead of spawning 811 separate per-URL buckets.
+limiter = Limiter(key_func=get_real_ip, default_limits=["240/minute"], key_style="endpoint")
+
+# ---------------------------------------------------------------------------
+# Per-IP distinct-route cardinality guard for /v1/routes/{hat_kodu}/buses
+# ---------------------------------------------------------------------------
+_MAX_TRACKED_CARDINALITY_IPS = 4096
+_route_buses_cardinality: dict[str, dict[str, float]] = {}
+
+
+def reset_route_cardinality_tracker() -> None:
+    """Reset per-IP distinct-route tracking state (for tests)."""
+    _route_buses_cardinality.clear()
+
+
+def check_route_buses_cardinality(client_ip: str, hat_kodu: str) -> bool:
+    """Return False if *client_ip* exceeds distinct route limit within the sliding window."""
+    limit = int(settings.route_buses_distinct_limit)
+    window = float(settings.route_buses_distinct_window_seconds)
+    if limit <= 0 or window <= 0:
+        return True
+
+    now = time.monotonic()
+    seen = _route_buses_cardinality.get(client_ip)
+    if seen is not None:
+        expired = [code for code, ts in seen.items() if (now - ts) >= window]
+        for code in expired:
+            del seen[code]
+        if hat_kodu in seen:
+            seen[hat_kodu] = now
+            return True
+        if len(seen) >= limit:
+            return False
+        seen[hat_kodu] = now
+        return True
+
+    if len(_route_buses_cardinality) >= _MAX_TRACKED_CARDINALITY_IPS:
+        # Evict expired buckets first; if still full, drop the oldest key
+        stale_ips = [
+            ip
+            for ip, routes_map in _route_buses_cardinality.items()
+            if not routes_map or max(routes_map.values()) <= (now - window)
+        ]
+        for ip in stale_ips:
+            _route_buses_cardinality.pop(ip, None)
+        if len(_route_buses_cardinality) >= _MAX_TRACKED_CARDINALITY_IPS:
+            oldest_ip = next(iter(_route_buses_cardinality))
+            _route_buses_cardinality.pop(oldest_ip, None)
+
+    _route_buses_cardinality[client_ip] = {hat_kodu: now}
+    return True
+
 
 # ---------------------------------------------------------------------------
 # HTTP session

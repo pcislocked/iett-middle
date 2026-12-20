@@ -10,13 +10,13 @@ expiry.
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 import logging
 import math
 import re
 import time
 from collections import deque
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -44,6 +44,7 @@ _gov_lock = LazyLock()
 _gov_history: deque[float] = deque()
 _gov_last_call: float = 0.0
 _gov_blocked_until: float = 0.0
+_gov_consecutive_timeouts: int = 0
 _gov_sem_loop: asyncio.AbstractEventLoop | None = None
 _gov_sem: asyncio.Semaphore | None = None
 _gov_sem_limit: int = 0
@@ -51,10 +52,12 @@ _gov_sem_limit: int = 0
 
 def reset_rate_governor() -> None:
     """Reset global outbound NTCAPI limiter & cooldown state (for tests)."""
-    global _gov_last_call, _gov_blocked_until, _gov_sem, _gov_sem_loop, _gov_sem_limit  # noqa: PLW0603
+    global _gov_last_call, _gov_blocked_until, _gov_consecutive_timeouts  # noqa: PLW0603
+    global _gov_sem, _gov_sem_loop, _gov_sem_limit  # noqa: PLW0603
     _gov_history.clear()
     _gov_last_call = 0.0
     _gov_blocked_until = 0.0
+    _gov_consecutive_timeouts = 0
     _gov_sem = None
     _gov_sem_loop = None
     _gov_sem_limit = 0
@@ -84,7 +87,8 @@ def _parse_retry_after(raw: str | None) -> float | None:
 
 
 def _record_upstream_block(status: int, retry_after_header: str | None = None) -> None:
-    global _gov_blocked_until  # noqa: PLW0603
+    global _gov_blocked_until, _gov_consecutive_timeouts  # noqa: PLW0603
+    _gov_consecutive_timeouts = 0
     base_cooldown = max(1.0, float(settings.ntcapi_ban_cooldown_seconds))
     retry_after = _parse_retry_after(retry_after_header)
     cooldown = max(base_cooldown, retry_after) if retry_after is not None else base_cooldown
@@ -98,9 +102,58 @@ def _record_upstream_block(status: int, retry_after_header: str | None = None) -
     )
 
 
+def _record_upstream_success() -> None:
+    global _gov_consecutive_timeouts  # noqa: PLW0603
+    _gov_consecutive_timeouts = 0
+
+
+def _record_connect_or_timeout_failure(exc: BaseException) -> None:
+    """Trip direct cooldown after consecutive connect/timeout errors (e.g., TCP blackhole)."""
+    global _gov_consecutive_timeouts, _gov_blocked_until  # noqa: PLW0603
+    _gov_consecutive_timeouts += 1
+    threshold = max(1, int(settings.ntcapi_consecutive_timeout_threshold))
+    if _gov_consecutive_timeouts >= threshold:
+        cooldown = max(1.0, float(settings.ntcapi_ban_cooldown_seconds))
+        until = time.monotonic() + cooldown
+        if until > _gov_blocked_until:
+            _gov_blocked_until = until
+        logger.warning(
+            "ntcapi: %d consecutive connect/timeout failures (%s) — pausing direct outbound calls for %.0fs",
+            _gov_consecutive_timeouts,
+            type(exc).__name__,
+            cooldown,
+        )
+        _gov_consecutive_timeouts = 0
+
+
+def _is_connect_or_timeout_error(exc: BaseException) -> bool:
+    return isinstance(
+        exc,
+        (
+            TimeoutError,
+            asyncio.TimeoutError,
+            aiohttp.ClientConnectorError,
+            aiohttp.ServerTimeoutError,
+            aiohttp.ClientOSError,
+        ),
+    )
+
+
+def _ntcapi_timeout() -> aiohttp.ClientTimeout:
+    connect = max(0.5, float(settings.ntcapi_connect_timeout))
+    total = max(connect, float(settings.ntcapi_total_timeout))
+    return aiohttp.ClientTimeout(total=total, connect=connect, sock_connect=connect)
+
+
+def _ntcapi_base_headers() -> dict[str, str]:
+    headers = {"User-Agent": settings.ntcapi_effective_user_agent()}
+    headers.update(settings.contact_headers())
+    return headers
+
+
 @asynccontextmanager
 async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
-    """Enforce circuit-breaker cooldown, sliding-window cap, spacing, and concurrency cap."""
+    """Enforce circuit-breaker cooldown, sliding-window cap, bounded spacing, and concurrency cap."""
     global _gov_last_call  # noqa: PLW0603
 
     wait_sec = 0.0
@@ -115,6 +168,7 @@ async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
         window = max(1.0, float(settings.ntcapi_window_seconds))
         max_per_window = max(1, int(settings.ntcapi_max_per_window))
         min_interval = max(0.0, float(settings.ntcapi_min_interval))
+        max_queue_wait = max(0.0, float(settings.ntcapi_max_queue_wait))
 
         while _gov_history and (now - _gov_history[0]) >= window:
             _gov_history.popleft()
@@ -131,6 +185,15 @@ async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
 
         scheduled_at = max(now, _gov_last_call + min_interval) if min_interval > 0 else now
         wait_sec = max(0.0, scheduled_at - now)
+        if max_queue_wait > 0 and wait_sec > max_queue_wait:
+            logger.warning(
+                "ntcapi: outbound pacing queue wait %.2fs exceeds cap %.2fs; failing fast",
+                wait_sec,
+                max_queue_wait,
+            )
+            raise NtcApiError(
+                f"ntcapi outbound pacing queue congested ({wait_sec:.1f}s > {max_queue_wait:.1f}s)"
+            )
         _gov_last_call = scheduled_at
         _gov_history.append(scheduled_at)
 
@@ -173,13 +236,14 @@ async def _ensure_token(session: aiohttp.ClientSession) -> str:
                 async with session.post(
                     _TOKEN_URL,
                     json=payload,
-                    headers={"User-Agent": settings.ntcapi_effective_user_agent()},
-                    timeout=aiohttp.ClientTimeout(total=8.0, connect=3.0, sock_connect=3.0),
+                    headers=_ntcapi_base_headers(),
+                    timeout=_ntcapi_timeout(),
                 ) as resp:
                     if resp.status in (403, 429):
                         _record_upstream_block(resp.status, resp.headers.get("Retry-After"))
                         text = await read_bounded_text(resp, max_bytes=64 * 1024)
                         raise NtcApiError(f"Token fetch blocked {resp.status}: {text[:200]}")
+                    _record_upstream_success()
                     if resp.status != 200:
                         text = await read_bounded_text(resp, max_bytes=64 * 1024)
                         raise NtcApiError(f"Token fetch failed {resp.status}: {text[:200]}")
@@ -219,6 +283,8 @@ async def _ensure_token(session: aiohttp.ClientSession) -> str:
         except NtcApiError:
             raise
         except Exception as exc:
+            if _is_connect_or_timeout_error(exc):
+                _record_connect_or_timeout_failure(exc)
             raise NtcApiError(f"Token request failed: {exc}") from exc
         logger.debug("ntcapi: new token obtained, expires at monotonic %s", _token_expiry)
         return str(_token)
@@ -244,34 +310,34 @@ async def _call_service(
     body = {"alias": alias, "data": data}
     retry_401 = False
     try:
+        service_headers = _ntcapi_base_headers()
+        service_headers["Authorization"] = f"Bearer {token}"
         async with _acquire_ntcapi_slot():
             async with session.post(
                 _SERVICE_URL,
                 json=body,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "User-Agent": settings.ntcapi_effective_user_agent(),
-                },
-                timeout=aiohttp.ClientTimeout(total=8.0, connect=3.0, sock_connect=3.0),
+                headers=service_headers,
+                timeout=_ntcapi_timeout(),
             ) as resp:
                 if resp.status == 401 and not _retried:
+                    _record_upstream_success()
                     retry_401 = True
                 elif resp.status in (403, 429):
                     _record_upstream_block(resp.status, resp.headers.get("Retry-After"))
                     text = await read_bounded_text(resp, max_bytes=64 * 1024)
-                    raise NtcApiError(
-                        f"Service call '{alias}' blocked {resp.status}: {text[:200]}"
-                    )
+                    raise NtcApiError(f"Service call '{alias}' blocked {resp.status}: {text[:200]}")
                 elif resp.status != 200:
+                    _record_upstream_success()
                     text = await read_bounded_text(resp, max_bytes=64 * 1024)
-                    raise NtcApiError(
-                        f"Service call '{alias}' failed {resp.status}: {text[:200]}"
-                    )
+                    raise NtcApiError(f"Service call '{alias}' failed {resp.status}: {text[:200]}")
                 else:
+                    _record_upstream_success()
                     return await resp.json()
     except NtcApiError:
         raise
     except Exception as exc:
+        if _is_connect_or_timeout_error(exc):
+            _record_connect_or_timeout_failure(exc)
         raise NtcApiError(f"Service call '{alias}' request failed: {exc}") from exc
 
     if retry_401:
