@@ -24,18 +24,21 @@ _TEMPURI = "http://tempuri.org/"
 # Kapı no (internal bus ID) pattern: one or more capital letters, optional dash, one or more digits.
 # Covers all observed formats: A-001, C-325, C-123456, M-999, C1753 etc. (not vehicle license plates)
 _KAPINO_RE = re.compile(r"\b[A-Z]+-?\d+\b")
+_CLEAN_ID_RE = re.compile(r"[^A-Z0-9]")
 
 
 def _normalize_kapino(raw: Any) -> str:
     if not isinstance(raw, str):
         return ""
     k = raw.strip()
-    if not k:
+    if not k or not is_utf8_encodable(k):
+        return ""
+    if not _CLEAN_ID_RE.sub("", k.upper()):
         return ""
     m = re.match(r"^([A-Za-z]{1,2})(\d+)$", k)
     if m:
-        return f"{m.group(1)}-{m.group(2)}"
-    return k
+        return f"{m.group(1).upper()}-{m.group(2)}"
+    return k.upper()
 
 
 class SoapPayloadError(ValueError):
@@ -100,12 +103,16 @@ def has_upstream_error_indicator(obj: dict[str, Any]) -> bool:
                     return True
             elif isinstance(val, int) and val >= 400:
                 return True
+            elif isinstance(val, float) and math.isfinite(val) and val.is_integer() and val >= 400:
+                return True
             elif isinstance(val, str):
                 sv = val.strip().lower()
                 if sv in _STATUS_ERROR_VALUES:
                     return True
-                if len(sv) == 3 and sv.isascii() and sv.isdigit() and 400 <= int(sv) <= 599:
-                    return True
+                if len(sv) <= 8 and re.fullmatch(r"\d{3}(?:\.0+)?", sv):
+                    code_num = int(sv.split(".", 1)[0])
+                    if 400 <= code_num <= 599:
+                        return True
         elif lk in _SUCCESS_BOOL_KEYS:
             if val is False:
                 return True
@@ -151,14 +158,17 @@ def is_valid_coordinates(lat: Any, lon: Any) -> tuple[float, float] | None:
 
 
 def is_valid_bus_position(bus: Any) -> bool:
-    """Return True iff bus is a serializable BusPosition with valid kapino and coordinates."""
+    """Return True iff bus is a serializable BusPosition with valid normalized kapino and coordinates."""
     if not isinstance(bus, BusPosition):
         return False
     if not isinstance(bus.kapino, str) or not bus.kapino.strip():
         return False
+    if not _CLEAN_ID_RE.sub("", bus.kapino.upper()):
+        return False
     if is_valid_coordinates(bus.latitude, bus.longitude) is None:
         return False
-    for val in bus.model_dump().values():
+    # Inspect fields directly via __dict__ instead of model_dump() to keep 7k-bus warm polls fast
+    for val in bus.__dict__.values():
         if isinstance(val, str) and not is_utf8_encodable(val):
             return False
     return True

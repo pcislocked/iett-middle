@@ -119,9 +119,39 @@ def from_iett_html(item: dict[str, Any]) -> CanonicalArrival:
 
 
 def _safe_int(value: Any) -> int | None:
+    import math
+
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if -10_000_000 <= value <= 10_000_000 else None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        try:
+            iv = int(value)
+        except (ValueError, OverflowError):
+            return None
+        return iv if -10_000_000 <= iv <= 10_000_000 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s or len(s) > 32:
+            return None
+        try:
+            iv = int(s)
+            return iv if -10_000_000 <= iv <= 10_000_000 else None
+        except ValueError:
+            try:
+                f = float(s)
+                if not math.isfinite(f):
+                    return None
+                iv = int(f)
+                return iv if -10_000_000 <= iv <= 10_000_000 else None
+            except (ValueError, OverflowError):
+                return None
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

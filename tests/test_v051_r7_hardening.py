@@ -129,9 +129,12 @@ class TestAstraRound7Hardening:
         orig_batch_read = vehicle_cache.get_vehicles_by_clean_kapinos
 
         def controlled_batch_read(clean_kapinos: list[str]):
+            # Capture the old SQLite row BEFORE blocking so the worker is guaranteed
+            # to return the superseded '34 OLD 01' value after RAM moves to '34 NEW 02'.
+            stale_rows = orig_batch_read(clean_kapinos)
             sqlite_entered.set()
             release_sqlite.wait(timeout=3.0)
-            return orig_batch_read(clean_kapinos)
+            return stale_rows
 
         monkeypatch.setattr(vehicle_cache, "get_vehicles_by_clean_kapinos", controlled_batch_read)
         monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
@@ -409,9 +412,18 @@ class TestAstraRound7Hardening:
                 is_full_snapshot=True,
             )
 
-            # Start shutdown with short timeout; release first write slightly after timeout expires
+            # Trigger deterministic flush timeout (flush_plate_writes calls wait_for -> TimeoutError),
+            # then verify shutdown_plate_writes still waits for the active worker to finish before returning.
+            flush_timed_out = asyncio.Event()
+            orig_flush = deps.flush_plate_writes
+
+            async def _deterministic_flush(timeout: float = 5.0) -> None:
+                await orig_flush(timeout=0.05)
+                flush_timed_out.set()
+
+            monkeypatch.setattr(deps, "flush_plate_writes", _deterministic_flush)
             shutdown_task = asyncio.create_task(deps.shutdown_plate_writes(timeout=0.05))
-            await asyncio.sleep(0.08)
+            await asyncio.wait_for(flush_timed_out.wait(), timeout=2.0)
             # Active worker has NOT settled yet, so shutdown_plate_writes MUST still be waiting
             assert not shutdown_task.done()
 
@@ -532,6 +544,7 @@ class TestAstraRound7Hardening:
         "payload",
         [
             {"225652": {"status": 503, "message": "Service unavailable", "duyuru": []}},
+            {"225652": {"status": 503.0, "message": "Service unavailable", "duyuru": []}},
             {"225652": {"status": "502", "duyuru": []}},
             {"statusCode": 500, "225652": None},
         ],
@@ -542,6 +555,7 @@ class TestAstraRound7Hardening:
         """M4: Numeric HTTP-style failure statuses in Mobiett envelopes return uncached 502."""
         _store.clear()
         monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
+        monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
         monkeypatch.setattr("app.routers.stops.get_routes_at_stop", AsyncMock(return_value=["500T"]))
         monkeypatch.setattr(IettClient, "get_announcements", AsyncMock(return_value=[]))
         monkeypatch.setattr(MobiettClient, "_post_service", AsyncMock(return_value=payload))

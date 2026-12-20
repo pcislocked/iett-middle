@@ -16,6 +16,7 @@ from app.config import settings
 from app.deps import (
     get_fleet_generation,
     get_in_memory_plate_by_kapino,
+    get_plate_mapping_revision,
     get_plates_by_kapinos_async,
     get_session,
     get_stop_info_by_code,
@@ -312,7 +313,9 @@ async def get_arrivals_raw(
 
 
 def _sanitize_canonical_arrival(arr: CanonicalArrival) -> CanonicalArrival | None:
-    """Reject arrival records with invalid UTF-8 surrogates and strip out-of-range coordinates."""
+    """Reject arrival records with invalid UTF-8 surrogates or schema violations before caching."""
+    from pydantic import ValidationError  # noqa: PLC0415
+
     for v in arr.values():
         if isinstance(v, str) and not is_utf8_encodable(v):
             return None
@@ -351,6 +354,12 @@ def _sanitize_canonical_arrival(arr: CanonicalArrival) -> CanonicalArrival | Non
         if not valid_coord:
             arr["lat"] = None
             arr["lon"] = None
+    # Enforce the full Arrival response contract BEFORE inserting into cache so malformed
+    # upstream fields (e.g. numeric son_konum_saati) can never poison the cache with HTTP 500s.
+    try:
+        Arrival.model_validate(arr)
+    except ValidationError:
+        return None
     return arr
 
 
@@ -454,6 +463,7 @@ async def get_arrivals(
 
             # Enrich missing plates via a single batched async lookup + guarded NTCAPI bus location
             fleet_gen_before = get_fleet_generation()
+            plate_rev_before = get_plate_mapping_revision()
             unique_kapinos = list(
                 dict.fromkeys(
                     k
@@ -490,6 +500,7 @@ async def get_arrivals(
                         k,
                         loc_plate,
                         expected_gen=fleet_gen_before,
+                        expected_plate_rev=plate_rev_before,
                         observation_ts=loc.get("ts"),
                     )
                     if accepted:
@@ -537,8 +548,11 @@ async def get_arrivals(
             except IettApiError as exc:
                 logger.warning("HTML arrivals fallback failed for %s: %s", dcode, exc)
                 raise HTTPException(502, detail="İETT durak varış servisine ulaşılamadı.") from exc
-            arrivals_data = [
+            raw_html_arrivals = [
                 normalizers.arrivals.from_iett_html(a.model_dump()) for a in iett_arrivals
+            ]
+            arrivals_data = [
+                clean for c in raw_html_arrivals if (clean := _sanitize_canonical_arrival(c)) is not None
             ]
 
         # ———————————————————————— via filter (applied after ntcapi fetch if needed) ——————————

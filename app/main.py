@@ -82,13 +82,15 @@ async def _on_request_exception(
     ctx: SimpleNamespace,
     params: aiohttp.TraceRequestExceptionParams,
 ) -> None:
+    from app.services.soap_router import _sanitize_exception  # noqa: PLC0415
+
     elapsed_ms = (time.monotonic() - getattr(ctx, "start_ts", time.monotonic())) * 1000
     _outgoing.warning(
         "\033[31m✗\033[0m %s %s  \033[2m%.0fms\033[0m  %s",
         params.method,
         _scrub_trace_value(params.url),
         elapsed_ms,
-        _scrub_trace_value(params.exception),
+        _sanitize_exception(params.exception),
     )
 
 
@@ -129,9 +131,10 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
             headers={"User-Agent": settings.user_agent(via_proxy=False)},
         )
     )
-    from app.deps import reopen_plate_writes  # noqa: PLC0415
+    from app.deps import reopen_plate_writes, reopen_stop_writes  # noqa: PLC0415
 
     reopen_plate_writes()
+    reopen_stop_writes()
     logger.info("HTTP session started")
 
     watchdog_handler = RingBufferLogHandler(maxlen=settings.watchdog_log_buffer_lines)
@@ -190,11 +193,12 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         pass
 
     await cancel_fleet_refresh_task()
-    from app.deps import shutdown_plate_writes  # noqa: PLC0415
+    from app.deps import shutdown_plate_writes, shutdown_stop_writes  # noqa: PLC0415
     from app.services.cache import cancel_background_tasks  # noqa: PLC0415
 
     await cancel_background_tasks()
     await shutdown_plate_writes()
+    await shutdown_stop_writes()
     await close_session()
     from app.services import stop_cache, vehicle_cache  # noqa: PLC0415
 

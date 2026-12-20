@@ -123,6 +123,14 @@ class TrafficClient:
                     break
                 excluded.add(ep.url)
 
+                from app.services.soap_router import _detect_ambiguous_proxy_tokens
+
+                ambiguous_urls = _detect_ambiguous_proxy_tokens(proxy_urls)
+                if ep.url in ambiguous_urls:
+                    ep.mark_failure()
+                    last_exc = ValueError("Invalid proxy configuration")
+                    continue
+
                 if wait_sec > 0:
                     await asyncio.sleep(wait_sec)
                     if time.monotonic() < _traffic_throttled_until:

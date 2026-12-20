@@ -28,12 +28,16 @@ def normalize_plate(raw: Any) -> str | None:
     """Normalize raw license plate string to canonical single-space format.
 
     Returns canonical plate (e.g. '34 HO 3448', '34 TN 2229') or sanitized
-    fallback for non-standard inputs, or None if input is empty/missing.
+    fallback for non-standard inputs, or None if input is empty/missing/non-string.
     """
-    if raw is None:
+    if not isinstance(raw, str):
         return None
-    s = str(raw).strip()
+    s = raw.strip()
     if not s:
+        return None
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
         return None
 
     # Handle Turkish dotless/dotted i before uppercase conversion:
@@ -41,6 +45,8 @@ def normalize_plate(raw: Any) -> str | None:
     clean = s.replace("i", "I").replace("ı", "I").replace("İ", "I").replace("I\u0307", "I").upper()
     # Strip any spaces, hyphens, dots, or non-alphanumeric chars
     alphanumeric = re.sub(r"[^A-Z0-9]", "", clean)
+    if not alphanumeric:
+        return None
 
     match = _TR_PLATE_RE.match(alphanumeric)
     if match:

@@ -88,6 +88,25 @@ def _redact_proxy_url(url: str) -> str:
         return "<redacted-proxy>"
 
 
+def _detect_ambiguous_proxy_tokens(proxy_urls: list[str]) -> set[str]:
+    """Identify malformed proxy URLs and tokens likely created by delimiter-splitting a credential.
+
+    For example, 'http://user:1234,pass@proxy.local:8080' splits into
+    ['http://user:1234', 'pass@proxy.local:8080']. Because token[1] lacks '://',
+    BOTH token[0] and token[1] are rejected before any aiohttp dispatch.
+    """
+    rejected: set[str] = set()
+    for idx, url in enumerate(proxy_urls):
+        if "://" not in url:
+            rejected.add(url)
+            if idx > 0:
+                rejected.add(proxy_urls[idx - 1])
+            continue
+        if _redact_proxy_url(url) == "<redacted-proxy>":
+            rejected.add(url)
+    return rejected
+
+
 def _sanitize_exception(exc: BaseException | None) -> str:
     """Fail-closed exception formatter: never echoes raw exception text or malformed URLs."""
     if exc is None:
@@ -420,6 +439,7 @@ class SoapRouteManager:
         )
 
         proxy_labels = {u: f"proxy#{idx + 1}" for idx, u in enumerate(proxy_urls)}
+        ambiguous_urls = _detect_ambiguous_proxy_tokens(proxy_urls)
 
         while len(excluded_urls) < len(proxy_urls):
             try:
@@ -436,6 +456,17 @@ class SoapRouteManager:
             # Use opaque gateway labels in logs so malformed/comma-split credentials in
             # SOAP_PROXY_URLS can never render as apparent hosts or ports.
             safe_proxy = proxy_labels.get(ep.url, "<redacted-proxy>")
+
+            # Reject ambiguous/malformed proxy entries BEFORE any aiohttp/trace dispatch
+            if ep.url in ambiguous_urls:
+                cooldown = ep.mark_failure()
+                last_proxy_exc = ValueError("Invalid proxy configuration")
+                logger.warning(
+                    "SOAP proxy %s rejected due to invalid/ambiguous configuration. Marked degraded for %.0fs.",
+                    safe_proxy,
+                    cooldown,
+                )
+                continue
 
             if wait_sec > 0:
                 logger.debug("Spacing requests for proxy %s by %.2fs", safe_proxy, wait_sec)

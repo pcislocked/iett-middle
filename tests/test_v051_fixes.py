@@ -2439,7 +2439,7 @@ class TestAstraRound5Hardening:
                 )
 
         assert "proxy#1" in caplog.text
-        assert "InvalidURL" in str(exc_info.value)
+        assert "ValueError" in str(exc_info.value)
         assert "ssSUFFIX" not in str(exc_info.value)
         assert "ssFRAG" not in str(exc_info.value)
         assert "ssSUFFIX" not in caplog.text

@@ -18,7 +18,12 @@ async def index_stops_forever() -> None:
 
     Lazy imports to avoid circular-import problems at module load time.
     """
-    from app.deps import get_session, record_stops_batch, update_stop_index  # noqa: PLC0415
+    from app.deps import (  # noqa: PLC0415
+        flush_stop_writes,
+        get_session,
+        record_stops_batch,
+        update_stop_index,
+    )
     from app.services import stop_cache  # noqa: PLC0415
     from app.services.iett_client import IettApiError, IettClient  # noqa: PLC0415
 
@@ -45,6 +50,7 @@ async def index_stops_forever() -> None:
                     rec.update(meta)
                 stop_records.append(rec)
             record_stops_batch(stop_records)
+            await flush_stop_writes(timeout=30.0)
             logger.info("Stop index ready: %d stops indexed and persisted", len(stops))
         except IettApiError as exc:
             logger.warning("Stop index fetch failed (will retry in 60 s): %s", exc)
