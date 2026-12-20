@@ -560,8 +560,148 @@ class TestRateLimitHardeningAndBounds:
         assert await cache.cache_get_or_fetch("swr:k2", 10, slow_fetch, stale_ttl=60) == "stale-2"
         assert len(cache._bg_tasks) == 2
 
-        gate.set()
+        # Cancel BEFORE yielding so newly created tasks that never entered try/finally still clean _inflight
         await cache.cancel_background_tasks()
+        assert cache._bg_tasks == set()
+        assert cache._inflight == {}
+        gate.set()
+
+    @pytest.mark.asyncio
+    async def test_ntcapi_cancel_does_not_burn_quota_and_body_timeout_trips_breaker(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Cancellation during spacing sleep must NOT burn _gov_history quota
+        monkeypatch.setattr(settings, "ntcapi_min_interval", 0.5)
+        monkeypatch.setattr(settings, "ntcapi_max_queue_wait", 2.0)
+        monkeypatch.setattr(settings, "ntcapi_max_per_window", 5)
+        ntcapi_client._gov_last_call = time.monotonic()
+
+        async def _wait_for_slot() -> None:
+            async with ntcapi_client._acquire_ntcapi_slot():
+                pass
+
+        task = asyncio.create_task(_wait_for_slot())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(ntcapi_client._gov_history) == 0
+
+        # 2. Repeated body-read timeouts on HTTP 200 must trip the circuit breaker
+        ntcapi_client.reset_rate_governor()
+        monkeypatch.setattr(settings, "ntcapi_min_interval", 0.0)
+        monkeypatch.setattr(settings, "ntcapi_consecutive_timeout_threshold", 2)
+        monkeypatch.setattr(settings, "ntcapi_ban_cooldown_seconds", 60.0)
+        ntcapi_client._token = "tok-live"
+        ntcapi_client._token_expiry = time.monotonic() + 3600
+
+        class _TimeoutBodyResp:
+            status = 200
+            headers: dict[str, str] = {}
+
+            async def text(self) -> str:
+                raise TimeoutError("body read timeout")
+
+            async def __aenter__(self) -> _TimeoutBodyResp:
+                return self
+
+            async def __aexit__(self, *args: Any) -> None:
+                return None
+
+        session = MagicMock()
+        session.post = MagicMock(return_value=_TimeoutBodyResp())
+        for _ in range(2):
+            with pytest.raises(ntcapi_client.NtcApiError, match="request failed"):
+                await ntcapi_client.get_stop_arrivals("10001", session)
+        assert ntcapi_client.get_governor_status()["cooldown_active"] is True
+        with pytest.raises(ntcapi_client.NtcApiError, match="cooldown"):
+            await ntcapi_client.get_stop_arrivals("10001", session)
+        assert session.post.call_count == 2
+
+        # 3. CAS token invalidation ignores stale rejected token once refreshed
+        ntcapi_client._token = "tok-v2"
+        ntcapi_client._token_expiry = time.monotonic() + 3600
+        await ntcapi_client._invalidate_token("tok-v1")
+        assert ntcapi_client._token == "tok-v2"
+        await ntcapi_client._invalidate_token("tok-v2")
+        assert ntcapi_client._token is None
+
+    def test_cold_start_nearby_grid_cache_recomputes_distances_for_shifted_caller(self) -> None:
+        client = TestClient(app)
+        # Two pre-processed stops near (41.0840, 29.0070): STOP A is at caller 2, STOP B is ~265m away (>200m)
+        raw_stops = [
+            {
+                "stop_code": "301341",
+                "stop_name": "STOP A",
+                "lat": 41.0844,
+                "lon": 29.0074,
+                "direction": None,
+            },
+            {
+                "stop_code": "301342",
+                "stop_name": "STOP B",
+                "lat": 41.0825,
+                "lon": 29.0055,
+                "direction": None,
+            },
+        ]
+        ntcapi_mock = AsyncMock(return_value=raw_stops)
+        with (
+            patch("app.routers.stops.ntcapi_client.get_nearby_stops", ntcapi_mock),
+            patch("app.routers.stops.get_session", return_value=MagicMock()),
+        ):
+            # Caller 1 populates grid cell (41.084, 29.007)
+            r1 = client.get("/v1/stops/nearby?lat=41.0841&lon=29.0071&radius=200")
+            assert r1.status_code == 200
+            # Caller 2 in same grid cell at (41.0844, 29.0074) reuses cache (1 upstream call total)
+            # and receives exact recomputed distance (~0m for STOP A, STOP B excluded > 200m)
+            r2 = client.get("/v1/stops/nearby?lat=41.0844&lon=29.0074&radius=200")
+            assert r2.status_code == 200
+            body2 = r2.json()
+            assert ntcapi_mock.call_count == 1
+            assert [s["stop_code"] for s in body2] == ["301341"]
+            assert body2[0]["distance_m"] < 5.0
+
+    @pytest.mark.asyncio
+    async def test_watchdog_alerts_on_ntcapi_throttling_and_cooldown_then_recovers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        from app.services.watchdog import RingBufferLogHandler, WatchdogMonitor
+
+        monkeypatch.setattr(settings, "watchdog_ntcapi_throttle_threshold", 3)
+        monkeypatch.setattr(settings, "watchdog_ntcapi_throttle_window_seconds", 300)
+        monkeypatch.setattr(settings, "watchdog_startup_grace_seconds", 9999)
+        monkeypatch.setattr(settings, "watchdog_alert_cooldown_seconds", 300)
+
+        fake_reporter = MagicMock()
+        fake_reporter.is_enabled.return_value = True
+        fake_reporter.send_alert = AsyncMock(return_value=True)
+        monitor = WatchdogMonitor(RingBufferLogHandler(), reporter=fake_reporter)
+        fake_app = SimpleNamespace(state=SimpleNamespace(start_time=time.time(), bg_tasks={}))
+
+        # Simulate 3 outbound rate-limit rejections + active upstream cooldown
+        now_m = time.monotonic()
+        for _ in range(3):
+            ntcapi_client._record_throttle_event(now_m)
+        ntcapi_client._record_upstream_block(429, "120")
+
+        incidents = await monitor.check_once(fake_app, now_mono=now_m)
+        assert "ntcapi:rate_limit" in incidents
+        assert "ntcapi:cooldown" in incidents
+        assert incidents["ntcapi:rate_limit"][0] == "warning"
+        assert incidents["ntcapi:cooldown"][0] == "critical"
+        assert fake_reporter.send_alert.call_count == 2
+
+        # Clear governor state -> watchdog must emit recovery alerts
+        ntcapi_client.reset_rate_governor()
+        incidents_after = await monitor.check_once(fake_app, now_mono=now_m + 5.0)
+        assert incidents_after == {}
+        severities = [
+            call.kwargs.get("severity") for call in fake_reporter.send_alert.call_args_list
+        ]
+        assert severities.count("recovered") == 2
 
     def test_nearby_uses_warm_local_index_without_calling_ntcapi(self) -> None:
         client = TestClient(app)

@@ -70,6 +70,8 @@ class Settings(BaseSettings):
     watchdog_alert_cooldown_seconds: int = 900
     watchdog_error_spike_threshold: int = 15
     watchdog_error_window_seconds: int = 300
+    watchdog_ntcapi_throttle_threshold: int = 5
+    watchdog_ntcapi_throttle_window_seconds: int = 300
     watchdog_fleet_stale_seconds: int = 1800
     watchdog_startup_grace_seconds: int = 180
     watchdog_attach_logs_on_critical: bool = True

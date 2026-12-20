@@ -10,6 +10,7 @@ expiry.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
@@ -34,6 +35,8 @@ logger = logging.getLogger(__name__)
 _NTC_BASE = "https://ntcapi.iett.istanbul"
 _TOKEN_URL = f"{_NTC_BASE}/oauth2/v2/auth"
 _SERVICE_URL = f"{_NTC_BASE}/service"
+_MAX_TOKEN_BODY_BYTES = 64 * 1024
+_MAX_SERVICE_BODY_BYTES = 10 * 1024 * 1024
 
 # ── in-process token cache & global outbound rate governor ─────────────────
 _token: str | None = None
@@ -42,8 +45,11 @@ _token_lock = LazyLock()
 
 _gov_lock = LazyLock()
 _gov_history: deque[float] = deque()
+_gov_throttle_events: deque[float] = deque(maxlen=2000)
 _gov_last_call: float = 0.0
 _gov_blocked_until: float = 0.0
+_gov_cooldown_reason: str | None = None
+_gov_total_blocks: int = 0
 _gov_consecutive_timeouts: int = 0
 _gov_sem_loop: asyncio.AbstractEventLoop | None = None
 _gov_sem: asyncio.Semaphore | None = None
@@ -53,14 +59,51 @@ _gov_sem_limit: int = 0
 def reset_rate_governor() -> None:
     """Reset global outbound NTCAPI limiter & cooldown state (for tests)."""
     global _gov_last_call, _gov_blocked_until, _gov_consecutive_timeouts  # noqa: PLW0603
+    global _gov_cooldown_reason, _gov_total_blocks  # noqa: PLW0603
     global _gov_sem, _gov_sem_loop, _gov_sem_limit  # noqa: PLW0603
     _gov_history.clear()
+    _gov_throttle_events.clear()
     _gov_last_call = 0.0
     _gov_blocked_until = 0.0
+    _gov_cooldown_reason = None
+    _gov_total_blocks = 0
     _gov_consecutive_timeouts = 0
     _gov_sem = None
     _gov_sem_loop = None
     _gov_sem_limit = 0
+
+
+def get_governor_status(
+    *, window_seconds: float | None = None, now_mono: float | None = None
+) -> dict[str, Any]:
+    """Return a read-only snapshot of outbound NTCAPI governor telemetry for health/watchdog."""
+    now = time.monotonic() if now_mono is None else now_mono
+    throttle_window = (
+        float(settings.watchdog_ntcapi_throttle_window_seconds)
+        if window_seconds is None
+        else max(1.0, float(window_seconds))
+    )
+    throttle_cutoff = now - throttle_window
+    recent_throttles = sum(1 for ts in _gov_throttle_events if ts >= throttle_cutoff)
+
+    rate_window = max(1.0, float(settings.ntcapi_window_seconds))
+    rate_cutoff = now - rate_window
+    in_window_requests = sum(1 for ts in _gov_history if ts >= rate_cutoff)
+
+    cooldown_remaining = max(0.0, _gov_blocked_until - now)
+    cooldown_active = cooldown_remaining > 0.0
+    return {
+        "cooldown_active": cooldown_active,
+        "cooldown_remaining_seconds": round(cooldown_remaining, 1),
+        "cooldown_reason": _gov_cooldown_reason if cooldown_active else None,
+        "recent_throttles": recent_throttles,
+        "throttle_window_seconds": int(throttle_window),
+        "in_window_requests": in_window_requests,
+        "max_per_window": max(1, int(settings.ntcapi_max_per_window)),
+        "window_seconds": rate_window,
+        "consecutive_timeouts": _gov_consecutive_timeouts,
+        "total_blocks": _gov_total_blocks,
+    }
 
 
 def _get_concurrency_semaphore() -> asyncio.Semaphore:
@@ -88,13 +131,16 @@ def _parse_retry_after(raw: str | None) -> float | None:
 
 def _record_upstream_block(status: int, retry_after_header: str | None = None) -> None:
     global _gov_blocked_until, _gov_consecutive_timeouts  # noqa: PLW0603
+    global _gov_cooldown_reason, _gov_total_blocks  # noqa: PLW0603
     _gov_consecutive_timeouts = 0
+    _gov_total_blocks += 1
     base_cooldown = max(1.0, float(settings.ntcapi_ban_cooldown_seconds))
     retry_after = _parse_retry_after(retry_after_header)
     cooldown = max(base_cooldown, retry_after) if retry_after is not None else base_cooldown
     until = time.monotonic() + cooldown
     if until > _gov_blocked_until:
         _gov_blocked_until = until
+        _gov_cooldown_reason = f"HTTP {status}"
     logger.warning(
         "ntcapi: upstream returned HTTP %s — pausing outbound ntcapi calls for %.0fs",
         status,
@@ -110,13 +156,16 @@ def _record_upstream_success() -> None:
 def _record_connect_or_timeout_failure(exc: BaseException) -> None:
     """Trip direct cooldown after consecutive connect/timeout errors (e.g., TCP blackhole)."""
     global _gov_consecutive_timeouts, _gov_blocked_until  # noqa: PLW0603
+    global _gov_cooldown_reason, _gov_total_blocks  # noqa: PLW0603
     _gov_consecutive_timeouts += 1
     threshold = max(1, int(settings.ntcapi_consecutive_timeout_threshold))
     if _gov_consecutive_timeouts >= threshold:
         cooldown = max(1.0, float(settings.ntcapi_ban_cooldown_seconds))
         until = time.monotonic() + cooldown
+        _gov_total_blocks += 1
         if until > _gov_blocked_until:
             _gov_blocked_until = until
+            _gov_cooldown_reason = f"{_gov_consecutive_timeouts} consecutive {type(exc).__name__}"
         logger.warning(
             "ntcapi: %d consecutive connect/timeout failures (%s) — pausing direct outbound calls for %.0fs",
             _gov_consecutive_timeouts,
@@ -124,6 +173,10 @@ def _record_connect_or_timeout_failure(exc: BaseException) -> None:
             cooldown,
         )
         _gov_consecutive_timeouts = 0
+
+
+def _record_throttle_event(now: float | None = None) -> None:
+    _gov_throttle_events.append(time.monotonic() if now is None else now)
 
 
 def _is_connect_or_timeout_error(exc: BaseException) -> bool:
@@ -135,6 +188,7 @@ def _is_connect_or_timeout_error(exc: BaseException) -> bool:
             aiohttp.ClientConnectorError,
             aiohttp.ServerTimeoutError,
             aiohttp.ClientOSError,
+            aiohttp.ClientPayloadError,
         ),
     )
 
@@ -153,10 +207,14 @@ def _ntcapi_base_headers() -> dict[str, str]:
 
 @asynccontextmanager
 async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
-    """Enforce circuit-breaker cooldown, sliding-window cap, bounded spacing, and concurrency cap."""
+    """Enforce single-deadline concurrency cap, then atomically commit cooldown/quota/spacing right before dispatch."""
     global _gov_last_call  # noqa: PLW0603
 
-    wait_sec = 0.0
+    max_queue_wait = max(0.0, float(settings.ntcapi_max_queue_wait))
+    start_now = time.monotonic()
+    deadline = (start_now + max_queue_wait) if max_queue_wait > 0 else None
+
+    # Fast pre-check so callers fail immediately during active cooldown without queuing
     async with _gov_lock:
         now = time.monotonic()
         if now < _gov_blocked_until:
@@ -165,44 +223,80 @@ async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
                 f"ntcapi outbound calls paused during upstream cooldown ({remaining:.0f}s remaining)"
             )
 
-        window = max(1.0, float(settings.ntcapi_window_seconds))
-        max_per_window = max(1, int(settings.ntcapi_max_per_window))
-        min_interval = max(0.0, float(settings.ntcapi_min_interval))
-        max_queue_wait = max(0.0, float(settings.ntcapi_max_queue_wait))
-
-        while _gov_history and (now - _gov_history[0]) >= window:
-            _gov_history.popleft()
-
-        if len(_gov_history) >= max_per_window:
-            logger.warning(
-                "ntcapi: outbound rate limit budget exhausted (%d req / %.0fs); failing fast to fallbacks",
-                max_per_window,
-                window,
-            )
-            raise NtcApiError(
-                f"ntcapi outbound rate limit budget exhausted ({max_per_window} req / {window:.0f}s)"
-            )
-
-        scheduled_at = max(now, _gov_last_call + min_interval) if min_interval > 0 else now
-        wait_sec = max(0.0, scheduled_at - now)
-        if max_queue_wait > 0 and wait_sec > max_queue_wait:
-            logger.warning(
-                "ntcapi: outbound pacing queue wait %.2fs exceeds cap %.2fs; failing fast",
-                wait_sec,
-                max_queue_wait,
-            )
-            raise NtcApiError(
-                f"ntcapi outbound pacing queue congested ({wait_sec:.1f}s > {max_queue_wait:.1f}s)"
-            )
-        _gov_last_call = scheduled_at
-        _gov_history.append(scheduled_at)
-
-    if wait_sec > 0:
-        await asyncio.sleep(wait_sec)
-
+    # Acquire concurrency semaphore first within the single queue deadline
     sem = _get_concurrency_semaphore()
-    async with sem:
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            _record_throttle_event()
+            raise NtcApiError(
+                f"ntcapi outbound queue congested (exceeded {max_queue_wait:.1f}s cap)"
+            )
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=rem)
+        except TimeoutError as exc:
+            _record_throttle_event()
+            raise NtcApiError(
+                f"ntcapi outbound concurrency queue congested (exceeded {max_queue_wait:.1f}s cap)"
+            ) from exc
+    else:
+        await sem.acquire()
+
+    try:
+        # Atomically recheck cooldown, sliding-window quota, and spacing immediately before dispatch.
+        # Quota is NEVER reserved before sleeping, so cancellation never burns budget.
+        while True:
+            wait_sec = 0.0
+            async with _gov_lock:
+                now = time.monotonic()
+                if now < _gov_blocked_until:
+                    remaining = max(1.0, _gov_blocked_until - now)
+                    raise NtcApiError(
+                        f"ntcapi outbound calls paused during upstream cooldown ({remaining:.0f}s remaining)"
+                    )
+
+                window = max(1.0, float(settings.ntcapi_window_seconds))
+                max_per_window = max(1, int(settings.ntcapi_max_per_window))
+                min_interval = max(0.0, float(settings.ntcapi_min_interval))
+
+                while _gov_history and (now - _gov_history[0]) >= window:
+                    _gov_history.popleft()
+
+                if len(_gov_history) >= max_per_window:
+                    _record_throttle_event(now)
+                    logger.warning(
+                        "ntcapi: outbound rate limit budget exhausted (%d req / %.0fs); failing fast to fallbacks",
+                        max_per_window,
+                        window,
+                    )
+                    raise NtcApiError(
+                        f"ntcapi outbound rate limit budget exhausted ({max_per_window} req / {window:.0f}s)"
+                    )
+
+                wait_sec = (
+                    max(0.0, (_gov_last_call + min_interval) - now) if min_interval > 0 else 0.0
+                )
+                if wait_sec <= 0.0:
+                    _gov_last_call = now
+                    _gov_history.append(now)
+                    break
+
+                if deadline is not None and (now + wait_sec) > deadline:
+                    _record_throttle_event(now)
+                    logger.warning(
+                        "ntcapi: outbound pacing queue wait %.2fs exceeds cap %.2fs; failing fast",
+                        wait_sec,
+                        max_queue_wait,
+                    )
+                    raise NtcApiError(
+                        f"ntcapi outbound pacing queue congested ({wait_sec:.1f}s > {max_queue_wait:.1f}s)"
+                    )
+
+            await asyncio.sleep(wait_sec)
+
         yield
+    finally:
+        sem.release()
 
 
 def _normalize_kapino(raw: Any) -> str:
@@ -241,13 +335,18 @@ async def _ensure_token(session: aiohttp.ClientSession) -> str:
                 ) as resp:
                     if resp.status in (403, 429):
                         _record_upstream_block(resp.status, resp.headers.get("Retry-After"))
-                        text = await read_bounded_text(resp, max_bytes=64 * 1024)
+                        text = await read_bounded_text(resp, max_bytes=_MAX_TOKEN_BODY_BYTES)
                         raise NtcApiError(f"Token fetch blocked {resp.status}: {text[:200]}")
-                    _record_upstream_success()
                     if resp.status != 200:
-                        text = await read_bounded_text(resp, max_bytes=64 * 1024)
+                        text = await read_bounded_text(resp, max_bytes=_MAX_TOKEN_BODY_BYTES)
+                        _record_upstream_success()
                         raise NtcApiError(f"Token fetch failed {resp.status}: {text[:200]}")
-                    data = await resp.json(content_type=None)
+                    raw_body = await read_bounded_text(resp, max_bytes=_MAX_TOKEN_BODY_BYTES)
+                    try:
+                        data = json.loads(raw_body)
+                    except ValueError as exc:
+                        raise NtcApiError(f"Token response is not valid JSON: {exc}") from exc
+                    _record_upstream_success()
                     if not isinstance(data, dict):
                         raise NtcApiError(
                             f"Token response is not a JSON object: {type(data).__name__}"
@@ -290,12 +389,13 @@ async def _ensure_token(session: aiohttp.ClientSession) -> str:
         return str(_token)
 
 
-async def _invalidate_token() -> None:
-    """Clear the cached Bearer token so the next request fetches a fresh one."""
+async def _invalidate_token(rejected_token: str | None = None) -> None:
+    """Clear the cached Bearer token only if it still matches *rejected_token* (or unconditionally if None)."""
     global _token, _token_expiry
     async with _token_lock:
-        _token = None
-        _token_expiry = 0.0
+        if rejected_token is None or _token == rejected_token:
+            _token = None
+            _token_expiry = 0.0
 
 
 async def _call_service(
@@ -320,6 +420,7 @@ async def _call_service(
                 timeout=_ntcapi_timeout(),
             ) as resp:
                 if resp.status == 401 and not _retried:
+                    await read_bounded_text(resp, max_bytes=64 * 1024)
                     _record_upstream_success()
                     retry_401 = True
                 elif resp.status in (403, 429):
@@ -327,12 +428,19 @@ async def _call_service(
                     text = await read_bounded_text(resp, max_bytes=64 * 1024)
                     raise NtcApiError(f"Service call '{alias}' blocked {resp.status}: {text[:200]}")
                 elif resp.status != 200:
-                    _record_upstream_success()
                     text = await read_bounded_text(resp, max_bytes=64 * 1024)
+                    _record_upstream_success()
                     raise NtcApiError(f"Service call '{alias}' failed {resp.status}: {text[:200]}")
                 else:
+                    raw_body = await read_bounded_text(resp, max_bytes=_MAX_SERVICE_BODY_BYTES)
+                    try:
+                        parsed = json.loads(raw_body)
+                    except ValueError as exc:
+                        raise NtcApiError(
+                            f"Service call '{alias}' returned invalid JSON: {exc}"
+                        ) from exc
                     _record_upstream_success()
-                    return await resp.json()
+                    return parsed
     except NtcApiError:
         raise
     except Exception as exc:
@@ -341,7 +449,7 @@ async def _call_service(
         raise NtcApiError(f"Service call '{alias}' request failed: {exc}") from exc
 
     if retry_401:
-        await _invalidate_token()
+        await _invalidate_token(token)
         return await _call_service(session, alias, data, _retried=True)
 
 

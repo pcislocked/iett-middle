@@ -320,7 +320,7 @@ async def get_route_buses(
             client = IettClient(session)
             buses = await asyncio.wait_for(
                 client.get_route_buses(hat_kodu, use_mobiett=False),
-                timeout=8.0,
+                timeout=6.0,
             )
             if buses:
                 from app.deps import update_fleet

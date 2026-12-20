@@ -75,6 +75,8 @@ class WatchdogMonitor:
 
     def get_status(self) -> dict[str, Any]:
         """Return safe status metadata for /health (never exposes tokens or chat IDs)."""
+        from app.services.ntcapi_client import get_governor_status  # noqa: PLC0415
+
         return {
             "enabled": bool(settings.enable_telegram_reporter),
             "telegram_configured": self.reporter.is_enabled(),
@@ -82,6 +84,7 @@ class WatchdogMonitor:
             "recent_errors": self.log_handler.recent_error_count(
                 settings.watchdog_error_window_seconds
             ),
+            "ntcapi_governor": get_governor_status(),
             "last_check_at": self._last_check_at,
         }
 
@@ -157,6 +160,33 @@ class WatchdogMonitor:
                 f"Detected {recent_errors} ERROR/CRITICAL logs within last {settings.watchdog_error_window_seconds}s.",
             )
 
+        from app.services.ntcapi_client import get_governor_status  # noqa: PLC0415
+
+        ntcapi_gov = get_governor_status(
+            window_seconds=settings.watchdog_ntcapi_throttle_window_seconds,
+            now_mono=now_m,
+        )
+        if ntcapi_gov["cooldown_active"]:
+            incidents["ntcapi:cooldown"] = (
+                "critical",
+                (
+                    f"Outbound ntcapi.iett.istanbul circuit breaker is active "
+                    f"({ntcapi_gov['cooldown_reason'] or 'upstream block'}; "
+                    f"{ntcapi_gov['cooldown_remaining_seconds']:.0f}s remaining)."
+                ),
+            )
+        throttle_threshold = max(1, int(settings.watchdog_ntcapi_throttle_threshold))
+        if ntcapi_gov["recent_throttles"] >= throttle_threshold:
+            incidents["ntcapi:rate_limit"] = (
+                "warning",
+                (
+                    f"Outbound ntcapi.iett.istanbul rate governor rejected "
+                    f"{ntcapi_gov['recent_throttles']} requests within the last "
+                    f"{ntcapi_gov['throttle_window_seconds']}s "
+                    f"(cap: {ntcapi_gov['max_per_window']} req / {ntcapi_gov['window_seconds']:.0f}s)."
+                ),
+            )
+
         health_snapshot = {
             "checked_at": datetime.fromtimestamp(now_w, tz=timezone.utc).isoformat(),
             "uptime_seconds": int(uptime_s),
@@ -165,6 +195,7 @@ class WatchdogMonitor:
             "fleet_age_seconds": int(fleet_age_s) if fleet_age_s is not None else None,
             "background_tasks": tasks_status,
             "recent_errors": recent_errors,
+            "ntcapi_governor": ntcapi_gov,
             "cache": get_cache_stats(),
         }
         return incidents, health_snapshot

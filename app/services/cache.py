@@ -236,7 +236,15 @@ async def cache_get_or_fetch(
 
         task = asyncio.create_task(background_fetch())
         _bg_tasks.add(task)
-        task.add_done_callback(_bg_tasks.discard)
+
+        def _cleanup_bg_task(done_task: asyncio.Task[Any]) -> None:
+            _bg_tasks.discard(done_task)
+            if _inflight.get(key) is fut:
+                if not fut.done():
+                    fut.cancel()
+                del _inflight[key]
+
+        task.add_done_callback(_cleanup_bg_task)
         return value
 
     return await _coalesced_fetch(
