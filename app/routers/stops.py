@@ -15,7 +15,6 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from app.config import settings
 from app.deps import (
     get_fleet_generation,
-    get_in_memory_plate_by_kapino,
     get_plate_mapping_revision,
     get_plates_by_kapinos_async,
     get_session,
@@ -24,6 +23,7 @@ from app.deps import (
     limiter,
     record_plate_mapping,
     record_stops_batch,
+    resolve_valid_plate_for_response,
     search_stops_in_memory,
 )
 from app.models.bus import Arrival
@@ -528,12 +528,10 @@ async def get_arrivals(
             for a in canonical:
                 k = a.get("kapino")
                 if k:
-                    # Recheck authoritative in-memory fleet plate before caching enriched arrivals
-                    live_pl = get_in_memory_plate_by_kapino(k)
-                    pl = live_pl or request_plate_memo.get(k)
-                    if pl and is_utf8_encodable(pl):
-                        a["plate"] = pl
-                        request_plate_memo[k] = pl
+                    # Revalidate authoritative plate ownership before caching enriched arrivals
+                    pl = resolve_valid_plate_for_response(k, a.get("plate"), request_plate_memo.get(k))
+                    a["plate"] = pl
+                    request_plate_memo[k] = pl
 
             canonical = [
                 clean for c in canonical if (clean := _sanitize_canonical_arrival(c)) is not None
@@ -642,10 +640,13 @@ async def get_arrivals(
     result = []
     for a in arrivals_data:
         kapino = a.get("kapino")
-        live_plate = get_in_memory_plate_by_kapino(kapino) if kapino else None
-        plate = live_plate or a.get("plate")
-        if not plate and kapino:
-            plate = request_plate_memo.get(kapino)
+        plate = (
+            resolve_valid_plate_for_response(
+                kapino, a.get("plate"), request_plate_memo.get(kapino)
+            )
+            if kapino
+            else a.get("plate")
+        )
         result.append(Arrival.model_validate({**a, "plate": plate}))
     return result
 

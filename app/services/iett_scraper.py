@@ -68,13 +68,18 @@ def _parse_footnotes_html(html: str) -> dict[str, dict[str, dict[str, str]]]:
 
 
 async def _fetch_official_footnotes(
-    hat_kodu: str, session: aiohttp.ClientSession
+    hat_kodu: str,
+    session: aiohttp.ClientSession,
+    *,
+    raise_on_error: bool = False,
 ) -> dict[str, dict[str, dict[str, str]]]:
     """POST to IETT and parse the scheduled departure HTML.
 
     Returns mapping:  html_direction_name -> day_type -> "HH:MM" -> note_id
     Example: {"KÖPRÜBAŞI KALKIŞ": {"H": {"06:10": "-1", ...}}, ...}
     """
+    from app.services.iett_client import IettApiError  # noqa: PLC0415
+
     url = "https://iett.istanbul/tr/RouteStation/GetScheduledDepartureTimes"
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -88,10 +93,16 @@ async def _fetch_official_footnotes(
         ) as resp:
             if resp.status != 200:
                 logger.warning("IETT scraper HTTP %s for %s", resp.status, hat_kodu)
+                if raise_on_error:
+                    raise IettApiError(f"IETT footnotes HTTP {resp.status} for {hat_kodu}")
                 return {}
             html = await read_bounded_text(resp, errors="strict")
+    except IettApiError:
+        raise
     except Exception as exc:
         logger.warning("IETT scraper network error for %s: %s", hat_kodu, exc)
+        if raise_on_error:
+            raise IettApiError(f"IETT footnotes fetch failed for {hat_kodu}: {exc}") from exc
         return {}
 
     if not html or len(html) < 50:
@@ -103,13 +114,18 @@ async def _fetch_official_footnotes(
 async def get_official_footnotes(
     hat_kodu: str, session: aiohttp.ClientSession
 ) -> dict[str, dict[str, dict[str, str]]]:
-    """Cached wrapper — fetches once and stores for 24 hours."""
+    """Cached wrapper — fetches once and stores for 24 hours without overwriting stale on error."""
+    from app.services.iett_client import IettApiError  # noqa: PLC0415
+
     key = f"official_notes:{hat_kodu}"
 
     async def _fetch() -> dict:
-        return await _fetch_official_footnotes(hat_kodu, session)
+        return await _fetch_official_footnotes(hat_kodu, session, raise_on_error=True)
 
-    result = await cache_get_or_fetch(key, _CACHE_TTL, _fetch, stale_ttl=_CACHE_TTL, jitter=True)
+    try:
+        result = await cache_get_or_fetch(key, _CACHE_TTL, _fetch, stale_ttl=_CACHE_TTL, jitter=True)
+    except IettApiError:
+        return {}
     return result if isinstance(result, dict) else {}
 
 
@@ -233,11 +249,15 @@ def _parse_official_announcements_html(html: str, page: int) -> dict[str, Any]:
 async def fetch_official_announcements(
     page: int = 0,
     session: aiohttp.ClientSession | None = None,
+    *,
+    raise_on_error: bool = False,
 ) -> dict[str, Any]:
     """Fetch official announcements from iett.istanbul via AJAX form endpoint.
 
     POST https://iett.istanbul/tr/Announcement with Page={page}&lngid=1.
     """
+    from app.services.iett_client import IettApiError  # noqa: PLC0415
+
     payload = {"Page": str(page), "lngid": "1"}
     headers = {
         "User-Agent": (
@@ -266,12 +286,18 @@ async def fetch_official_announcements(
         ) as resp:
             if resp.status != 200:
                 logger.warning("iett.istanbul announcements returned HTTP %s", resp.status)
+                if raise_on_error:
+                    raise IettApiError(f"iett.istanbul announcements returned HTTP {resp.status}")
                 return {"page": page, "total_items": 0, "items": []}
             html = await read_bounded_text(resp, errors="strict")
 
         return await asyncio.to_thread(_parse_official_announcements_html, html, page)
+    except IettApiError:
+        raise
     except Exception as exc:
         logger.warning("Failed to fetch/parse official announcements: %s", exc)
+        if raise_on_error:
+            raise IettApiError(f"Failed to fetch/parse official announcements: {exc}") from exc
         return {"page": page, "total_items": 0, "items": []}
     finally:
         if close_session_at_end:

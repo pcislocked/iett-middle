@@ -311,35 +311,51 @@ async def suggest_arac_bus(
                 items = payload.get("data", [])
                 if isinstance(items, list):
                     from app.deps import record_arac_vehicles_batch
+                    from app.services.iett_parser import is_utf8_encodable  # noqa: PLC0415
 
                     record_arac_vehicles_batch(items)
-                    return [
-                        {
-                            "doorNumber": _as_str(item.get("doorNumber")) or "",
-                            "plate": _as_str(item.get("plate")) or "",
-                            "source": "arac",
-                        }
-                        for item in items
-                        if isinstance(item, dict)
-                    ]
+                    valid_suggestions: list[dict[str, str]] = []
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        door_val = _as_str(item.get("doorNumber")) or ""
+                        plate_val = _as_str(item.get("plate")) or ""
+                        if not is_utf8_encodable(door_val) or not is_utf8_encodable(plate_val):
+                            continue
+                        valid_suggestions.append(
+                            {
+                                "doorNumber": door_val,
+                                "plate": plate_val,
+                                "source": "arac",
+                            }
+                        )
+                    if valid_suggestions or not items:
+                        return valid_suggestions
         except AracApiError:
             pass
     finally:
         if must_close:
             await session.close()
 
-    # Fallback to local persistent cache if upstream fails or returns empty
+    # Fallback to local persistent cache if upstream fails or returns unusable records
     from app.deps import run_tracked_vehicle_read  # noqa: PLC0415
+    from app.services.iett_parser import is_utf8_encodable  # noqa: PLC0415
 
     cached_hits = await run_tracked_vehicle_read(vehicle_cache.search_vehicles, q, 20)
-    return [
-        {
-            "doorNumber": _as_str(c.get("door_number")) or "",
-            "plate": _as_str(c.get("plate")) or "",
-            "source": "cache",
-        }
-        for c in cached_hits
-    ]
+    safe_cached: list[dict[str, str]] = []
+    for c in cached_hits:
+        door_val = _as_str(c.get("door_number")) or ""
+        plate_val = _as_str(c.get("plate")) or ""
+        if not is_utf8_encodable(door_val) or not is_utf8_encodable(plate_val):
+            continue
+        safe_cached.append(
+            {
+                "doorNumber": door_val,
+                "plate": plate_val,
+                "source": "cache",
+            }
+        )
+    return safe_cached
 
 
 @router.get("/fleet/{kapino}/auto-detail")

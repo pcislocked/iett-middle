@@ -28,7 +28,7 @@ from urllib.parse import urlsplit, urlunsplit
 import aiohttp
 
 from app.config import settings
-from app.utils.http import read_bounded_text
+from app.utils.http import ResponseTooLargeError, read_bounded_text
 from app.utils.lock import LazyLock
 
 logger = logging.getLogger(__name__)
@@ -420,6 +420,10 @@ class SoapRouteManager:
                     return text
             except _UpstreamThrottled:
                 raise
+            except (UnicodeDecodeError, ResponseTooLargeError, LookupError):
+                # Payload decoding/size failures came over a healthy transport; propagate directly
+                # without degrading direct health or cascading across the proxy pool.
+                raise
             except Exception as exc:
                 self._direct_healthy = False
                 self._last_direct_failure = time.monotonic()
@@ -493,6 +497,10 @@ class SoapRouteManager:
                     ep.mark_success(expected_gen=dispatch_gen)
                     return text
             except _UpstreamThrottled:
+                raise
+            except (UnicodeDecodeError, ResponseTooLargeError, LookupError):
+                # Upstream document corruption/oversize is a payload error, not a proxy fault.
+                ep.mark_success(expected_gen=dispatch_gen)
                 raise
             except aiohttp.ClientHttpProxyError as proxy_exc:
                 if proxy_exc.status == 429:

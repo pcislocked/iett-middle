@@ -39,12 +39,17 @@ async def get_official_announcements(
 
     Cached for 1 hour (3600s) with 24-hour (86400s) stale fallback resilience.
     """
+    from app.services.iett_client import IettApiError  # noqa: PLC0415
+
     cache_key = f"announcements:official:{page}"
 
     async def _fetch():
-        return await fetch_official_announcements(page=page, session=session)
+        return await fetch_official_announcements(page=page, session=session, raise_on_error=True)
 
-    res = await cache_get_or_fetch(cache_key, 3600, _fetch, stale_ttl=86400)
+    try:
+        res = await cache_get_or_fetch(cache_key, 3600, _fetch, stale_ttl=86400)
+    except IettApiError:
+        return OfficialAnnouncementsResponse(page=page, total_items=0, items=[])
     if not res:
         return OfficialAnnouncementsResponse(page=page, total_items=0, items=[])
     return OfficialAnnouncementsResponse(**res)

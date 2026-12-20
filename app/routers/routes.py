@@ -396,7 +396,31 @@ async def get_route_buses(
         await ensure_fleet_fresh()
         return get_buses_by_route(hat_kodu)
 
-    return await cache_get_or_fetch(key, 5, _fetch, stale_ttl=settings.cache_stale_ttl, jitter=True)
+    cached_buses = await cache_get_or_fetch(
+        key, 5, _fetch, stale_ttl=settings.cache_stale_ttl, jitter=True
+    )
+    from app.deps import resolve_valid_plate_for_response  # noqa: PLC0415
+
+    revalidated: list[Any] = []
+    for item in cached_buses:
+        if isinstance(item, BusPosition):
+            valid_plate = resolve_valid_plate_for_response(item.kapino, item.plate)
+            revalidated.append(
+                item if valid_plate == item.plate else item.model_copy(update={"plate": valid_plate})
+            )
+        elif isinstance(item, dict):
+            kap = item.get("kapino")
+            cur_pl = item.get("plate")
+            valid_plate = resolve_valid_plate_for_response(
+                kap if isinstance(kap, str) else None,
+                cur_pl if isinstance(cur_pl, str) else None,
+            )
+            revalidated.append(
+                item if valid_plate == cur_pl else {**item, "plate": valid_plate}
+            )
+        else:
+            revalidated.append(item)
+    return revalidated
 
 
 def _is_valid_route_stop(s: RouteStop) -> bool:

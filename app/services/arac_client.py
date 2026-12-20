@@ -180,9 +180,9 @@ class AracClient:
                         f"ARAC {path} response exceeded size limit",
                         status_code=502,
                     ) from exc
-                except UnicodeDecodeError as exc:
+                except (UnicodeDecodeError, LookupError) as exc:
                     raise AracApiError(
-                        f"ARAC {path} returned invalid UTF-8 bytes",
+                        f"ARAC {path} returned invalid/unsupported wire encoding",
                         status_code=502,
                     ) from exc
                 if resp.status >= 400:
@@ -205,11 +205,11 @@ class AracClient:
                         payload=stripped or f"HTTP {resp.status}",
                     )
                 try:
-                    return json.loads(text)
-                except json.JSONDecodeError as exc:
+                    return await asyncio.to_thread(json.loads, text)
+                except (json.JSONDecodeError, ValueError, RecursionError) as exc:
                     raise AracApiError(
                         f"ARAC {path} returned malformed JSON",
-                        status_code=resp.status,
+                        status_code=502,
                     ) from exc
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             raise AracApiError(
