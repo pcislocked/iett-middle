@@ -637,9 +637,7 @@ async def fetch_filtered_announcements(route_list: set[str]) -> list[dict]:
             announcements = await asyncio.wait_for(client.get_announcements(), timeout=3.0)
         except (IettApiError, asyncio.TimeoutError) as exc:
             logger.warning("IETT API failed for global announcements: %s", exc)
-            raise HTTPException(
-                502, detail="İETT duyuru servisine ulaşılamadı."
-            ) from exc
+            raise HTTPException(502, detail="İETT duyuru servisine ulaşılamadı.") from exc
         return [a.model_dump() for a in announcements]
 
     all_anns = await cache_get_or_fetch(

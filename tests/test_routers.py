@@ -757,7 +757,9 @@ class TestRoutesAnnouncements:
 
         async def mock_stop_anns(self_obj: object, dcode: str):
             if dcode == "1001":
-                return [{"HAT": "500T", "BILGI": "Stop traffic notice", "GUNCELLEME_SAATI": "10:00"}]
+                return [
+                    {"HAT": "500T", "BILGI": "Stop traffic notice", "GUNCELLEME_SAATI": "10:00"}
+                ]
             raise RuntimeError("single stop timeout")
 
         with (
