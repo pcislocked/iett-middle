@@ -49,17 +49,29 @@ def _isolated_vehicle_db(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 def _assert_clear_index_invariants() -> None:
-    """Assert O(1) secondary clear indexes match pending ∪ deferred clear stores exactly."""
+    """Assert strict worst-case O(1) secondary clear indexes match pending ∪ deferred clear stores."""
     active_ops = set(deps._pending_plate_clears.keys()) | set(deps._deferred_plate_clears.keys())
-    expected_by_k: dict[str, set[deps.PlateClearOp]] = {}
-    expected_by_p: dict[str, set[deps.PlateClearOp]] = {}
+    exp_door: set[str] = set()
+    exp_targeted: set[tuple[str, str]] = set()
+    exp_wildcard: set[str] = set()
+    exp_displace: dict[str, set[str]] = {}
+    exp_door_not: dict[str, set[str]] = {}
     for op in active_ops:
-        if op.scope in ("door", "targeted", "door_not_plate") and op.kapino:
-            expected_by_k.setdefault(op.kapino, set()).add(op)
-        elif op.scope in ("wildcard", "displace_other") and op.plate:
-            expected_by_p.setdefault(op.plate, set()).add(op)
-    assert deps._outstanding_clears_by_kapino == expected_by_k
-    assert deps._outstanding_clears_by_plate == expected_by_p
+        if op.scope == "door" and op.kapino:
+            exp_door.add(op.kapino)
+        elif op.scope == "targeted" and op.kapino and op.plate:
+            exp_targeted.add((op.kapino, op.plate))
+        elif op.scope == "wildcard" and op.plate:
+            exp_wildcard.add(op.plate)
+        elif op.scope == "displace_other" and op.kapino and op.plate:
+            exp_displace.setdefault(op.plate, set()).add(op.kapino)
+        elif op.scope == "door_not_plate" and op.kapino and op.plate:
+            exp_door_not.setdefault(op.kapino, set()).add(op.plate)
+    assert deps._door_clears_active == exp_door
+    assert deps._targeted_clears_active == exp_targeted
+    assert deps._wildcard_clears_active == exp_wildcard
+    assert deps._displace_other_by_plate == exp_displace
+    assert deps._door_not_plate_by_kapino == exp_door_not
 
 
 class TestRound18Hardening:
@@ -527,35 +539,94 @@ class TestRound18Hardening:
         # Seed cache as expired-fresh but still within stale_ttl window (4-tuple store entry)
         _store["announcements:official:0"] = (stale_payload, now - 10.0, now + 600.0, now - 20.0)
 
-        class _FakeErrorResp:
-            status = 200
+        class _FakeStreamContent:
+            def __init__(self, body: bytes) -> None:
+                self._chunks = [body]
 
-            async def __aenter__(self) -> _FakeErrorResp:
+            async def read(self, _n: int = -1) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+        class _FakeHttpResp:
+            def __init__(self, body: bytes, status: int = 200) -> None:
+                self.status = status
+                self.headers: dict[str, str] = {"Content-Type": "text/html; charset=utf-8"}
+                self.content = _FakeStreamContent(body)
+
+            async def __aenter__(self) -> _FakeHttpResp:
                 return self
 
             async def __aexit__(self, *args: Any) -> None:
                 return None
 
-            async def read(self) -> bytes:
-                return b'<input id="totalItems" value="0"><div>503 Service Unavailable Duyuru bulunamadi</div>'
-
             def get_encoding(self) -> str:
                 return "utf-8"
 
+        parse_calls: list[str] = []
+        orig_parse = iett_scraper._parse_official_announcements_html
+        parse_done = asyncio.Event()
+
+        def _spy_parse(html: str, page: int, *, strict: bool = False) -> dict[str, Any]:
+            parse_calls.append(html)
+            try:
+                return orig_parse(html, page, strict=strict)
+            finally:
+                parse_done.set()
+
+        monkeypatch.setattr(iett_scraper, "_parse_official_announcements_html", _spy_parse)
+
+        error_html = (
+            b'<input id="totalItems" value="0">'
+            b"<div>503 Service Unavailable Duyuru bulunamadi</div>"
+        )
+        valid_html = (
+            b'<input id="totalItems" value="1">'
+            b'<a class="mini-news-row" href="/tr/Announcement/9002">'
+            b'<span class="date">21.12.2026</span>'
+            b'<span class="info">Fresh Valid Notice</span>'
+            b"</a>"
+        )
+        current_body = [error_html]
+
         fake_session = MagicMock()
-        fake_session.post = MagicMock(return_value=_FakeErrorResp())
+        fake_session.post = MagicMock(side_effect=lambda *a, **kw: _FakeHttpResp(current_body[0]))
         app.dependency_overrides[deps.get_session] = lambda: fake_session
         try:
+            # 2a. Explicit-total error HTML reaches the real parser, fails strict validation,
+            # and preserves the stale cache instead of overwriting with [].
             client = TestClient(app)
             r1 = client.get("/v1/announcements/official?page=0")
             assert r1.status_code == 200
             assert r1.json() == stale_payload
 
-            # Allow any background refresh task to run and verify cache was NOT overwritten with []
-            await asyncio.sleep(0.05)
+            # Drive refresh deterministically via the real fetch path too
+            with pytest.raises(IettApiError):
+                await iett_scraper.fetch_official_announcements(
+                    page=0, session=fake_session, raise_on_error=True
+                )
+            assert len(parse_calls) >= 1
+            assert any("503 Service Unavailable" in h for h in parse_calls)
+
             r2 = client.get("/v1/announcements/official?page=0")
             assert r2.status_code == 200
             assert r2.json() == stale_payload
+
+            # 2b. Positive control: valid replacement HTML via the SAME response fake replaces stale cache
+            current_body[0] = valid_html
+            _store.pop("announcements:official:0", None)
+            r3 = client.get("/v1/announcements/official?page=0")
+            assert r3.status_code == 200
+            assert r3.json() == {
+                "page": 0,
+                "total_items": 1,
+                "items": [
+                    {
+                        "id": "9002",
+                        "title": "Fresh Valid Notice",
+                        "date": "21.12.2026",
+                        "url": "https://iett.istanbul/tr/Announcement/9002",
+                    }
+                ],
+            }
         finally:
             app.dependency_overrides.pop(deps.get_session, None)
 

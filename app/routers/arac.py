@@ -294,6 +294,7 @@ async def suggest_arac_bus(
 ) -> list[dict[str, str]]:
     """Suggest vehicles by Kapı No or Plaka via ARAC API with persistent cache fallback."""
     from app.deps import (  # noqa: PLC0415
+        find_bus_in_fleet_async,
         get_historical_plate_revision,
         get_in_memory_plate_by_kapino,
         get_plate_mapping_revision,
@@ -306,13 +307,40 @@ async def suggest_arac_bus(
 
     clean_q = re.sub(r"[^A-Z0-9]", "", q.upper())
 
-    def _validate_suggestion(
+    async def _validate_suggestion(
         door_val: str,
         plate_val: str,
         source: str,
     ) -> dict[str, str] | None:
         clean_door = re.sub(r"[^A-Z0-9]", "", door_val.upper())
         clean_plate = re.sub(r"[^A-Z0-9]", "", plate_val.upper())
+        # Require a navigable doorNumber (AracQueryPage navigates to /arac/{doorNumber}).
+        # For plate-only upstream rows without doorNumber, resolve a uniquely known valid owner
+        # or drop the suggestion so unusable empty-door items are never returned.
+        if not clean_door:
+            if not clean_plate:
+                return None
+            _, resolved_kap = await find_bus_in_fleet_async(clean_plate)
+            if isinstance(resolved_kap, str) and resolved_kap.strip():
+                resolved_ck = re.sub(r"[^A-Z0-9]", "", resolved_kap.upper())
+                if resolved_ck and is_plate_owner_valid_for_lookup(clean_plate, resolved_ck):
+                    door_val = resolved_kap.strip()
+                    clean_door = resolved_ck
+            if not clean_door:
+                veh = await run_tracked_vehicle_read(vehicle_cache.get_vehicle, clean_plate)
+                if veh:
+                    cand_door = _as_str(veh.get("door_number")) or ""
+                    cand_ck = re.sub(r"[^A-Z0-9]", "", cand_door.upper())
+                    if (
+                        cand_door
+                        and cand_ck
+                        and is_utf8_encodable(cand_door)
+                        and is_plate_owner_valid_for_lookup(clean_plate, cand_ck)
+                    ):
+                        door_val = cand_door
+                        clean_door = cand_ck
+            if not clean_door:
+                return None
         if clean_door and clean_plate and not is_plate_owner_valid_for_lookup(clean_plate, clean_door):
             cur_ram = get_in_memory_plate_by_kapino(clean_door)
             cur_ram_cp = (
@@ -396,12 +424,18 @@ async def suggest_arac_bus(
                         expected_plate_rev=pre_plate_rev,
                         expected_hist_rev=pre_hist_rev,
                     )
-                if raw_suggestions or not items:
-                    validated_upstream: list[dict[str, str]] = []
-                    for norm_door, norm_plate in raw_suggestions:
-                        entry = _validate_suggestion(norm_door, norm_plate, "arac")
-                        if entry is not None:
+                if not items:
+                    return []
+                validated_upstream: list[dict[str, str]] = []
+                seen_doors: set[str] = set()
+                for norm_door, norm_plate in raw_suggestions:
+                    entry = await _validate_suggestion(norm_door, norm_plate, "arac")
+                    if entry is not None:
+                        dk = re.sub(r"[^A-Z0-9]", "", entry["doorNumber"].upper())
+                        if dk and dk not in seen_doors:
+                            seen_doors.add(dk)
                             validated_upstream.append(entry)
+                if validated_upstream:
                     return validated_upstream
         except AracApiError:
             pass
@@ -409,17 +443,22 @@ async def suggest_arac_bus(
         if must_close:
             await session.close()
 
-    # Fallback to local persistent cache if upstream fails or returns unusable records
+    # Fallback to validated local persistent cache when upstream fails or every record in a
+    # nonempty upstream response was rejected (malformed, stale, or unnavigable).
     cached_hits = await run_tracked_vehicle_read(vehicle_cache.search_vehicles, q, 20)
     safe_cached: list[dict[str, str]] = []
+    seen_cached: set[str] = set()
     for c in cached_hits:
         door_val = _as_str(c.get("door_number")) or ""
         plate_val = _as_str(c.get("plate")) or ""
         if not is_utf8_encodable(door_val) or not is_utf8_encodable(plate_val):
             continue
-        entry = _validate_suggestion(door_val, plate_val, "cache")
+        entry = await _validate_suggestion(door_val, plate_val, "cache")
         if entry is not None:
-            safe_cached.append(entry)
+            dk = re.sub(r"[^A-Z0-9]", "", entry["doorNumber"].upper())
+            if dk and dk not in seen_cached:
+                seen_cached.add(dk)
+                safe_cached.append(entry)
     return safe_cached
 
 

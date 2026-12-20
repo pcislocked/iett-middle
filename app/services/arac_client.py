@@ -298,6 +298,10 @@ class AracClient:
 
             # 2. Second priority: exact direct plate match with doorNumber validated against
             # both current door-to-plate and plate-to-door ownership after persistence.
+            # Reject ambiguous responses where multiple distinct eligible doors (or conflicting
+            # hashes for the same door) claim clean_target.
+            eligible_plate_matches: dict[str, str] = {}
+            ambiguous_same_door = False
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -307,22 +311,32 @@ class AracClient:
                 if item_door and item_plate == clean_target and item_val:
                     if not is_plate_owner_valid_for_lookup(clean_target, item_door):
                         continue
-                    return item_val, True
+                    prev_val = eligible_plate_matches.get(item_door)
+                    if prev_val is not None and prev_val != item_val:
+                        ambiguous_same_door = True
+                    else:
+                        eligible_plate_matches[item_door] = item_val
+
+            ambiguous_plate_candidates = ambiguous_same_door or len(eligible_plate_matches) > 1
+            if not ambiguous_plate_candidates and len(eligible_plate_matches) == 1:
+                return next(iter(eligible_plate_matches.values())), True
 
             # 3. Third priority: post-persistence revalidated alias fallback (live RAM first, then SQLite)
+            # Never override an ambiguous multi-door live ARAC response with stale historical SQLite.
             revalidated_target_door: str | None = None
-            _, live_kapino = await find_bus_in_fleet_async(clean_target)
-            if isinstance(live_kapino, str) and live_kapino:
-                revalidated_target_door = re.sub(r"[^A-Z0-9]", "", live_kapino.upper()) or None
-            if not revalidated_target_door:
-                fresh_veh = await run_tracked_vehicle_read(vehicle_cache.get_vehicle, clean_target)
-                if fresh_veh:
-                    ck = fresh_veh.get("clean_kapino")
-                    if isinstance(ck, str) and ck:
-                        # Apply bidirectional door-to-plate and plate-to-door validation to
-                        # SQLite-derived plate aliases before selecting their hashes.
-                        if ck == clean_target or is_plate_owner_valid_for_lookup(clean_target, ck):
-                            revalidated_target_door = ck
+            if not ambiguous_plate_candidates:
+                _, live_kapino = await find_bus_in_fleet_async(clean_target)
+                if isinstance(live_kapino, str) and live_kapino:
+                    revalidated_target_door = re.sub(r"[^A-Z0-9]", "", live_kapino.upper()) or None
+                if not revalidated_target_door:
+                    fresh_veh = await run_tracked_vehicle_read(vehicle_cache.get_vehicle, clean_target)
+                    if fresh_veh:
+                        ck = fresh_veh.get("clean_kapino")
+                        if isinstance(ck, str) and ck:
+                            # Apply bidirectional door-to-plate and plate-to-door validation to
+                            # SQLite-derived plate aliases before selecting their hashes.
+                            if ck == clean_target or is_plate_owner_valid_for_lookup(clean_target, ck):
+                                revalidated_target_door = ck
 
             if revalidated_target_door:
                 for item in items:
@@ -333,8 +347,13 @@ class AracClient:
                     if item_door == revalidated_target_door and item_val:
                         return item_val, True
 
-            # 4. Last resort: plate-only item without doorNumber ONLY when no valid owner exists
-            if not revalidated_target_door and not has_any_plate_owner(clean_target):
+            # 4. Last resort: plate-only item without doorNumber ONLY when no valid owner or
+            # ambiguous multi-door candidates exist
+            if (
+                not ambiguous_plate_candidates
+                and not revalidated_target_door
+                and not has_any_plate_owner(clean_target)
+            ):
                 for item in items:
                     if not isinstance(item, dict):
                         continue

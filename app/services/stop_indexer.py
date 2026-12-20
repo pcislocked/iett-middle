@@ -76,8 +76,14 @@ async def index_stops_forever() -> None:
                     rec.update(meta)
                 stop_records.append(rec)
             record_stops_batch(stop_records)
-            await flush_stop_writes(timeout=30.0)
-            logger.info("Stop index ready: %d stops indexed and persisted", len(stops))
+            persisted_ok = await flush_stop_writes(timeout=30.0)
+            if persisted_ok:
+                logger.info("Stop index ready: %d stops indexed and persisted", len(stops))
+            else:
+                logger.warning(
+                    "Stop index ready in memory (%d stops), but SQLite persistence degraded",
+                    len(stops),
+                )
         except IettApiError as exc:
             logger.warning("Stop index fetch failed (will retry in 60 s): %s", exc)
             await asyncio.sleep(60)
