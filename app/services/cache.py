@@ -261,6 +261,23 @@ class SkipCache(Exception):
         self.value = value
 
 
+class StrictCacheExpiredError(RuntimeError):
+    """Raised when a strict-expiry cache fetch crosses its dependency hard-expiry deadline."""
+
+
+def _is_result_hard_expired(
+    stale_exp: float | None,
+    now: float,
+    *,
+    from_bg_refresh: bool,
+    skip_cache: bool,
+    is_degraded: bool = False,
+) -> bool:
+    return (stale_exp is not None and now >= stale_exp) or (
+        from_bg_refresh and skip_cache and not is_degraded and stale_exp is None
+    )
+
+
 _bg_tasks: set[asyncio.Task] = set()
 
 
@@ -432,23 +449,27 @@ async def _coalesced_fetch(
         try:
             res = await asyncio.shield(fut)
             now = _monotonic()
-            expired_shared = not allow_expired_fallback and (
-                (res.stale_exp is not None and now >= res.stale_exp)
-                or (res.from_bg_refresh and res.skip_cache and res.stale_exp is None)
+            expired_shared = not allow_expired_fallback and _is_result_hard_expired(
+                res.stale_exp,
+                now,
+                from_bg_refresh=res.from_bg_refresh,
+                skip_cache=res.skip_cache,
             )
-            if expired_shared and _allow_expired_retry:
-                _release_inflight(_inflight, key, fut)
-                return await _coalesced_fetch(
-                    key,
-                    ttl,
-                    fetcher,
-                    effective_stale,
-                    jitter,
-                    pop_on_error=pop_on_error,
-                    allow_expired_fallback=allow_expired_fallback,
-                    error_log_prefix=error_log_prefix,
-                    _allow_expired_retry=False,
-                )
+            if expired_shared:
+                if _allow_expired_retry:
+                    _release_inflight(_inflight, key, fut)
+                    return await _coalesced_fetch(
+                        key,
+                        ttl,
+                        fetcher,
+                        effective_stale,
+                        jitter,
+                        pop_on_error=pop_on_error,
+                        allow_expired_fallback=allow_expired_fallback,
+                        error_log_prefix=error_log_prefix,
+                        _allow_expired_retry=False,
+                    )
+                raise StrictCacheExpiredError(f"Strict cache result expired for '{key}'")
             if res.fresh_exp is not None and res.stale_exp is not None:
                 _record_dep_deadline(res.fresh_exp, res.stale_exp)
             if key.startswith(_DYNAMIC_PREFIXES) and res.created_at is not None:
@@ -476,46 +497,63 @@ async def _coalesced_fetch(
 
     dep_bounds: list[float | None] = [None, None]
     dep_token = _dep_deadlines.set(dep_bounds)
+    max_attempts = 2 if (not allow_expired_fallback and _allow_expired_retry) else 1
     try:
-        val = await fetcher()
-        await cache_set(
-            key,
-            val,
-            ttl,
-            effective_stale,
-            jitter,
-            max_fresh_exp=dep_bounds[0],
-            max_stale_exp=dep_bounds[1],
-        )
-        entry = _store.get(key)
-        created_at = entry[3] if entry is not None else None
-        fresh_exp = entry[1] if entry is not None else dep_bounds[0]
-        stale_exp = entry[2] if entry is not None else dep_bounds[1]
-        if not fut.done():
-            fut.set_result(
-                _CoalescedResult(
-                    value=val,
-                    created_at=created_at,
-                    fresh_exp=fresh_exp,
-                    stale_exp=stale_exp,
-                    skip_cache=False,
-                    from_bg_refresh=False,
+        for attempt in range(max_attempts):
+            dep_bounds[0] = None
+            dep_bounds[1] = None
+            skip_from_exc = False
+            try:
+                val = await fetcher()
+            except SkipCache as e:
+                val = e.value
+                skip_from_exc = True
+
+            now_mono = _monotonic()
+            if (
+                not allow_expired_fallback
+                and dep_bounds[1] is not None
+                and now_mono >= dep_bounds[1]
+            ):
+                if attempt + 1 < max_attempts:
+                    continue
+                raise StrictCacheExpiredError(
+                    f"Strict cache fetch crossed hard expiry for '{key}'"
                 )
-            )
-        return val
-    except SkipCache as e:
-        if not fut.done():
-            fut.set_result(
-                _CoalescedResult(
-                    value=e.value,
-                    created_at=None,
-                    fresh_exp=dep_bounds[0],
-                    stale_exp=dep_bounds[1],
-                    skip_cache=True,
-                    from_bg_refresh=False,
+
+            dep_fresh_expired = dep_bounds[0] is not None and dep_bounds[0] <= now_mono
+            skip_flag = skip_from_exc or (not allow_expired_fallback and dep_fresh_expired)
+            created_at: float | None = None
+            fresh_exp: float | None = dep_bounds[0]
+            stale_exp: float | None = dep_bounds[1]
+            if not skip_flag:
+                await cache_set(
+                    key,
+                    val,
+                    ttl,
+                    effective_stale,
+                    jitter,
+                    max_fresh_exp=dep_bounds[0],
+                    max_stale_exp=dep_bounds[1],
                 )
-            )
-        return e.value
+                entry = _store.get(key)
+                if entry is not None:
+                    created_at = entry[3]
+                    fresh_exp = entry[1]
+                    stale_exp = entry[2]
+            if not fut.done():
+                fut.set_result(
+                    _CoalescedResult(
+                        value=val,
+                        created_at=created_at,
+                        fresh_exp=fresh_exp,
+                        stale_exp=stale_exp,
+                        skip_cache=skip_flag,
+                        from_bg_refresh=False,
+                    )
+                )
+            return val
+        raise StrictCacheExpiredError(f"Strict cache fetch crossed hard expiry for '{key}'")
     except Exception as e:
         if not fut.done():
             fut.set_exception(e)
@@ -675,19 +713,25 @@ async def _coalesced_strict_fetch(
             now = _monotonic()
             # Revalidate hard expiration before delivering any shared result to a follower;
             # never serve an expired result or a stale-derived background SkipCache to an expired caller.
-            hard_expired = (res.stale_exp is not None and now >= res.stale_exp) or (
-                res.from_bg_refresh and res.skip_cache and not res.is_degraded and res.stale_exp is None
+            hard_expired = _is_result_hard_expired(
+                res.stale_exp,
+                now,
+                from_bg_refresh=res.from_bg_refresh,
+                skip_cache=res.skip_cache,
+                is_degraded=res.is_degraded,
             )
-            if hard_expired and _allow_expired_retry:
-                _release_inflight(_strict_inflight, key, fut)
-                return await _coalesced_strict_fetch(
-                    key,
-                    ttl,
-                    fetcher,
-                    effective_stale,
-                    jitter,
-                    _allow_expired_retry=False,
-                )
+            if hard_expired:
+                if _allow_expired_retry:
+                    _release_inflight(_strict_inflight, key, fut)
+                    return await _coalesced_strict_fetch(
+                        key,
+                        ttl,
+                        fetcher,
+                        effective_stale,
+                        jitter,
+                        _allow_expired_retry=False,
+                    )
+                raise StrictCacheExpiredError(f"Strict cache result expired for '{key}'")
             if res.fresh_exp is not None and res.stale_exp is not None:
                 _record_dep_deadline(res.fresh_exp, res.stale_exp)
             if key.startswith(_DYNAMIC_PREFIXES) and res.created_at is not None:
@@ -702,56 +746,61 @@ async def _coalesced_strict_fetch(
 
     dep_bounds: list[float | None] = [None, None]
     dep_token = _dep_deadlines.set(dep_bounds)
+    max_attempts = 2 if _allow_expired_retry else 1
     try:
-        val, is_degraded = await fetcher()
-        created_at_val: float | None = None
-        fresh_exp_val: float | None = dep_bounds[0]
-        stale_exp_val: float | None = dep_bounds[1]
-        now_mono = _monotonic()
-        dep_fresh_expired = dep_bounds[0] is not None and dep_bounds[0] <= now_mono
-        skip_flag = is_degraded or dep_fresh_expired
-        if not skip_flag:
-            await cache_set(
-                key,
-                val,
-                ttl,
-                effective_stale,
-                jitter,
-                max_fresh_exp=dep_bounds[0],
-                max_stale_exp=dep_bounds[1],
-            )
-            entry = _store.get(key)
-            if entry is not None:
-                fresh_exp_val = entry[1]
-                stale_exp_val = entry[2]
-                created_at_val = entry[3]
-        if not fut.done():
-            fut.set_result(
-                _StrictFetchResult(
-                    value=val,
-                    created_at=created_at_val,
-                    is_degraded=is_degraded,
-                    fresh_exp=fresh_exp_val,
-                    stale_exp=stale_exp_val,
-                    skip_cache=skip_flag,
-                    from_bg_refresh=False,
+        for attempt in range(max_attempts):
+            dep_bounds[0] = None
+            dep_bounds[1] = None
+            skip_from_exc = False
+            try:
+                val, is_degraded = await fetcher()
+            except SkipCache as e:
+                val = e.value
+                is_degraded = False
+                skip_from_exc = True
+
+            now_mono = _monotonic()
+            if dep_bounds[1] is not None and now_mono >= dep_bounds[1]:
+                if attempt + 1 < max_attempts:
+                    continue
+                raise StrictCacheExpiredError(
+                    f"Strict cache fetch crossed hard expiry for '{key}'"
                 )
-            )
-        return (val, is_degraded)
-    except SkipCache as e:
-        if not fut.done():
-            fut.set_result(
-                _StrictFetchResult(
-                    value=e.value,
-                    created_at=None,
-                    is_degraded=False,
-                    fresh_exp=dep_bounds[0],
-                    stale_exp=dep_bounds[1],
-                    skip_cache=True,
-                    from_bg_refresh=False,
+
+            created_at_val: float | None = None
+            fresh_exp_val: float | None = dep_bounds[0]
+            stale_exp_val: float | None = dep_bounds[1]
+            dep_fresh_expired = dep_bounds[0] is not None and dep_bounds[0] <= now_mono
+            skip_flag = skip_from_exc or is_degraded or dep_fresh_expired
+            if not skip_flag:
+                await cache_set(
+                    key,
+                    val,
+                    ttl,
+                    effective_stale,
+                    jitter,
+                    max_fresh_exp=dep_bounds[0],
+                    max_stale_exp=dep_bounds[1],
                 )
-            )
-        return (e.value, False)
+                entry = _store.get(key)
+                if entry is not None:
+                    fresh_exp_val = entry[1]
+                    stale_exp_val = entry[2]
+                    created_at_val = entry[3]
+            if not fut.done():
+                fut.set_result(
+                    _StrictFetchResult(
+                        value=val,
+                        created_at=created_at_val,
+                        is_degraded=is_degraded,
+                        fresh_exp=fresh_exp_val,
+                        stale_exp=stale_exp_val,
+                        skip_cache=skip_flag,
+                        from_bg_refresh=False,
+                    )
+                )
+            return (val, is_degraded)
+        raise StrictCacheExpiredError(f"Strict cache fetch crossed hard expiry for '{key}'")
     except Exception as exc:
         if not fut.done():
             fut.set_exception(exc)
@@ -767,14 +816,15 @@ async def cache_force_refresh(
     key: str,
     ttl: int,
     fetcher: Callable[[], Awaitable[T]],
-    stale_ttl: int = 0,
+    stale_ttl: int | None = None,
     jitter: bool = False,
 ) -> T:
     """Bypass fresh cache to fetch fresh upstream data with stampede protection.
 
     Preserves existing cached value as fallback if the upstream fetch fails.
+    Passing `stale_ttl=0` disables stale-while-revalidate explicitly.
     """
-    effective_stale = stale_ttl if stale_ttl > 0 else settings.cache_stale_ttl
+    effective_stale = settings.cache_stale_ttl if stale_ttl is None else stale_ttl
     return await _coalesced_fetch(
         key,
         ttl,
@@ -796,7 +846,7 @@ async def cache_delete(key: str) -> bool:
         entry = _store.get(key)
         if entry is not None:
             _, _, stale_exp, _ = entry
-            existed = time.monotonic() < stale_exp
+            existed = _monotonic() < stale_exp
         _store.pop(key, None)
         return existed
 

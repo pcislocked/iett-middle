@@ -503,7 +503,7 @@ class TestStopArrivals:
             patch("app.routers.stops.cache_set", AsyncMock(), create=True),
             patch("app.routers.stops.get_session", return_value=MagicMock(), create=True),
             patch("app.routers.stops.IettClient", return_value=mock_client),
-            patch("app.routers.stops.get_plate_by_kapino_async", new=AsyncMock(return_value=None)),
+            patch("app.routers.stops.get_plates_by_kapinos_async", new=AsyncMock(return_value={})),
         ):
             resp = client.get("/v1/stops/220602/arrivals")
         assert resp.status_code == 200
@@ -518,7 +518,7 @@ class TestStopArrivals:
             patch("app.routers.stops.cache_set", AsyncMock(), create=True),
             patch("app.routers.stops.get_session", return_value=MagicMock(), create=True),
             patch("app.routers.stops.IettClient", return_value=mock_client),
-            patch("app.routers.stops.get_plate_by_kapino_async", new=AsyncMock(return_value=None)),
+            patch("app.routers.stops.get_plates_by_kapinos_async", new=AsyncMock(return_value={})),
         ):
             resp = client.get("/v1/stops/220602/arrivals")
         assert resp.status_code == 200
@@ -1303,7 +1303,7 @@ class TestStopsExtra:
             patch("app.routers.stops.cache_get", AsyncMock(return_value=None), create=True),
             patch("app.routers.stops.cache_set", AsyncMock(), create=True),
             patch("app.routers.stops.get_session", return_value=MagicMock(), create=True),
-            patch("app.routers.stops.get_plate_by_kapino_async", new=AsyncMock(return_value=None)),
+            patch("app.routers.stops.get_plates_by_kapinos_async", new=AsyncMock(return_value={})),
         ):
             resp = client.get("/v1/stops/220602/arrivals")
         assert resp.status_code == 200
@@ -1333,7 +1333,7 @@ class TestStopsExtra:
             patch("app.routers.stops.cache_get", AsyncMock(return_value=None), create=True),
             patch("app.routers.stops.cache_set", AsyncMock(), create=True),
             patch("app.routers.stops.get_session", return_value=MagicMock(), create=True),
-            patch("app.routers.stops.get_plate_by_kapino_async", new=AsyncMock(return_value="34 HO 1000")),
+            patch("app.routers.stops.get_plates_by_kapinos_async", new=AsyncMock(side_effect=lambda ks: {k: "34 HO 1000" for k in ks})),
         ):
             resp = client.get("/v1/stops/220602/arrivals")
         assert resp.status_code == 200
@@ -1372,7 +1372,7 @@ class TestStopsExtra:
             patch("app.routers.stops.cache_get", AsyncMock(return_value=None), create=True),
             patch("app.routers.stops.cache_set", AsyncMock(), create=True),
             patch("app.routers.stops.get_session", return_value=MagicMock(), create=True),
-            patch("app.routers.stops.get_plate_by_kapino_async", new=AsyncMock(return_value="34 HO 2400")),
+            patch("app.routers.stops.get_plates_by_kapinos_async", new=AsyncMock(side_effect=lambda ks: {k: "34 HO 2400" for k in ks})),
         ):
             resp = client.get("/v1/stops/114044/arrivals")
 
@@ -1399,7 +1399,7 @@ class TestStopsExtra:
         ]
         with (
             patch("app.routers.stops.cache_get_or_fetch", AsyncMock(return_value=cached)),
-            patch("app.routers.stops.get_plate_by_kapino_async", new=AsyncMock(return_value=None)),
+            patch("app.routers.stops.get_plates_by_kapinos_async", new=AsyncMock(return_value={})),
         ):
             resp = client.get("/v1/stops/220602/arrivals")
         assert resp.status_code == 200
@@ -1471,7 +1471,7 @@ class TestStopsExtra:
             ),
             patch("app.routers.stops.IettClient", return_value=mock_iett),
             patch("app.routers.stops.get_session", return_value=MagicMock(), create=True),
-            patch("app.routers.stops.get_plate_by_kapino_async", new=AsyncMock(return_value=None)),
+            patch("app.routers.stops.get_plates_by_kapinos_async", new=AsyncMock(return_value={})),
         ):
             resp = client.get("/v1/stops/114044/arrivals")
 
@@ -1513,7 +1513,7 @@ class TestStopsExtra:
             ),
             patch("app.routers.stops.IettClient", return_value=mock_iett),
             patch("app.routers.stops.get_session", return_value=MagicMock(), create=True),
-            patch("app.routers.stops.get_plate_by_kapino_async", new=AsyncMock(return_value=None)),
+            patch("app.routers.stops.get_plates_by_kapinos_async", new=AsyncMock(return_value={})),
         ):
             resp = client.get("/v1/stops/114044/arrivals")
 
@@ -1680,7 +1680,7 @@ class TestStopsViaFilter:
             patch("app.routers.stops.cache_set", AsyncMock(), create=True),
             patch("app.routers.stops.get_session", return_value=MagicMock(), create=True),
             patch("app.routers.stops.IettClient", return_value=mock_via),
-            patch("app.routers.stops.get_plate_by_kapino_async", new=AsyncMock(return_value=None)),
+            patch("app.routers.stops.get_plates_by_kapinos_async", new=AsyncMock(return_value={})),
         ):
             resp = client.get("/v1/stops/220602/arrivals?via=301341")
         assert resp.status_code == 200
@@ -1711,7 +1711,7 @@ class TestStopsViaFilter:
             patch("app.routers.stops.cache_set", AsyncMock(), create=True),
             patch("app.routers.stops.get_session", return_value=MagicMock(), create=True),
             patch("app.routers.stops.IettClient", return_value=mock_via),
-            patch("app.routers.stops.get_plate_by_kapino_async", new=AsyncMock(return_value=None)),
+            patch("app.routers.stops.get_plates_by_kapinos_async", new=AsyncMock(return_value={})),
             caplog.at_level(logging.WARNING, logger="app.routers.stops"),
         ):
             resp = client.get("/v1/stops/220602/arrivals?via=301341")

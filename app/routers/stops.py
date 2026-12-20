@@ -14,7 +14,8 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from app.config import settings
 from app.deps import (
-    get_plate_by_kapino_async,
+    get_fleet_generation,
+    get_plates_by_kapinos_async,
     get_session,
     get_stop_info_by_code,
     has_stop_search_index,
@@ -30,6 +31,7 @@ from app.models.stop import NearbyStop, StopDetail, StopInfo, StopSearchResult
 from app.services import normalizers, ntcapi_client, stop_cache
 from app.services.cache import (
     SkipCache,
+    StrictCacheExpiredError,
     cache_force_refresh,
     cache_get_or_fetch,
     cache_get_or_fetch_strict,
@@ -38,6 +40,7 @@ from app.services.iett_client import IettApiError, IettClient
 from app.services.iett_parser import (
     SoapPayloadError,
     has_upstream_error_indicator,
+    is_utf8_encodable,
     validate_mobiett_announcement_item,
     validate_utf8_text,
 )
@@ -329,6 +332,8 @@ async def get_arrivals(
     - Fallback: Legacy IETT HTML endpoint (no coordinates, basic ETAs only).
     """
     key = f"stops:arrivals:{dcode}" + (f":via:{via}" if via else "")
+    # Request-local plate memo shared across fetch and response phases so misses never repeat SQLite lookups.
+    request_plate_memo: dict[str, str | None] = {}
 
     async def _fetch():
         session = get_session()
@@ -398,38 +403,60 @@ async def get_arrivals(
                 if d and normalizers.arrivals.is_destination_incomplete(d):
                     a["destination"] = re.sub(r"^[\s-]+|[\s-]+$", "", d).strip()
 
-            # Enrich missing plates via deduplicated async fleet/cache lookups or NTCAPI bus location
-            plate_memo: dict[str, str | None] = {}
-            missing_plates: list[str] = []
-            for a in canonical:
-                k = a.get("kapino")
-                if k and not a.get("plate"):
-                    if k not in plate_memo:
-                        plate_memo[k] = await get_plate_by_kapino_async(k)
-                    if not plate_memo[k]:
-                        missing_plates.append(k)
+            # Enrich missing plates via a single batched async lookup + guarded NTCAPI bus location
+            fleet_gen_before = get_fleet_generation()
+            unique_kapinos = list(
+                dict.fromkeys(
+                    k
+                    for a in canonical
+                    if (k := a.get("kapino")) and not a.get("plate")
+                )
+            )
+            to_batch_lookup = [k for k in unique_kapinos if k not in request_plate_memo]
+            if to_batch_lookup:
+                batched_plates = await get_plates_by_kapinos_async(to_batch_lookup)
+                request_plate_memo.update(batched_plates)
+
+            missing_plates = [k for k in unique_kapinos if not request_plate_memo.get(k)]
 
             async def _resolve_plate(k: str) -> None:
                 try:
                     loc = await asyncio.wait_for(
                         ntcapi_client.get_bus_location(k, session), timeout=1.5
                     )
-                    if loc and loc.get("plate"):
-                        record_plate_mapping(k, loc["plate"])
-                        plate_memo[k] = loc["plate"]
+                    if not isinstance(loc, dict):
+                        return
+                    loc_kapino = loc.get("kapino")
+                    if loc_kapino is not None:
+                        if not isinstance(loc_kapino, str) or not is_utf8_encodable(loc_kapino):
+                            return
+                        clean_req = re.sub(r"[^A-Z0-9]", "", k.upper())
+                        clean_ret = re.sub(r"[^A-Z0-9]", "", loc_kapino.upper())
+                        if clean_req and clean_ret and clean_ret != clean_req:
+                            return
+                    loc_plate = loc.get("plate")
+                    if not isinstance(loc_plate, str) or not loc_plate or not is_utf8_encodable(loc_plate):
+                        return
+                    accepted = record_plate_mapping(
+                        k,
+                        loc_plate,
+                        expected_gen=fleet_gen_before,
+                        observation_ts=loc.get("ts"),
+                    )
+                    if accepted:
+                        request_plate_memo[k] = accepted
                 except Exception as exc:
                     logger.debug("Failed to resolve plate for %s: %s", k, exc)
 
             if missing_plates:
-                unique_missing = list(dict.fromkeys(missing_plates))
                 await asyncio.gather(
-                    *[_resolve_plate(k) for k in unique_missing], return_exceptions=True
+                    *[_resolve_plate(k) for k in missing_plates], return_exceptions=True
                 )
 
             for a in canonical:
                 k = a.get("kapino")
                 if not a.get("plate") and k:
-                    pl = plate_memo.get(k)
+                    pl = request_plate_memo.get(k)
                     if pl:
                         a["plate"] = pl
 
@@ -513,16 +540,24 @@ async def get_arrivals(
             jitter=False,
         )
 
-    # Enrich with plate using request-local deduplicated async lookups.
-    response_plate_memo: dict[str, str | None] = {}
+    # Enrich cached arrivals using the request-local memo and a single batched SQLite lookup
+    # for any kapinos not already resolved during _fetch().
+    response_missing = list(
+        dict.fromkeys(
+            kapino
+            for a in arrivals_data
+            if not a.get("plate") and (kapino := a.get("kapino")) and kapino not in request_plate_memo
+        )
+    )
+    if response_missing:
+        request_plate_memo.update(await get_plates_by_kapinos_async(response_missing))
+
     result = []
     for a in arrivals_data:
         kapino = a.get("kapino")
         plate = a.get("plate")
         if not plate and kapino:
-            if kapino not in response_plate_memo:
-                response_plate_memo[kapino] = await get_plate_by_kapino_async(kapino)
-            plate = response_plate_memo[kapino]
+            plate = request_plate_memo.get(kapino)
         result.append(Arrival.model_validate({**a, "plate": plate}))
     return result
 
@@ -792,9 +827,15 @@ async def get_stop_announcements(
         finally:
             _announcement_input_stale.reset(stale_token)
 
-    announcements_data, is_degraded = await cache_get_or_fetch_strict(
-        key, 300, _fetch, stale_ttl=settings.cache_stale_ttl, jitter=True
-    )
+    try:
+        announcements_data, is_degraded = await cache_get_or_fetch_strict(
+            key, 300, _fetch, stale_ttl=settings.cache_stale_ttl, jitter=True
+        )
+    except StrictCacheExpiredError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Duyurular yüklenirken geçici bir hata oluştu.",
+        ) from exc
     if is_degraded:
         response.headers["X-IETT-Announcements-Degraded"] = "partial"
     return [Announcement.model_validate(a) for a in announcements_data]

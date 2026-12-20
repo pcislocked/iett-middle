@@ -223,6 +223,8 @@ class TrafficClient:
         data = await self._get_json("TrafficIndex_Sc1_Cont")
         if isinstance(data, bool) or not isinstance(data, (int, float, str)):
             raise IettApiError("Traffic API returned invalid index")
+        if isinstance(data, str) and len(data.strip()) > 64:
+            raise IettApiError("Traffic API returned oversized index value")
         try:
             value = float(data)
         except (ValueError, OverflowError) as exc:
@@ -257,12 +259,19 @@ class TrafficClient:
         if isinstance(raw, float):
             if not math.isfinite(raw) or not raw.is_integer():
                 return None
-            return int(raw)
+            try:
+                return int(raw)
+            except (ValueError, OverflowError):
+                return None
         if isinstance(raw, str):
             s = raw.strip()
-            if not re.fullmatch(r"[+-]?\d+", s):
+            # Guard against Python's integer string conversion digit limit (DoS / ValueError)
+            if not s or len(s) > 18 or not re.fullmatch(r"[+-]?\d+", s):
                 return None
-            return int(s)
+            try:
+                return int(s)
+            except ValueError:
+                return None
         return None
 
     @staticmethod
@@ -272,6 +281,8 @@ class TrafficClient:
         if raw is None or isinstance(raw, bool):
             return None
         if not isinstance(raw, (int, float, str)):
+            return None
+        if isinstance(raw, str) and len(raw.strip()) > 64:
             return None
         try:
             val = float(raw)

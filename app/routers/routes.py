@@ -25,6 +25,7 @@ from app.models.stop import RouteStop
 from app.services import normalizers, ntcapi_client
 from app.services.cache import (
     SkipCache,
+    StrictCacheExpiredError,
     cache_get_or_fetch,
     cache_get_or_fetch_strict,
     cache_get_raw_entry,
@@ -37,6 +38,7 @@ from app.services.cache import (
 from app.services.iett_client import IettApiError, IettClient
 from app.services.iett_parser import (
     SoapPayloadError,
+    is_utf8_encodable,
     validate_mobiett_announcement_item,
     validate_utf8_text,
 )
@@ -303,7 +305,7 @@ async def get_route_buses(
             if hat_id is not None:
                 from app.deps import (
                     get_fleet_generation,
-                    get_plate_by_kapino_async,
+                    get_plates_by_kapinos_async,
                     reconcile_partial_fleet_buses,
                     update_fleet,
                 )
@@ -311,16 +313,21 @@ async def get_route_buses(
                 fleet_gen_before = get_fleet_generation()
                 buses = await ntcapi_client.get_route_buses_ybs(hat_id, hat_kodu, session)
                 if buses:
-                    plate_memo: dict[str, str | None] = {}
+                    missing_kapinos = [b.kapino for b in buses if not b.plate and b.kapino]
+                    plate_memo = (
+                        await get_plates_by_kapinos_async(missing_kapinos)
+                        if missing_kapinos
+                        else {}
+                    )
                     for i, b in enumerate(buses):
                         if not b.plate and b.kapino:
-                            if b.kapino not in plate_memo:
-                                plate_memo[b.kapino] = await get_plate_by_kapino_async(b.kapino)
-                            pl = plate_memo[b.kapino]
+                            pl = plate_memo.get(b.kapino)
                             if pl:
                                 buses[i] = b.model_copy(update={"plate": pl})
                     update_fleet(buses, is_full_snapshot=False, expected_gen=fleet_gen_before)
-                    return reconcile_partial_fleet_buses(buses, fleet_gen_before)
+                    return reconcile_partial_fleet_buses(
+                        buses, fleet_gen_before, route_code=hat_kodu
+                    )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "ybs point-passing failed for %s, falling back to SOAP: %s",
@@ -344,7 +351,7 @@ async def get_route_buses(
             )
             if buses:
                 update_fleet(buses, is_full_snapshot=False, expected_gen=fleet_gen_soap)
-                return reconcile_partial_fleet_buses(buses, fleet_gen_soap)
+                return reconcile_partial_fleet_buses(buses, fleet_gen_soap, route_code=hat_kodu)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "get_route_buses SOAP failed for %s, falling back to fleet: %s",
@@ -357,6 +364,28 @@ async def get_route_buses(
         return get_buses_by_route(hat_kodu)
 
     return await cache_get_or_fetch(key, 5, _fetch, stale_ttl=settings.cache_stale_ttl, jitter=True)
+
+
+def _is_valid_route_stop(s: RouteStop) -> bool:
+    """Validate stop identity, UTF-8 encodability, and optional coordinates before caching."""
+    import math as _math  # noqa: PLC0415
+
+    if not isinstance(s.stop_code, str) or not s.stop_code.strip():
+        return False
+    for text_val in (s.route_code, s.direction, s.stop_code, s.stop_name, s.district):
+        if text_val is not None and not is_utf8_encodable(text_val):
+            return False
+    if s.latitude is not None or s.longitude is not None:
+        if s.latitude is None or s.longitude is None:
+            return False
+        if (
+            not _math.isfinite(s.latitude)
+            or not _math.isfinite(s.longitude)
+            or not (-90.0 <= s.latitude <= 90.0 and -180.0 <= s.longitude <= 180.0)
+            or (s.latitude == 0.0 and s.longitude == 0.0)
+        ):
+            return False
+    return True
 
 
 async def get_route_stops(hat_kodu: str, *, strict_expiry: bool = False) -> list[dict[str, Any]]:
@@ -373,15 +402,15 @@ async def get_route_stops(hat_kodu: str, *, strict_expiry: bool = False) -> list
     async def _fetch():
         session = get_session()
         stops: list[RouteStop] = []
+        ntcapi_failed = False
         try:
             raw_g, raw_d = await asyncio.gather(
                 ntcapi_client.get_route_stops(hat_kodu, "G", session),
                 ntcapi_client.get_route_stops(hat_kodu, "D", session),
             )
-            canonical = [
-                normalizers.route_stops.from_ntcapi_route_processed(r) for r in raw_g + raw_d
-            ]
-            stops = [
+            combined_raw = raw_g + raw_d
+            canonical = [normalizers.route_stops.from_ntcapi_route_processed(r) for r in combined_raw]
+            candidate_stops = [
                 RouteStop(
                     route_code=c.get("route_code") or hat_kodu,
                     direction=c.get("direction") or "G",
@@ -394,7 +423,20 @@ async def get_route_stops(hat_kodu: str, *, strict_expiry: bool = False) -> list
                 )
                 for c in canonical
             ]
+            valid_stops = [s for s in candidate_stops if _is_valid_route_stop(s)]
+            if combined_raw and len(valid_stops) < len(candidate_stops):
+                # Reject corrupt/unserializable NTCAPI stop batches (e.g. blank codes or lone surrogates)
+                # rather than caching malformed data or mistaking it for an empty route.
+                logger.warning(
+                    "ntcapi stops contained invalid/unserializable records for %s; trying fallback",
+                    hat_kodu,
+                )
+                ntcapi_failed = True
+                stops = []
+            else:
+                stops = valid_stops
         except NtcApiError as exc:
+            ntcapi_failed = True
             logger.warning(
                 "ntcapi stops failed for %s, falling back to IETT SOAP: %s",
                 hat_kodu,
@@ -412,7 +454,9 @@ async def get_route_stops(hat_kodu: str, *, strict_expiry: bool = False) -> list
                     client, "get_route_stops_soap", hat_kodu, timeout=5.0
                 )
                 if soap_stops:
-                    fallback_stops = soap_stops
+                    valid_soap = [s for s in soap_stops if _is_valid_route_stop(s)]
+                    if len(valid_soap) == len(soap_stops):
+                        fallback_stops = valid_soap
             except (IettApiError, asyncio.TimeoutError) as exc:
                 logger.warning("DurakDetay_GYY SOAP fallback failed for %s: %s", hat_kodu, exc)
 
@@ -422,7 +466,9 @@ async def get_route_stops(hat_kodu: str, *, strict_expiry: bool = False) -> list
                         client.get_route_stops(hat_kodu), timeout=5.0
                     )
                     if html_stops:
-                        fallback_stops = html_stops
+                        valid_html = [s for s in html_stops if _is_valid_route_stop(s)]
+                        if len(valid_html) == len(html_stops):
+                            fallback_stops = valid_html
                 except (IettApiError, asyncio.TimeoutError) as exc:
                     if not stops:
                         logger.warning("get_route_stops failed for %s: %s", hat_kodu, exc)
@@ -440,6 +486,8 @@ async def get_route_stops(hat_kodu: str, *, strict_expiry: bool = False) -> list
 
         dumped = [s.model_dump() for s in stops]
         if not dumped:
+            if ntcapi_failed:
+                raise HTTPException(502, detail="Hat durakları servisine ulaşılamadı.")
             raise SkipCache(dumped)
         record_stops_batch(dumped)
         if any(s.get("latitude") is None or s.get("longitude") is None for s in dumped):
@@ -617,11 +665,17 @@ async def _fetch_global_anns_shared(
             res = await asyncio.shield(fut)
             if res.error is None and res.fresh_exp is not None and res.stale_exp is not None:
                 now = _monotonic()
-                if now >= res.stale_exp and _allow_expired_retry:
-                    if _global_anns_inflight is fut:
-                        _global_anns_inflight = None
-                    return await _fetch_global_anns_shared(
-                        check_fresh=check_fresh, _allow_expired_retry=False
+                if now >= res.stale_exp:
+                    if _allow_expired_retry:
+                        if _global_anns_inflight is fut:
+                            _global_anns_inflight = None
+                        return await _fetch_global_anns_shared(
+                            check_fresh=check_fresh, _allow_expired_retry=False
+                        )
+                    return _GlobalAnnsResult(
+                        None,
+                        IettApiError("Global announcements shared result crossed hard expiry"),
+                        _global_anns_fail_gen,
                     )
                 record_dep_deadline(res.fresh_exp, res.stale_exp)
                 if now >= res.fresh_exp:
@@ -838,15 +892,35 @@ async def get_route_announcements(
                     seq = item.get("sequence")
                     return seq if isinstance(seq, int) else 0
 
-                # Pick 2nd, 3rd, and 4th stop from each direction (falling back to 1st if only 1 stop)
+                # Pick 2nd, 3rd, and 4th distinct stops from the canonical variant of each direction
+                # (avoiding interleaved variant origins when NTCAPI returns multiple service patterns).
                 for stop_list in ordered_groups:
-                    ordered = sorted(stop_list, key=_stop_seq)
-                    if len(ordered) > 1:
-                        stops_to_check.extend(
-                            str(s["stop_code"]) for s in ordered[1:4] if s.get("stop_code")
+                    by_variant: dict[str, list[dict[str, Any]]] = {}
+                    for s in stop_list:
+                        v_key = str(s.get("route_code") or "").strip().upper()
+                        by_variant.setdefault(v_key, []).append(s)
+
+                    def _variant_rank(item: tuple[str, list[dict[str, Any]]]) -> tuple[int, int, str]:
+                        v_code, v_stops = item
+                        is_d0 = 1 if v_code.endswith("_D0") else 0
+                        unique_count = len(
+                            {str(st["stop_code"]).strip() for st in v_stops if st.get("stop_code")}
                         )
-                    elif len(ordered) == 1 and ordered[0].get("stop_code"):
-                        stops_to_check.append(str(ordered[0]["stop_code"]))
+                        return (is_d0, unique_count, v_code)
+
+                    _, canonical_stops = max(by_variant.items(), key=_variant_rank)
+                    ordered = sorted(canonical_stops, key=_stop_seq)
+                    ordered_unique_codes = list(
+                        dict.fromkeys(
+                            str(s["stop_code"]).strip()
+                            for s in ordered
+                            if s.get("stop_code") and str(s["stop_code"]).strip()
+                        )
+                    )
+                    if len(ordered_unique_codes) > 1:
+                        stops_to_check.extend(ordered_unique_codes[1:4])
+                    elif len(ordered_unique_codes) == 1:
+                        stops_to_check.append(ordered_unique_codes[0])
 
             # Deduplicate stops preserving deterministic order
             stops_to_check = list(dict.fromkeys(stops_to_check))
@@ -966,13 +1040,19 @@ async def get_route_announcements(
         finally:
             _announcement_input_stale.reset(stale_token)
 
-    data, is_degraded = await cache_get_or_fetch_strict(
-        key,
-        settings.cache_ttl_announcements,
-        _fetch,
-        stale_ttl=settings.cache_stale_ttl,
-        jitter=True,
-    )
+    try:
+        data, is_degraded = await cache_get_or_fetch_strict(
+            key,
+            settings.cache_ttl_announcements,
+            _fetch,
+            stale_ttl=settings.cache_stale_ttl,
+            jitter=True,
+        )
+    except StrictCacheExpiredError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Hat duyuruları alınırken geçici bir hata oluştu.",
+        ) from exc
     if is_degraded:
         response.headers["X-IETT-Announcements-Degraded"] = "partial"
     return data

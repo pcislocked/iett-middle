@@ -187,9 +187,11 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         pass
 
     await cancel_fleet_refresh_task()
+    from app.deps import flush_plate_writes  # noqa: PLC0415
     from app.services.cache import cancel_background_tasks  # noqa: PLC0415
 
     await cancel_background_tasks()
+    await flush_plate_writes()
     await close_session()
     from app.services import stop_cache, vehicle_cache  # noqa: PLC0415
 

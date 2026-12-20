@@ -38,25 +38,43 @@ _ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks5", "socks5
 
 def _redact_proxy_url(url: str) -> str:
     """Fail-closed proxy URL redactor: logs only validated scheme/host/port, never raw credentials."""
-    if not isinstance(url, str) or not url or any(ch.isspace() for ch in url):
+    if not isinstance(url, str) or not url or any(ch.isspace() or ord(ch) < 32 for ch in url):
         return "<redacted-proxy>"
-    # Proxy URLs should never carry fragments or queries; reject ambiguous syntax like '#' in password.
-    if "#" in url or "?" in url:
-        return "<redacted-proxy>"
-    if "://" not in url:
+    # Forward proxy URLs must not contain fragments, queries, backslashes, or multiple scheme markers.
+    if "#" in url or "?" in url or "\\" in url or url.count("://") != 1:
         return "<redacted-proxy>"
     scheme_part, rest = url.split("://", 1)
-    authority = rest.split("/", 1)[0]
-    # Unescaped '@' in credentials creates multiple '@' in authority -> fail closed.
-    if authority.count("@") > 1:
+    if scheme_part.lower() not in _ALLOWED_PROXY_SCHEMES or not rest:
+        return "<redacted-proxy>"
+    # Reject ambiguous paths and embedded delimiters across the ENTIRE URL (e.g. unescaped '/' or '@' in password).
+    # Only an optional single trailing slash after the authority is permitted.
+    if rest.count("@") > 1:
+        return "<redacted-proxy>"
+    if "/" in rest:
+        if not rest.endswith("/") or rest.count("/") > 1:
+            return "<redacted-proxy>"
+        authority = rest[:-1]
+    else:
+        authority = rest
+    if not authority:
         return "<redacted-proxy>"
     try:
         parts = urlsplit(url)
         scheme = parts.scheme.lower()
         if scheme not in _ALLOWED_PROXY_SCHEMES:
             return "<redacted-proxy>"
+        if parts.path not in ("", "/") or parts.query or parts.fragment:
+            return "<redacted-proxy>"
         host = parts.hostname or ""
-        if not host or "@" in host or "#" in host or "?" in host or any(c.isspace() for c in host):
+        if (
+            not host
+            or "@" in host
+            or "/" in host
+            or "#" in host
+            or "?" in host
+            or "\\" in host
+            or any(c.isspace() or ord(c) < 32 for c in host)
+        ):
             return "<redacted-proxy>"
         # Accessing parts.port validates numeric 0..65535 range and raises ValueError on bad ports
         port_num = parts.port

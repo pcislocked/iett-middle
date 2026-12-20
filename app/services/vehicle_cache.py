@@ -480,6 +480,36 @@ def get_vehicle(query: str) -> dict[str, Any] | None:
     return None
 
 
+def get_vehicles_by_clean_kapinos(clean_kapinos: list[str]) -> dict[str, dict[str, Any]]:
+    """Fetch multiple vehicle rows by normalized clean_kapino in a single SQLite query."""
+    cleaned = list(dict.fromkeys(_clean_str(k) for k in clean_kapinos if _clean_str(k)))
+    if not cleaned:
+        return {}
+
+    conn = get_db_connection()
+    out: dict[str, dict[str, Any]] = {}
+    # SQLite default SQLITE_MAX_VARIABLE_NUMBER is 999; chunk conservatively at 500
+    for i in range(0, len(cleaned), 500):
+        chunk = cleaned[i : i + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        sql = (
+            "SELECT clean_kapino, door_number, plate, clean_plate, hash_value, "
+            "hash_updated_at, updated_at "
+            f"FROM vehicle_cache WHERE clean_kapino IN ({placeholders});"
+        )
+        if _is_memory:
+            with _write_lock:
+                rows = conn.execute(sql, chunk).fetchall()
+        else:
+            rows = conn.execute(sql, chunk).fetchall()
+        for row in rows:
+            d = dict(row)
+            ck = d.get("clean_kapino")
+            if ck:
+                out[str(ck)] = d
+    return out
+
+
 def get_hash(query: str, max_age: float = 600.0) -> str | None:  # noqa: ARG001
     """ARAC dynamic hashes are single-use tokens that expire immediately.
 

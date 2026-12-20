@@ -1745,10 +1745,10 @@ class TestAstraRound4Hardening:
             plate_lookup_started = asyncio.Event()
             release_plate_lookup = asyncio.Event()
 
-            async def slow_plate_lookup(kapino: str) -> str | None:
+            async def slow_plate_lookup(kapinos: list[str]) -> dict[str, str | None]:
                 plate_lookup_started.set()
                 await release_plate_lookup.wait()
-                return "34 HO 3200"
+                return {k: "34 HO 3200" for k in kapinos}
 
             async def mock_ybs(hat_id, hat_kodu, session):
                 return [
@@ -1762,7 +1762,7 @@ class TestAstraRound4Hardening:
                 ]
 
             monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
-            monkeypatch.setattr("app.deps.get_plate_by_kapino_async", slow_plate_lookup)
+            monkeypatch.setattr("app.deps.get_plates_by_kapinos_async", slow_plate_lookup)
             monkeypatch.setattr("app.routers.routes.ntcapi_client.get_route_buses_ybs", mock_ybs)
             monkeypatch.setattr(
                 "app.routers.routes.ntcapi_client.get_route_metadata",
@@ -2454,3 +2454,641 @@ class TestAstraRound5Hardening:
         entry = _store["traffic:zero_stale"]
         assert entry[1] == 530.0
         assert entry[2] == 530.0
+
+
+class TestAstraRound6Hardening:
+    """Regression coverage for Astra xhigh Round 6 findings (H1–H3, M1–M6)."""
+
+    async def test_delayed_arrival_plate_cannot_overwrite_newer_snapshot(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """H1: Delayed arrival get_bus_location must not overwrite a newer snapshot plate or inject lone surrogates."""
+        import httpx
+
+        import app.deps as deps
+        from app.models.bus import BusPosition
+
+        deps.clear_fleet_store()
+        _store.clear()
+        deps.update_fleet(
+            [
+                BusPosition(
+                    kapino="C-466",
+                    plate=None,
+                    latitude=41.01,
+                    longitude=29.01,
+                    last_seen="10:00:00",
+                    route_code="500T",
+                )
+            ],
+            is_full_snapshot=True,
+        )
+
+        lookup_started = asyncio.Event()
+        release_lookup = asyncio.Event()
+        sqlite_calls = 0
+
+        async def mock_batch_lookup(kapinos: list[str]) -> dict[str, str | None]:
+            nonlocal sqlite_calls
+            sqlite_calls += 1
+            return {k: None for k in kapinos}
+
+        async def slow_bus_loc(kapino: str, session):
+            if kapino == "C-466":
+                lookup_started.set()
+                await release_lookup.wait()
+                return {"kapino": "C-466", "plate": "34 OLD 01", "ts": "10:00:00"}
+            if kapino == "C-777":
+                # Surrogate plate must be rejected completely
+                return {"kapino": "C-777", "plate": "AB\ud800", "ts": "10:00:00"}
+            return None
+
+        monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
+        monkeypatch.setattr("app.routers.stops.get_plates_by_kapinos_async", mock_batch_lookup)
+        monkeypatch.setattr("app.routers.stops.ntcapi_client.get_bus_location", slow_bus_loc)
+        monkeypatch.setattr(
+            "app.routers.stops.ntcapi_client.get_stop_arrivals",
+            AsyncMock(
+                return_value=[
+                    {"hatkodu": "500T", "kapino": "C-466", "dakika": 3, "hatadi": "TUZLA"},
+                    {"hatkodu": "500T", "kapino": "C-777", "dakika": 5, "hatadi": "TUZLA"},
+                    {"hatkodu": "500T", "kapino": "C-888", "dakika": 7, "hatadi": "TUZLA"},
+                ]
+            ),
+        )
+
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                req_task = asyncio.create_task(ac.get("/v1/stops/225652/arrivals"))
+                await lookup_started.wait()
+
+                # Newer full snapshot installs 34 NEW 02 while arrival lookup is in flight
+                deps.update_fleet(
+                    [
+                        BusPosition(
+                            kapino="C-466",
+                            plate="34 NEW 02",
+                            latitude=41.05,
+                            longitude=29.05,
+                            last_seen="10:00:10",
+                            route_code="500T",
+                        ),
+                        BusPosition(
+                            kapino="C-777",
+                            plate=None,
+                            latitude=41.06,
+                            longitude=29.06,
+                            last_seen="10:00:10",
+                            route_code="500T",
+                        ),
+                    ],
+                    is_full_snapshot=True,
+                )
+
+                release_lookup.set()
+                resp = await req_task
+                assert resp.status_code == 200
+                body = resp.json()
+                by_k = {row["kapino"]: row for row in body}
+                assert by_k["C-466"]["plate"] == "34 NEW 02"
+                assert by_k["C-777"]["plate"] is None
+                # Single batched SQLite lookup across fetch + response (no repeat negative queries)
+                assert sqlite_calls == 1
+
+                # Active fleet & plate index must NOT contain stale alias or lone surrogate
+                assert deps._fleet["C-466"]["plate"] == "34 NEW 02"
+                assert "34OLD01" not in deps._plate_fleet
+                assert deps._fleet["C-777"]["plate"] is None
+                fleet_resp = await ac.get("/v1/fleet")
+                assert fleet_resp.status_code == 200
+
+            # Updating plate directly via record_plate_mapping must also remove obsolete alias
+            accepted = deps.record_plate_mapping("C-466", "34 UPD 03")
+            assert accepted == "34 UPD 03"
+            assert "34NEW02" not in deps._plate_fleet
+            assert "34UPD03" in deps._plate_fleet
+            # Direct surrogate rejection
+            assert deps.record_plate_mapping("C-777", "AB\ud800") is None
+            assert deps._fleet["C-777"]["plate"] is None
+        finally:
+            await deps.flush_plate_writes()
+            deps.clear_fleet_store()
+
+    async def test_executor_plate_writes_committing_in_reverse_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """H2: Serialized SQLite persistence keeps observation order under delayed executor writes and retries failures."""
+        import threading
+
+        import app.deps as deps
+        from app.config import settings
+        from app.models.bus import BusPosition
+        from app.services import vehicle_cache
+
+        deps.clear_fleet_store()
+        vehicle_cache.close_connection()
+        monkeypatch.setattr(settings, "vehicle_cache_path", ":memory:")
+        vehicle_cache.get_db_connection()
+
+        orig_upsert_batch = vehicle_cache.upsert_vehicles_batch
+        first_write_entered = threading.Event()
+        release_first_write = threading.Event()
+        call_plates: list[str] = []
+        fail_next = [False]
+
+        def controlled_upsert_batch(items: list[dict]) -> None:
+            for item in items:
+                if item.get("plate"):
+                    call_plates.append(str(item["plate"]))
+            if len(call_plates) == 1:
+                first_write_entered.set()
+                release_first_write.wait(timeout=3.0)
+            if fail_next[0]:
+                fail_next[0] = False
+                raise RuntimeError("transient sqlite busy")
+            orig_upsert_batch(items)
+
+        monkeypatch.setattr(vehicle_cache, "upsert_vehicles_batch", controlled_upsert_batch)
+
+        try:
+            # Snapshot 1 starts first SQLite write (blocked on barrier)
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="C-466",
+                        plate="34 OLD 01",
+                        latitude=41.01,
+                        longitude=29.01,
+                        last_seen="10:00:00",
+                        route_code="500T",
+                    )
+                ],
+                is_full_snapshot=True,
+            )
+            await asyncio.to_thread(first_write_entered.wait, 3.0)
+            assert first_write_entered.is_set()
+
+            # Snapshot 2 arrives while write 1 is paused -> MUST queue behind write 1, never commit out of order
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="C-466",
+                        plate="34 NEW 02",
+                        latitude=41.02,
+                        longitude=29.02,
+                        last_seen="10:00:05",
+                        route_code="500T",
+                    )
+                ],
+                is_full_snapshot=True,
+            )
+
+            # Release write 1; write 2 commits strictly AFTER write 1
+            release_first_write.set()
+            await deps.flush_plate_writes(timeout=3.0)
+
+            assert call_plates == ["34 OLD 01", "34 NEW 02"]
+            veh = vehicle_cache.get_vehicle("C-466")
+            assert veh is not None and veh["plate"] == "34 NEW 02"
+
+            # Simulate a failed write for 34 FIX 03, then verify next identical snapshot repairs SQLite
+            fail_next[0] = True
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="C-466",
+                        plate="34 FIX 03",
+                        latitude=41.03,
+                        longitude=29.03,
+                        last_seen="10:00:10",
+                        route_code="500T",
+                    )
+                ],
+                is_full_snapshot=True,
+            )
+            await deps.flush_plate_writes(timeout=3.0)
+            veh_after_fail = vehicle_cache.get_vehicle("C-466")
+            assert veh_after_fail is not None and veh_after_fail["plate"] == "34 NEW 02"
+
+            # Next snapshot with same in-memory plate 34 FIX 03 must NOT suppress retry
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="C-466",
+                        plate="34 FIX 03",
+                        latitude=41.04,
+                        longitude=29.04,
+                        last_seen="10:00:15",
+                        route_code="500T",
+                    )
+                ],
+                is_full_snapshot=True,
+            )
+            await deps.flush_plate_writes(timeout=3.0)
+            veh_repaired = vehicle_cache.get_vehicle("C-466")
+            assert veh_repaired is not None and veh_repaired["plate"] == "34 FIX 03"
+        finally:
+            release_first_write.set()
+            await deps.flush_plate_writes(timeout=2.0)
+            deps.clear_fleet_store()
+            vehicle_cache.close_connection()
+
+    async def test_invalid_ntcapi_stops_never_enter_shared_caches(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """H3: Malformed error/surrogate NTCAPI stop payloads fail cleanly without poisoning caches or stop index."""
+        import app.deps as deps
+        from app.services import ntcapi_client
+        from app.services.iett_client import IettApiError, IettClient
+
+        deps.clear_stop_store()
+        _store.clear()
+
+        # Case 1: [{"error": "unavailable"}] with SOAP/HTML also failing -> route announcements must return 502 (not cached 200 [])
+        monkeypatch.setattr(
+            ntcapi_client,
+            "_call_service",
+            AsyncMock(return_value=[{"error": "unavailable"}]),
+        )
+        monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
+        monkeypatch.setattr(
+            IettClient,
+            "get_route_stops_soap",
+            AsyncMock(side_effect=IettApiError("soap down")),
+        )
+        monkeypatch.setattr(
+            IettClient,
+            "get_route_stops",
+            AsyncMock(side_effect=IettApiError("html down")),
+        )
+        monkeypatch.setattr(
+            IettClient,
+            "get_announcements",
+            AsyncMock(return_value=[]),
+        )
+
+        client = TestClient(app)
+        r_stops = client.get("/v1/routes/500T/stops")
+        assert r_stops.status_code == 502
+        assert "routes:stops:500T" not in _store
+
+        r_anns = client.get("/v1/routes/500T/announcements")
+        assert r_anns.status_code == 502
+        assert "routes:announcements:500T" not in _store
+
+        # Case 2: Valid stop code with lone surrogate in DURAK_ADI -> must NOT enter route cache or stop index
+        _store.clear()
+        monkeypatch.setattr(
+            ntcapi_client,
+            "_call_service",
+            AsyncMock(
+                return_value=[
+                    {
+                        "GUZERGAH_GUZERGAH_KODU": "500T_G_D0",
+                        "DURAK_DURAK_KODU": "225652",
+                        "DURAK_ADI": "BAD\ud800STOP",
+                        "GUZERGAH_SEGMENT_SIRA": 1,
+                        "DURAK_GEOLOC": {"y": 41.01, "x": 29.01},
+                    }
+                ]
+            ),
+        )
+        r_bad_uni = client.get("/v1/routes/500T/stops")
+        assert r_bad_uni.status_code == 502
+        assert "routes:stops:500T" not in _store
+        assert "225652" not in deps._stop_by_code
+
+        # Defense in depth: record_stops_batch ignores surrogate stops
+        deps.record_stops_batch([{"stop_code": "225652", "stop_name": "BAD\ud800STOP"}], persist=False)
+        assert "225652" not in deps._stop_by_code
+        deps.clear_stop_store()
+
+    async def test_strict_leader_and_follower_cross_hard_expiry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M2: Both strict leader AND follower reject hard-expired results consistently (including retry exhaustion)."""
+        import httpx
+
+        import app.routers.routes as routes_mod
+        import app.services.cache as cache_mod
+        from app.services.iett_client import IettApiError, IettClient
+        from app.services.mobiett_client import MobiettClient
+
+        _store.clear()
+        routes_mod._global_anns_inflight = None
+        routes_mod._global_anns_negative_entry = None
+        fake_now = [150.0]
+        monkeypatch.setattr(cache_mod, "_monotonic", lambda: fake_now[0])
+        monkeypatch.setattr(routes_mod, "_monotonic", lambda: fake_now[0])
+
+        # Seed global announcements expiring hard at t=151.0 (fresh_exp=149, stale_exp=151)
+        _store["routes:announcements:global"] = (
+            [
+                {
+                    "route_code": "500T",
+                    "route_name": "500T",
+                    "type": "GÜNLÜK",
+                    "updated_at": "10:00",
+                    "message": "Expired notice",
+                }
+            ],
+            149.0,
+            151.0,
+            100.0,
+        )
+        # Seed fresh stops so Mobiett is queried
+        _store["routes:stops:500T"] = (
+            [
+                {"route_code": "500T_G_D0", "direction": "G", "sequence": 1, "stop_code": "1001", "stop_name": "A"},
+                {"route_code": "500T_G_D0", "direction": "G", "sequence": 2, "stop_code": "1002", "stop_name": "B"},
+            ],
+            500.0,
+            600.0,
+            100.0,
+        )
+
+        mobiett_started = asyncio.Event()
+        release_mobiett = asyncio.Event()
+
+        async def slow_mobiett(self, dcode: str):
+            if not mobiett_started.is_set():
+                mobiett_started.set()
+                await release_mobiett.wait()
+            return []
+
+        monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
+        monkeypatch.setattr(MobiettClient, "get_stop_announcements", slow_mobiett)
+        # When retried after t=151 hard expiry, SOAP fails -> both leader and follower MUST return 502!
+        monkeypatch.setattr(
+            IettClient,
+            "get_announcements",
+            AsyncMock(side_effect=IettApiError("soap down on retry")),
+        )
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            t_leader = asyncio.create_task(ac.get("/v1/routes/500T/announcements"))
+            await mobiett_started.wait()
+            t_follower = asyncio.create_task(ac.get("/v1/routes/500T/announcements"))
+            await asyncio.sleep(0.02)
+
+            # Advance clock past global hard expiry (151.0 -> 152.0) before Mobiett finishes
+            fake_now[0] = 152.0
+            release_mobiett.set()
+
+            r_leader, r_follower = await asyncio.gather(t_leader, t_follower)
+            assert r_leader.status_code == 502
+            assert r_follower.status_code == 502
+            assert "routes:announcements:500T" not in _store
+
+        # Verify cache_force_refresh honors explicit stale_ttl=0
+        await cache_mod.cache_force_refresh(
+            "force:zero_stale", 30, AsyncMock(return_value=["ok"]), stale_ttl=0
+        )
+        f_entry = _store["force:zero_stale"]
+        assert f_entry[1] == 182.0
+        assert f_entry[2] == 182.0
+
+    async def test_announcement_sampling_with_shared_variant_origins_and_mobiett_empty_obj(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """M3 + Mobiett empty-dict check: Sampling picks canonical variant so shared origins don't mask stop 1002."""
+        from app.services.iett_client import IettClient
+        from app.services.mobiett_client import MobiettClient
+
+        _store.clear()
+        # 4 variants sharing stops 1001..1004; previously sorting all variants together sampled only 1001!
+        variant_stops = []
+        for idx, suffix in enumerate(("D0", "D1", "D2", "D3")):
+            for seq, code in enumerate(("1001", "1002", "1003", "1004"), start=1):
+                variant_stops.append(
+                    {
+                        "route_code": f"500T_G_{suffix}",
+                        "direction": "G",
+                        "sequence": seq,
+                        "stop_code": code,
+                        "stop_name": f"Stop {code}",
+                        "latitude": 41.0 + idx * 0.001,
+                        "longitude": 29.0,
+                    }
+                )
+        now_m = time.monotonic()
+        _store["routes:stops:500T"] = (variant_stops, now_m + 300, now_m + 600, time.time())
+
+        queried_stops: list[str] = []
+
+        async def mock_mobiett(self, dcode: str):
+            queried_stops.append(dcode)
+            if dcode == "1002":
+                return [{"HAT": "500T", "BILGI": "Real notice at 1002", "GUNCELLEME_SAATI": "10:00"}]
+            return []
+
+        monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
+        monkeypatch.setattr(IettClient, "get_announcements", AsyncMock(return_value=[]))
+        orig_get_stop_anns = MobiettClient.get_stop_announcements
+        monkeypatch.setattr(MobiettClient, "get_stop_announcements", mock_mobiett)
+
+        client = TestClient(app)
+        r = client.get("/v1/routes/500T/announcements")
+        assert r.status_code == 200
+        assert "1002" in queried_stops
+        assert any("Real notice at 1002" in item["message"] for item in r.json())
+
+        # Mobiett {"225652": {}} missing 'duyuru' must raise IettApiError (uncached 502)
+        _store.clear()
+        monkeypatch.setattr(MobiettClient, "get_stop_announcements", orig_get_stop_anns)
+        monkeypatch.setattr(
+            MobiettClient, "_post_service", AsyncMock(return_value={"225652": {}})
+        )
+        monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
+        monkeypatch.setattr("app.routers.stops.get_routes_at_stop", AsyncMock(return_value=["500T"]))
+        r_empty_obj = client.get("/v1/stops/225652/announcements")
+        assert r_empty_obj.status_code == 502
+        assert "stops:announcements:225652" not in _store
+
+    async def test_full_snapshot_duplicate_order_route_reconcile_traffic_and_proxy_redaction(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """M1 + M4 + M5 + M6: Full-snapshot duplicate/delay ordering, invalid TZ, route membership, oversized traffic ints, and slash/at proxy redaction."""
+        import logging
+
+        import aiohttp
+
+        import app.deps as deps
+        import app.services.soap_router as soap_router_mod
+        from app.config import settings
+        from app.models.bus import BusPosition
+        from app.services.iett_client import IettApiError
+        from app.services.traffic import TrafficClient
+
+        deps.clear_fleet_store()
+        try:
+            # M4: Reverse-ordered duplicates in a single full snapshot retain newer 10:01 without pushing 10:01 to trail
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="C-100",
+                        plate="34 AA 100",
+                        latitude=41.05,
+                        longitude=29.05,
+                        last_seen="10:01:00",
+                        route_code="500T",
+                    ),
+                    BusPosition(
+                        kapino="C-100",
+                        plate="34 AA 100",
+                        latitude=41.01,
+                        longitude=29.01,
+                        last_seen="10:00:00",
+                        route_code="500T",
+                    ),
+                ],
+                is_full_snapshot=True,
+            )
+            assert deps._fleet["C-100"]["latitude"] == 41.05
+            assert deps.get_trail("C-100") == []
+
+            # M4: Delayed full snapshot (10:00) cannot overwrite newer 10:01 observation
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="C-100",
+                        plate="34 AA 100",
+                        latitude=41.00,
+                        longitude=29.00,
+                        last_seen="10:00:00",
+                        route_code="500T",
+                    ),
+                ],
+                is_full_snapshot=True,
+            )
+            assert deps._fleet["C-100"]["latitude"] == 41.05
+            assert deps.get_trail("C-100") == []
+
+            # M4: Invalid timezone offset (+2400) never raises ValueError or desyncs _fleet / _clean_fleet
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="C-100",
+                        plate="34 AA 100",
+                        latitude=41.06,
+                        longitude=29.06,
+                        last_seen="10:02:00+2400",
+                        route_code="500T",
+                    ),
+                    BusPosition(
+                        kapino="C-200",
+                        plate="34 BB 200",
+                        latitude=41.07,
+                        longitude=29.07,
+                        last_seen="10:02:00",
+                        route_code="15F",
+                    ),
+                ],
+                is_full_snapshot=True,
+            )
+            assert set(deps._fleet.keys()) == {"C-100", "C-200"}
+            assert set(deps._clean_fleet.keys()) == {"C100", "C200"}
+
+            # M1: Reconciling a delayed 500T bus after it moved to 15F excludes it from 500T
+            gen_before = deps.get_fleet_generation()
+            delayed_500t = [
+                BusPosition(
+                    kapino="C-100",
+                    plate="34 AA 100",
+                    latitude=41.06,
+                    longitude=29.06,
+                    last_seen="10:02:00",
+                    route_code="500T",
+                )
+            ]
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="C-100",
+                        plate="34 AA 100",
+                        latitude=41.08,
+                        longitude=29.08,
+                        last_seen="10:03:00",
+                        route_code="15F",
+                    )
+                ],
+                is_full_snapshot=True,
+            )
+            reconciled_500t = deps.reconcile_partial_fleet_buses(
+                delayed_500t, gen_before, route_code="500T"
+            )
+            assert reconciled_500t == []
+            # Variant suffix match still preserved when still on 500T_G
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="C-100",
+                        plate="34 AA 100",
+                        latitude=41.09,
+                        longitude=29.09,
+                        last_seen="10:04:00",
+                        route_code="500T_G",
+                    )
+                ],
+                is_full_snapshot=True,
+            )
+            reconciled_variant = deps.reconcile_partial_fleet_buses(
+                delayed_500t, gen_before, route_code="500T"
+            )
+            assert len(reconciled_variant) == 1
+            assert reconciled_variant[0].route_code == "500T_G"
+        finally:
+            await deps.flush_plate_writes()
+            deps.clear_fleet_store()
+
+        # M5: 5,000-digit segment ID must NOT raise ValueError / 500; preserve valid sibling records
+        tc = TrafficClient(MagicMock())
+        tc._get_json = AsyncMock(  # type: ignore[method-assign]
+            return_value=[
+                {"S": "9" * 5000, "V": 40, "C": 3, "D": "2026-12-20"},
+                {"S": 125, "V": 55, "C": 2, "D": "2026-12-20"},
+            ]
+        )
+        segs = await tc.get_traffic_segments()
+        assert len(segs) == 1
+        assert segs[0].segment_id == 125
+
+        tc._get_json = AsyncMock(  # type: ignore[method-assign]
+            return_value=[{"S": "9" * 5000, "V": 40, "C": 3, "D": "2026-12-20"}]
+        )
+        with pytest.raises(IettApiError):
+            await tc.get_traffic_segments()
+
+        # M6: Slash or extra '@' in proxy credentials must fail closed in actual warning output
+        tricky_urls = [
+            "http://secretuser:1234/pass@proxy.local:8080",
+            "http://user:pass@evilfrag/pass@proxy.local:8080",
+            "http://user:pass@proxy.local:8080/nonroot/path",
+        ]
+        for url in tricky_urls:
+            assert soap_router_mod._redact_proxy_url(url) == "<redacted-proxy>"
+
+        mgr = soap_router_mod.SoapRouteManager()
+        mgr._direct_healthy = False
+        mgr._last_direct_failure = time.monotonic()
+        monkeypatch.setattr(settings, "soap_proxy_urls", ",".join(tricky_urls[:2]))
+        monkeypatch.setattr(settings, "soap_proxy_url", None)
+
+        class _FakeSession:
+            def post(self, *args, **kwargs):
+                raise aiohttp.InvalidURL(kwargs.get("proxy", ""))
+
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(IettApiError) as exc_info:
+                await mgr.post(
+                    _FakeSession(),  # type: ignore[arg-type]
+                    "https://api.ibb.gov.tr/iett/test.asmx",
+                    b"<soap/>",
+                    {"Content-Type": "text/xml"},
+                    aiohttp.ClientTimeout(total=5.0),
+                )
+        for leaked in ("secretuser", "1234", "evilfrag"):
+            assert leaked not in caplog.text
+            assert leaked not in str(exc_info.value)

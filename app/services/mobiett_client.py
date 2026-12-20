@@ -203,8 +203,6 @@ class MobiettClient:
             raise IettApiError(f"Malformed Mobiett stop-status entry for {key}")
         if has_upstream_error_indicator(data):
             raise IettApiError(f"Mobiett stop-status returned error envelope for {key}")
-        if not data:
-            return []
         if "duyuru" not in data:
             raise IettApiError(f"Malformed Mobiett stop-status object missing duyuru for {key}")
 

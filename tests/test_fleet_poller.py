@@ -25,11 +25,12 @@ class TestRefreshFleetOnce:
         with (
             patch("app.deps.get_session", return_value=MagicMock()),
             patch("app.services.iett_client.IettClient", return_value=mock_client),
+            patch("app.deps.get_fleet_generation", return_value=0),
             patch("app.deps.update_fleet") as mock_update,
         ):
             await refresh_fleet_once()
 
-        mock_update.assert_called_once_with(mock_buses)
+        mock_update.assert_called_once_with(mock_buses, is_full_snapshot=True, expected_gen=0)
 
     async def test_empty_result_does_not_replace_snapshot(self) -> None:
         with (

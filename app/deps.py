@@ -95,8 +95,13 @@ _fleet_update_gen: int = 0
 _full_snapshot_gen: int = 0
 _kapino_update_gen: dict[str, int] = {}
 
-
 _known_plate_mappings: dict[str, str] = {}
+_known_plate_mappings_gen: dict[str, int] = {}
+_persisted_plate_mappings: dict[str, str] = {}
+_pending_plate_writes: dict[str, tuple[str, str, int]] = {}
+_plate_persist_seq: int = 0
+_plate_persist_task: asyncio.Task[None] | None = None
+_plate_store_epoch: int = 0
 
 
 def get_fleet_generation() -> int:
@@ -107,9 +112,16 @@ def get_fleet_generation() -> int:
 def clear_fleet_store() -> None:
     """Clear all in-memory fleet state (used for test teardown)."""
     global _fleet_updated_at, _fleet_updated_at_mono, _fleet_update_gen, _full_snapshot_gen
+    global _plate_persist_seq, _plate_persist_task, _plate_store_epoch
     _fleet_updated_at = _fleet_updated_at_mono = None
     _fleet_update_gen = 0
     _full_snapshot_gen = 0
+    _plate_persist_seq = 0
+    _plate_store_epoch += 1
+    task = _plate_persist_task
+    _plate_persist_task = None
+    if task is not None and not task.done():
+        task.cancel()
     _fleet.clear()
     _clean_fleet.clear()
     _plate_fleet.clear()
@@ -118,6 +130,9 @@ def clear_fleet_store() -> None:
     _kapino_updated_at.clear()
     _kapino_update_gen.clear()
     _known_plate_mappings.clear()
+    _known_plate_mappings_gen.clear()
+    _persisted_plate_mappings.clear()
+    _pending_plate_writes.clear()
 
 
 def get_fleet_snapshot() -> list[dict[str, Any]]:
@@ -245,18 +260,18 @@ def get_fleet_updated_at() -> datetime | None:
     return _fleet_updated_at
 
 
+def _route_code_matches(bus_route_code: Any, requested_route: str) -> bool:
+    """Return True if bus_route_code matches requested_route (exact or supported variant suffix)."""
+    rc = str(bus_route_code or "").upper().strip()
+    upper = requested_route.upper().strip()
+    if not rc or not upper:
+        return False
+    return rc == upper or rc.startswith(upper + "_") or rc.startswith(upper + " ")
+
+
 def get_buses_by_route(hat_kodu: str) -> list[dict[str, Any]]:
     """Return all fleet buses whose route_code matches hat_kodu (case-insensitive, prefix-tolerant)."""
-    upper = hat_kodu.upper()
-    result = []
-    for b in get_fleet_snapshot():
-        rc = (b.get("route_code") or "").upper().strip()
-        if not rc:
-            continue
-        # exact match OR variant suffixes like "14M_D", "14M_G", "14M D"
-        if rc == upper or rc.startswith(upper + "_") or rc.startswith(upper + " "):
-            result.append(b)
-    return result
+    return [b for b in get_fleet_snapshot() if _route_code_matches(b.get("route_code"), hat_kodu)]
 
 
 def get_buses_near_stop(dcode: str) -> list[dict[str, Any]]:
@@ -360,18 +375,243 @@ async def get_plate_by_kapino_async(kapino: str) -> str | None:
     return None
 
 
+async def get_plates_by_kapinos_async(kapinos: list[str]) -> dict[str, str | None]:
+    """Resolve plates for multiple kapinos, batching SQLite cache misses into a single worker query."""
+    result: dict[str, str | None] = {}
+    missing_clean_to_keys: dict[str, list[str]] = {}
+
+    for k in dict.fromkeys(kapinos):
+        if not k:
+            continue
+        p = _fleet.get(k, {}).get("plate")
+        if p:
+            result[k] = p
+            continue
+        clean_k = re.sub(r"[^A-Z0-9]", "", k.upper())
+        if not clean_k:
+            result[k] = None
+            continue
+        bus = _clean_fleet.get(clean_k)
+        if bus and bus.get("plate"):
+            result[k] = bus["plate"]
+            continue
+        if clean_k in _known_plate_mappings:
+            result[k] = _known_plate_mappings[clean_k]
+            continue
+        result[k] = None
+        missing_clean_to_keys.setdefault(clean_k, []).append(k)
+
+    if missing_clean_to_keys:
+        from app.services import vehicle_cache  # noqa: PLC0415
+
+        try:
+            rows = await asyncio.to_thread(
+                vehicle_cache.get_vehicles_by_clean_kapinos,
+                list(missing_clean_to_keys.keys()),
+            )
+            for clean_k, orig_keys in missing_clean_to_keys.items():
+                veh = rows.get(clean_k)
+                plate = veh.get("plate") if veh else None
+                if plate:
+                    for orig_k in orig_keys:
+                        result[orig_k] = plate
+        except Exception as exc:
+            logger.debug("Batch SQLite plate lookup failed: %s", exc)
+
+    return result
+
+
 _MAX_KNOWN_PLATE_MAPPINGS = 20_000
 
 
-def record_plate_mapping(kapino: str, plate: str) -> None:
-    """Record a known kapino <-> plate pair into in-memory fleet and persistent cache."""
-    if not kapino or not plate:
+def _flush_pending_plate_writes_sync() -> None:
+    """Synchronously flush queued plate writes in FIFO observation order (non-event-loop callers)."""
+    from app.services import vehicle_cache  # noqa: PLC0415
+
+    if not _pending_plate_writes:
         return
+    batch = sorted(_pending_plate_writes.items(), key=lambda kv: kv[1][2])
+    payload = [{"door_number": door, "plate": plate} for _, (door, plate, _) in batch]
+    try:
+        vehicle_cache.upsert_vehicles_batch(payload)
+    except Exception as exc:
+        logger.debug("Failed to persist plate mappings synchronously to sqlite: %s", exc)
+        for ck, (_, _, seq) in batch:
+            cur = _pending_plate_writes.get(ck)
+            if cur is not None and cur[2] == seq:
+                _pending_plate_writes.pop(ck, None)
+        return
+
+    for ck, (_, plate, seq) in batch:
+        _persisted_plate_mappings[ck] = plate
+        cur = _pending_plate_writes.get(ck)
+        if cur is not None and cur[2] == seq:
+            _pending_plate_writes.pop(ck, None)
+
+
+async def _drain_plate_writes() -> None:
+    """Single-flight serialized worker draining accepted plate writes in observation order."""
+    global _plate_persist_task  # noqa: PLW0603
+    from app.services import vehicle_cache  # noqa: PLC0415
+
+    try:
+        while _pending_plate_writes:
+            epoch = _plate_store_epoch
+            batch = sorted(_pending_plate_writes.items(), key=lambda kv: kv[1][2])
+            payload = [{"door_number": door, "plate": plate} for _, (door, plate, _) in batch]
+            try:
+                await asyncio.to_thread(vehicle_cache.upsert_vehicles_batch, payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Failed to persist plate mappings to sqlite: %s", exc)
+                if epoch != _plate_store_epoch:
+                    return
+                # Drop only the failed sequence entries so we do not tight-loop; leaving
+                # _persisted_plate_mappings unchanged guarantees subsequent observations retry.
+                for ck, (_, _, seq) in batch:
+                    cur = _pending_plate_writes.get(ck)
+                    if cur is not None and cur[2] == seq:
+                        _pending_plate_writes.pop(ck, None)
+                continue
+
+            if epoch != _plate_store_epoch:
+                return
+            for ck, (_, plate, seq) in batch:
+                _persisted_plate_mappings[ck] = plate
+                cur = _pending_plate_writes.get(ck)
+                if cur is not None and cur[2] == seq:
+                    _pending_plate_writes.pop(ck, None)
+    finally:
+        if _plate_persist_task is asyncio.current_task():
+            _plate_persist_task = None
+
+
+def _enqueue_plate_persist(pairs: list[tuple[str, str]]) -> None:
+    """Queue accepted (door_number, norm_plate) pairs for ordered SQLite persistence."""
+    global _plate_persist_seq, _plate_persist_task  # noqa: PLW0603
+
+    queued_any = False
+    for door_number, norm_p in pairs:
+        clean_k = re.sub(r"[^A-Z0-9]", "", door_number.upper())
+        if not clean_k or not norm_p:
+            continue
+        if (
+            _persisted_plate_mappings.get(clean_k) == norm_p
+            and clean_k not in _pending_plate_writes
+        ):
+            continue
+        _plate_persist_seq += 1
+        _pending_plate_writes[clean_k] = (door_number, norm_p, _plate_persist_seq)
+        queued_any = True
+
+    if not queued_any:
+        return
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _flush_pending_plate_writes_sync()
+        return
+
+    if _plate_persist_task is None or _plate_persist_task.done():
+        _plate_persist_task = loop.create_task(_drain_plate_writes())
+
+
+async def flush_plate_writes(timeout: float = 5.0) -> None:
+    """Await any pending accepted SQLite plate writes (used on shutdown and deterministic tests)."""
+    global _plate_persist_task  # noqa: PLW0603
+
+    deadline = time.monotonic() + max(0.1, timeout)
+    while _pending_plate_writes or (_plate_persist_task is not None and not _plate_persist_task.done()):
+        if _plate_persist_task is None or _plate_persist_task.done():
+            if not _pending_plate_writes:
+                break
+            _plate_persist_task = asyncio.get_running_loop().create_task(_drain_plate_writes())
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning("Timed out waiting for pending SQLite plate writes to flush")
+            break
+        try:
+            await asyncio.wait_for(asyncio.shield(_plate_persist_task), timeout=remaining)
+        except asyncio.TimeoutError:
+            logger.warning("Timed out waiting for pending SQLite plate writes to flush")
+            break
+        except asyncio.CancelledError:
+            break
+
+
+def _evict_stale_plate_alias(old_plate: Any, clean_k: str, new_clean_p: str) -> None:
+    """Remove obsolete plate alias from _plate_fleet if it still points to the same vehicle."""
+    if not isinstance(old_plate, str) or not old_plate:
+        return
+    old_clean_p = re.sub(r"[^A-Z0-9]", "", old_plate.upper())
+    if not old_clean_p or old_clean_p == new_clean_p:
+        return
+    indexed = _plate_fleet.get(old_clean_p)
+    if indexed is not None:
+        idx_k = re.sub(r"[^A-Z0-9]", "", str(indexed.get("kapino") or "").upper())
+        if idx_k == clean_k:
+            _plate_fleet.pop(old_clean_p, None)
+
+
+def record_plate_mapping(
+    kapino: str,
+    plate: str,
+    *,
+    expected_gen: int | None = None,
+    observation_ts: Any = None,
+) -> str | None:
+    """Validate and record a known kapino <-> plate pair into in-memory fleet and persistent cache.
+
+    Returns the accepted plate for this vehicle (which may be a newer already-accepted plate if
+    this delayed update was superseded), or None if rejected/invalid.
+    """
+    from app.services.iett_parser import is_utf8_encodable  # noqa: PLC0415
+
+    if not isinstance(kapino, str) or not isinstance(plate, str):
+        return None
+    if not kapino or not plate or not is_utf8_encodable(kapino) or not is_utf8_encodable(plate):
+        return None
     norm_p = normalize_plate(plate) or plate.strip()
+    if not norm_p or not is_utf8_encodable(norm_p):
+        return None
     clean_k = re.sub(r"[^A-Z0-9]", "", kapino.upper())
     clean_p = re.sub(r"[^A-Z0-9]", "", norm_p.upper())
     if not clean_k or not clean_p:
-        return
+        return None
+
+    existing_bus = _fleet.get(kapino) or _clean_fleet.get(clean_k)
+    canonical_k = str(existing_bus.get("kapino") or kapino) if existing_bus is not None else kapino
+
+    if expected_gen is not None:
+        if existing_bus is None and _full_snapshot_gen > expected_gen:
+            return None
+        prev_gen = max(
+            _kapino_update_gen.get(canonical_k, 0),
+            _known_plate_mappings_gen.get(clean_k, 0),
+        )
+        superseded = prev_gen > expected_gen
+    else:
+        superseded = False
+
+    if (
+        not superseded
+        and existing_bus is not None
+        and observation_ts is not None
+        and _is_strictly_older_observation(observation_ts, existing_bus.get("last_seen"))
+    ):
+        superseded = True
+
+    if superseded:
+        accepted_existing = (
+            (existing_bus.get("plate") if existing_bus is not None else None)
+            or _known_plate_mappings.get(clean_k)
+        )
+        if isinstance(accepted_existing, str) and accepted_existing:
+            return accepted_existing
+        if existing_bus is None:
+            return None
 
     if (
         len(_known_plate_mappings) >= _MAX_KNOWN_PLATE_MAPPINGS
@@ -380,36 +620,26 @@ def record_plate_mapping(kapino: str, plate: str) -> None:
         # Evict oldest 10% insertion-ordered entries to guarantee bounded memory
         for old_k in list(_known_plate_mappings.keys())[: _MAX_KNOWN_PLATE_MAPPINGS // 10]:
             _known_plate_mappings.pop(old_k, None)
+            _known_plate_mappings_gen.pop(old_k, None)
+            _persisted_plate_mappings.pop(old_k, None)
+
+    prev_known_plate = _known_plate_mappings.get(clean_k)
+    prev_bus_plate = existing_bus.get("plate") if existing_bus is not None else None
+    _evict_stale_plate_alias(prev_known_plate, clean_k, clean_p)
+    _evict_stale_plate_alias(prev_bus_plate, clean_k, clean_p)
 
     _known_plate_mappings[clean_k] = norm_p
+    _known_plate_mappings_gen[clean_k] = _fleet_update_gen
 
     # Only mutate in-memory fleet dicts if the bus is already present with valid coordinates;
     # never insert coordinate-less partial dicts into _fleet (which would break BusPosition validation).
-    if clean_k in _clean_fleet:
-        _clean_fleet[clean_k]["plate"] = norm_p
-        _plate_fleet[clean_p] = _clean_fleet[clean_k]
+    if existing_bus is not None:
+        existing_bus["plate"] = norm_p
+        _clean_fleet[clean_k] = existing_bus
+        _plate_fleet[clean_p] = existing_bus
 
-    if kapino in _fleet:
-        _fleet[kapino]["plate"] = norm_p
-        if clean_k not in _clean_fleet:
-            _clean_fleet[clean_k] = _fleet[kapino]
-            _plate_fleet[clean_p] = _fleet[kapino]
-
-    try:
-        from app.services import vehicle_cache  # noqa: PLC0415
-
-        try:
-            loop = asyncio.get_running_loop()
-            loop.run_in_executor(
-                None,
-                vehicle_cache.upsert_vehicle,
-                kapino,
-                norm_p,
-            )
-        except RuntimeError:
-            vehicle_cache.upsert_vehicle(door_number=kapino, plate=norm_p)
-    except Exception as exc:
-        logger.debug("Failed to persist plate mapping to sqlite: %s", exc)
+    _enqueue_plate_persist([(canonical_k, norm_p)])
+    return norm_p
 
 
 def get_last_route_by_kapino(kapino: str) -> str | None:
@@ -430,20 +660,30 @@ _TIME_ONLY_RE = re.compile(
 )
 
 
-def _parse_tz_offset(tz_str: str | None) -> timezone | Any:
+def _parse_tz_offset(tz_str: str | None) -> timezone | Any | None:
     if not tz_str:
         return _ISTANBUL_TZ
     if tz_str == "Z":
         return UTC
-    sign = 1 if tz_str[0] == "+" else -1
-    digits = tz_str[1:].replace(":", "")
-    hours = int(digits[:2])
-    mins = int(digits[2:4])
-    return timezone(timedelta(minutes=sign * (hours * 60 + mins)))
+    try:
+        sign = 1 if tz_str[0] == "+" else -1
+        digits = tz_str[1:].replace(":", "")
+        if len(digits) != 4 or not digits.isdigit():
+            return None
+        hours = int(digits[:2])
+        mins = int(digits[2:4])
+        if not (0 <= hours <= 23 and 0 <= mins <= 59):
+            return None
+        return timezone(timedelta(minutes=sign * (hours * 60 + mins)))
+    except ValueError:
+        return None
 
 
 def _parse_observation_ts(raw: Any) -> tuple[str, float] | None:
-    """Parse an IETT observation timestamp into ('epoch', utc_seconds) or ('tod', istanbul_tod_seconds)."""
+    """Parse an IETT observation timestamp into ('epoch', utc_seconds) or ('tod', istanbul_tod_seconds).
+
+    Guaranteed non-throwing on malformed dates or out-of-range timezone offsets (e.g. +2400).
+    """
     if not isinstance(raw, str):
         return None
     s = raw.strip()
@@ -458,7 +698,7 @@ def _parse_observation_ts(raw: Any) -> tuple[str, float] | None:
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=_ISTANBUL_TZ)
             return ("epoch", dt.timestamp())
-        except ValueError:
+        except (ValueError, OverflowError):
             pass
 
     # 2. Turkish DD.MM.YYYY / DD-MM-YYYY or YYYY/MM/DD date+time strings
@@ -473,27 +713,34 @@ def _parse_observation_ts(raw: Any) -> tuple[str, float] | None:
                 hh, mm, ss = int(m.group(4)), int(m.group(5)), int(m.group(6) or 0)
                 frac = float(f"0.{m.group(7)}") if m.group(7) else 0.0
                 tz = _parse_tz_offset(m.group(8))
+                if tz is None:
+                    return None
                 dt = datetime(year, month, day, hh, mm, ss, tzinfo=tz)
                 return ("epoch", dt.timestamp() + frac)
-            except ValueError:
+            except (ValueError, OverflowError):
                 return None
 
     # 3. Time-only strings (optionally carrying a timezone offset such as 14:58:23+0000)
     m_tod = _TIME_ONLY_RE.match(s)
     if m_tod:
-        hh, mm, ss = int(m_tod.group(1)), int(m_tod.group(2)), int(m_tod.group(3) or 0)
-        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        try:
+            hh, mm, ss = int(m_tod.group(1)), int(m_tod.group(2)), int(m_tod.group(3) or 0)
+            if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+                return None
+            frac = float(f"0.{m_tod.group(4)}") if m_tod.group(4) else 0.0
+            secs = hh * 3600.0 + mm * 60.0 + ss + frac
+            tz_str = m_tod.group(5)
+            if tz_str:
+                tz = _parse_tz_offset(tz_str)
+                if tz is None:
+                    return None
+                offset = tz.utcoffset(datetime(2026, 1, 1))
+                offset_sec = offset.total_seconds() if offset is not None else 0.0
+                # Normalize into Istanbul (UTC+3) wall-clock seconds for consistent comparison
+                secs = (secs - offset_sec + 3 * 3600.0) % 86400.0
+            return ("tod", secs)
+        except (ValueError, OverflowError):
             return None
-        frac = float(f"0.{m_tod.group(4)}") if m_tod.group(4) else 0.0
-        secs = hh * 3600.0 + mm * 60.0 + ss + frac
-        tz_str = m_tod.group(5)
-        if tz_str:
-            tz = _parse_tz_offset(tz_str)
-            offset = tz.utcoffset(datetime(2026, 1, 1))
-            offset_sec = offset.total_seconds() if offset is not None else 0.0
-            # Normalize into Istanbul (UTC+3) wall-clock seconds for consistent comparison
-            secs = (secs - offset_sec + 3 * 3600.0) % 86400.0
-        return ("tod", secs)
 
     return None
 
@@ -536,11 +783,14 @@ def _is_strictly_older_observation(candidate_ts: Any, current_ts: Any) -> bool:
 def reconcile_partial_fleet_buses(
     buses: list[BusPosition],
     expected_gen: int,
+    *,
+    route_code: str | None = None,
 ) -> list[BusPosition]:
     """Project route-bus observations against the latest accepted in-memory fleet state.
 
     Ensures route responses stay consistent with accepted observations when a newer full
-    snapshot updated or removed a vehicle while async plate enrichment was in flight.
+    snapshot updated, reassigned to another route, or removed a vehicle while async
+    plate enrichment was in flight.
     """
     from app.models.bus import BusPosition as BusPositionModel  # noqa: PLC0415
 
@@ -552,7 +802,16 @@ def reconcile_partial_fleet_buses(
             if _full_snapshot_gen > expected_gen:
                 # Omitted by a newer full snapshot -> do not return removed bus
                 continue
+            if route_code is not None and b.route_code and not _route_code_matches(b.route_code, route_code):
+                continue
             result_by_kapino[k] = b
+            continue
+        if (
+            route_code is not None
+            and cur.get("route_code")
+            and not _route_code_matches(cur.get("route_code"), route_code)
+        ):
+            # Vehicle has since been reassigned to another route -> exclude from this route's response
             continue
         result_by_kapino[k] = BusPositionModel.model_validate(cur)
     return list(result_by_kapino.values())
@@ -574,54 +833,92 @@ def update_fleet(
         int(settings.fleet_trail_minutes * 60 / settings.fleet_poll_interval) + 1,
     )
 
-    _fleet_update_gen += 1
-    current_gen = _fleet_update_gen
-    accepted_plate_updates: list[tuple[str, str]] = []
-
+    # Phase 1: Deduplicate incoming batch by kapino keeping the newest observation per vehicle
+    # BEFORE mutating any shared state (prevents reverse-ordered duplicates or mid-batch errors
+    # from corrupting _fleet / _clean_fleet / _trail consistency).
+    winning_by_kapino: dict[str, BusPosition] = {}
     for b in buses:
         k = b.kapino
-        prev = _fleet.get(k)
+        existing_b = winning_by_kapino.get(k)
+        if existing_b is None:
+            winning_by_kapino[k] = b
+            continue
+        if _is_strictly_older_observation(b.last_seen, existing_b.last_seen):
+            if b.plate and not existing_b.plate:
+                winning_by_kapino[k] = existing_b.model_copy(update={"plate": b.plate})
+        else:
+            if not b.plate and existing_b.plate:
+                winning_by_kapino[k] = b.model_copy(update={"plate": existing_b.plate})
+            else:
+                winning_by_kapino[k] = b
 
-        # Prevent delayed non-full enrichment (e.g. waiting on async plate lookup) from
-        # resurrecting vehicles removed by a newer full snapshot or overwriting newer observations.
+    next_gen = _fleet_update_gen + 1
+    stale_full_snapshot = (
+        is_full_snapshot and expected_gen is not None and _full_snapshot_gen > expected_gen
+    )
+    now = time.monotonic()
+
+    # Phase 2: Stage all updates off-line so _fleet, _clean_fleet, and _plate_fleet never diverge.
+    next_fleet: dict[str, dict[str, Any]] = dict(_fleet)
+    next_gens: dict[str, int] = dict(_kapino_update_gen)
+    next_updated_at: dict[str, float] = dict(_kapino_updated_at)
+    next_last_route: dict[str, str] = dict(_kapino_last_route)
+    trail_appends: list[tuple[str, dict[str, Any]]] = []
+    ensure_trail_keys: list[str] = []
+    accepted_plate_updates: list[tuple[str, str]] = []
+
+    for k, b in winning_by_kapino.items():
+        prev = next_fleet.get(k)
+
         if not is_full_snapshot:
             if prev is None and expected_gen is not None and _full_snapshot_gen > expected_gen:
                 continue
             if prev is not None:
-                prev_gen = _kapino_update_gen.get(k, 0)
-                # Distinguish competing generations from multiple records for the same bus within this batch
-                superseded_by_gen = (
-                    expected_gen is not None
-                    and prev_gen > expected_gen
-                    and prev_gen != current_gen
-                )
+                prev_gen = next_gens.get(k, 0)
+                superseded_by_gen = expected_gen is not None and prev_gen > expected_gen
                 older_ts = _is_strictly_older_observation(b.last_seen, prev.get("last_seen"))
                 if superseded_by_gen or older_ts:
                     if b.plate and not prev.get("plate"):
-                        prev["plate"] = b.plate
+                        updated_prev = dict(prev)
+                        updated_prev["plate"] = b.plate
+                        next_fleet[k] = updated_prev
                         accepted_plate_updates.append((k, b.plate))
                     continue
+        else:
+            # Even for full snapshots, never let a delayed/older observation overwrite a newer one
+            if prev is not None and _is_strictly_older_observation(b.last_seen, prev.get("last_seen")):
+                if b.plate and not prev.get("plate"):
+                    updated_prev = dict(prev)
+                    updated_prev["plate"] = b.plate
+                    next_fleet[k] = updated_prev
+                    accepted_plate_updates.append((k, b.plate))
+                next_updated_at[k] = now
+                continue
+            if stale_full_snapshot and prev is None:
+                # Overlapping older full snapshot must not resurrect vehicles dropped by newer snapshot
+                continue
 
         prev_lat = prev.get("latitude") if prev is not None else None
         prev_lon = prev.get("longitude") if prev is not None else None
-        # Append previous position to trail when bus actually moved
         if (
             prev is not None
             and prev_lat is not None
             and prev_lon is not None
             and (prev_lat != b.latitude or prev_lon != b.longitude)
         ):
-            if k not in _trail:
-                _trail[k] = deque(maxlen=max_entries)
-            _trail[k].append(
-                {
-                    "lat": prev_lat,
-                    "lon": prev_lon,
-                    "ts": prev.get("last_seen", ""),
-                }
+            trail_appends.append(
+                (
+                    k,
+                    {
+                        "lat": prev_lat,
+                        "lon": prev_lon,
+                        "ts": prev.get("last_seen", ""),
+                    },
+                )
             )
-        elif k not in _trail:
-            _trail[k] = deque(maxlen=max_entries)
+        else:
+            ensure_trail_keys.append(k)
+
         dumped = b.model_dump()
         if prev is not None:
             if not dumped.get("plate") and prev.get("plate"):
@@ -657,43 +954,33 @@ def update_fleet(
             ):
                 if dumped.get(field) is None and prev.get(field) is not None:
                     dumped[field] = prev[field]
-        _fleet[k] = dumped
-        _kapino_update_gen[k] = current_gen
+
+        next_fleet[k] = dumped
+        next_gens[k] = next_gen
         if dumped.get("plate"):
             accepted_plate_updates.append((k, str(dumped["plate"])))
-        # Persist last known route even when bus later goes offline / parks
         if b.route_code:
-            _kapino_last_route[k.upper()] = b.route_code.strip().upper()
-
-        _kapino_updated_at[k] = time.monotonic()
+            next_last_route[k.upper()] = b.route_code.strip().upper()
+        next_updated_at[k] = now
 
     # Evict buses not seen in 24 hours (86400 seconds)
-    now = time.monotonic()
-    expired = [k for k, ts in _kapino_updated_at.items() if now - ts > 86400]
+    expired = [k for k, ts in next_updated_at.items() if now - ts > 86400]
     for k in expired:
-        _kapino_updated_at.pop(k, None)
-        _kapino_update_gen.pop(k, None)
-        _fleet.pop(k, None)
-        _trail.pop(k, None)
-        _kapino_last_route.pop(k.upper(), None)
-        clean_exp = re.sub(r"[^A-Z0-9]", "", k.upper())
-        if clean_exp:
-            _known_plate_mappings.pop(clean_exp, None)
+        next_updated_at.pop(k, None)
+        next_gens.pop(k, None)
+        next_fleet.pop(k, None)
+        next_last_route.pop(k.upper(), None)
 
-    if is_full_snapshot:
-        current_kapinos = {b.kapino for b in buses}
-        for k in list(_fleet.keys()):
+    if is_full_snapshot and not stale_full_snapshot:
+        current_kapinos = set(winning_by_kapino.keys())
+        for k in list(next_fleet.keys()):
             if k not in current_kapinos:
-                _fleet.pop(k, None)
+                next_fleet.pop(k, None)
 
-        _full_snapshot_gen = current_gen
-        _fleet_updated_at = datetime.now(UTC)
-        _fleet_updated_at_mono = now
-
-    # Rebuild O(1) clean lookup dictionaries
+    # Rebuild O(1) clean lookup dictionaries from staged next_fleet
     new_clean_fleet: dict[str, dict[str, Any]] = {}
     new_plate_fleet: dict[str, dict[str, Any]] = {}
-    for k, b_dict in _fleet.items():
+    for k, b_dict in next_fleet.items():
         clean_k = re.sub(r"[^A-Z0-9]", "", k.upper())
         if clean_k:
             new_clean_fleet[clean_k] = b_dict
@@ -703,32 +990,60 @@ def update_fleet(
             if clean_pl:
                 new_plate_fleet[clean_pl] = b_dict
 
-    # Mutate in place so callers importing _clean_fleet by reference see live updates.
+    # Phase 3: Commit all staged updates atomically (mutating dicts in place for reference holders).
+    _fleet_update_gen = next_gen
+    _fleet.clear()
+    _fleet.update(next_fleet)
     _clean_fleet.clear()
     _clean_fleet.update(new_clean_fleet)
     _plate_fleet.clear()
     _plate_fleet.update(new_plate_fleet)
+    _kapino_update_gen.clear()
+    _kapino_update_gen.update(next_gens)
+    _kapino_updated_at.clear()
+    _kapino_updated_at.update(next_updated_at)
+    _kapino_last_route.clear()
+    _kapino_last_route.update(next_last_route)
 
-    # Populate persistent vehicle cache ONLY with accepted kapino <-> plate mappings
-    new_pairs: list[dict[str, Any]] = []
+    for k in ensure_trail_keys:
+        if k not in _trail:
+            _trail[k] = deque(maxlen=max_entries)
+    for k, pt in trail_appends:
+        if k not in _trail:
+            _trail[k] = deque(maxlen=max_entries)
+        _trail[k].append(pt)
+    for k in expired:
+        _trail.pop(k, None)
+        clean_exp = re.sub(r"[^A-Z0-9]", "", k.upper())
+        if clean_exp:
+            _known_plate_mappings.pop(clean_exp, None)
+            _known_plate_mappings_gen.pop(clean_exp, None)
+            _persisted_plate_mappings.pop(clean_exp, None)
+
+    if is_full_snapshot and not stale_full_snapshot:
+        _full_snapshot_gen = next_gen
+        _fleet_updated_at = datetime.now(UTC)
+        _fleet_updated_at_mono = now
+
+    # Phase 4: Update in-memory known plate cache and enqueue ordered SQLite persistence.
+    persist_pairs: list[tuple[str, str]] = []
     for k, raw_plate in accepted_plate_updates:
         if not raw_plate:
             continue
         clean_k = re.sub(r"[^A-Z0-9]", "", k.upper())
         clean_p = re.sub(r"[^A-Z0-9]", "", raw_plate.upper())
         norm_p = normalize_plate(raw_plate) or raw_plate
-        if clean_k and clean_p and _known_plate_mappings.get(clean_k) != norm_p:
+        if clean_k and clean_p:
             _known_plate_mappings[clean_k] = norm_p
-            new_pairs.append({"door_number": k, "plate": norm_p})
+            _known_plate_mappings_gen[clean_k] = next_gen
+            if (
+                _persisted_plate_mappings.get(clean_k) != norm_p
+                or clean_k in _pending_plate_writes
+            ):
+                persist_pairs.append((k, norm_p))
 
-    if new_pairs:
-        from app.services import vehicle_cache  # noqa: PLC0415
-
-        try:
-            loop = asyncio.get_running_loop()
-            loop.run_in_executor(None, vehicle_cache.upsert_vehicles_batch, new_pairs)
-        except RuntimeError:
-            vehicle_cache.upsert_vehicles_batch(new_pairs)
+    if persist_pairs:
+        _enqueue_plate_persist(persist_pairs)
 
 
 # ---------------------------------------------------------------------------
@@ -811,18 +1126,44 @@ def record_stops_batch(items: list[dict[str, Any]], persist: bool = True) -> Non
     if not items:
         return
 
+    from app.services.iett_parser import is_utf8_encodable  # noqa: PLC0415
+
     cleaned_items: list[dict[str, Any]] = []
     for item in items:
-        code = str(item.get("stop_code") or item.get("dcode") or "").strip()
-        if not code:
+        raw_code = item.get("stop_code") or item.get("dcode")
+        if raw_code is None or isinstance(raw_code, bool):
             continue
-        name = str(item.get("stop_name") or item.get("name") or "").strip()
+        code = str(raw_code).strip()
+        if not code or not is_utf8_encodable(code):
+            continue
+        raw_name = item.get("stop_name") or item.get("name") or ""
+        name = str(raw_name).strip()
+        if not is_utf8_encodable(name):
+            continue
         lat = item.get("latitude")
         if lat is None:
             lat = item.get("lat")
         lon = item.get("longitude")
         if lon is None:
             lon = item.get("lon")
+
+        parsed_lat: float | None = None
+        parsed_lon: float | None = None
+        if lat is not None and lon is not None and not isinstance(lat, bool) and not isinstance(lon, bool):
+            try:
+                f_lat = float(lat)
+                f_lon = float(lon)
+                if (
+                    math.isfinite(f_lat)
+                    and math.isfinite(f_lon)
+                    and -90.0 <= f_lat <= 90.0
+                    and -180.0 <= f_lon <= 180.0
+                    and not (f_lat == 0.0 and f_lon == 0.0)
+                ):
+                    parsed_lat = f_lat
+                    parsed_lon = f_lon
+            except (TypeError, ValueError, OverflowError):
+                pass
 
         district = item.get("district") or item.get("ilce")
         direction = item.get("direction")
@@ -834,17 +1175,27 @@ def record_stops_batch(items: list[dict[str, Any]], persist: bool = True) -> Non
         durak_tipi = item.get("durak_tipi")
         engelli = item.get("engelli_kullanim")
 
-        cleaned = {
-            "stop_code": code,
-            "stop_name": name,
-            "latitude": float(lat) if lat is not None else None,
-            "longitude": float(lon) if lon is not None else None,
+        str_fields = {
             "district": str(district).strip() if district else None,
             "direction": str(direction).strip() if direction else None,
             "fiziki_durum": str(fiziki).strip() if fiziki else None,
-            "akilli_durak": akilli if isinstance(akilli, bool) else None,
             "durak_tipi": str(durak_tipi).strip() if durak_tipi else None,
             "engelli_kullanim": str(engelli).strip() if engelli else None,
+        }
+        if any(v is not None and not is_utf8_encodable(v) for v in str_fields.values()):
+            continue
+
+        cleaned = {
+            "stop_code": code,
+            "stop_name": name,
+            "latitude": parsed_lat,
+            "longitude": parsed_lon,
+            "district": str_fields["district"],
+            "direction": str_fields["direction"],
+            "fiziki_durum": str_fields["fiziki_durum"],
+            "akilli_durak": akilli if isinstance(akilli, bool) else None,
+            "durak_tipi": str_fields["durak_tipi"],
+            "engelli_kullanim": str_fields["engelli_kullanim"],
         }
 
         existing = _stop_by_code.get(code)

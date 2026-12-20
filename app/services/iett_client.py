@@ -206,13 +206,15 @@ class IettClient:
         if timeout is None:
             timeout = aiohttp.ClientTimeout(total=10.0, connect=3.0, sock_connect=3.0)
         try:
+            from app.utils.http import read_bounded_json  # noqa: PLC0415
+
             async with self._session.get(
                 url,
                 params=params,
                 timeout=timeout,
             ) as resp:
                 resp.raise_for_status()
-                return await resp.json(content_type=None)
+                return await read_bounded_json(resp)
         except Exception as exc:
             raise IettApiError(f"GET {url} failed: {exc}") from exc
 

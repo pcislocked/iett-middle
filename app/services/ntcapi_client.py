@@ -219,21 +219,70 @@ async def get_bus_location(
     """Fetch live position + plate for a single bus by kapino.
 
     Returns a dict with keys: kapino, plate, lat, lon, speed, ts
-    or None if the bus is not found.
+    or None if the bus is not found or the upstream payload is invalid/mismatched.
     """
+    from app.services.iett_parser import (  # noqa: PLC0415
+        has_upstream_error_indicator,
+        is_utf8_encodable,
+    )
+
     payload = {"AKYOLBILYENI.K_ARAC.KAPINUMARASI": kapino}
     raw: list[dict] = await _call_service(session, "mainGetBusLocation_basic", payload)
     if not isinstance(raw, list) or not raw:
         return None
     item = raw[0]
+    if not isinstance(item, dict) or has_upstream_error_indicator(item):
+        return None
+
+    clean_req = re.sub(r"[^A-Z0-9]", "", str(kapino or "").upper())
+    raw_kapino = item.get("K_ARAC_KAPINUMARASI")
+    if raw_kapino is not None:
+        if not isinstance(raw_kapino, str) or not is_utf8_encodable(raw_kapino):
+            return None
+        clean_ret = re.sub(r"[^A-Z0-9]", "", raw_kapino.upper())
+        if clean_req and clean_ret and clean_ret != clean_req:
+            return None
+
+    raw_plate = item.get("K_ARAC_PLAKA")
+    plate: str | None = None
+    if raw_plate is not None:
+        if isinstance(raw_plate, str) and is_utf8_encodable(raw_plate):
+            norm_p = normalize_plate(raw_plate)
+            if norm_p and is_utf8_encodable(norm_p):
+                plate = norm_p
+
+    raw_ts = item.get("H_OTOBUSKONUM_KAYITZAMANI")
+    ts = raw_ts if (isinstance(raw_ts, str) and is_utf8_encodable(raw_ts)) else None
+
     return {
-        "kapino": item.get("K_ARAC_KAPINUMARASI"),
-        "plate": normalize_plate(item.get("K_ARAC_PLAKA")),
+        "kapino": raw_kapino,
+        "plate": plate,
         "lat": item.get("H_OTOBUSKONUM_ENLEM"),
         "lon": item.get("H_OTOBUSKONUM_BOYLAM"),
         "speed": item.get("H_OTOBUSKONUM_HIZ"),
-        "ts": item.get("H_OTOBUSKONUM_KAYITZAMANI"),
+        "ts": ts,
     }
+
+
+def _parse_valid_stop_coord(raw_lat: Any, raw_lon: Any) -> tuple[float | None, float | None]:
+    """Validate optional WGS-84 coordinates, rejecting (0, 0), NaN, inf, and out-of-range values."""
+    if raw_lat is None or raw_lon is None:
+        return None, None
+    if isinstance(raw_lat, bool) or isinstance(raw_lon, bool):
+        return None, None
+    try:
+        lat = float(raw_lat)
+        lon = float(raw_lon)
+    except (TypeError, ValueError, OverflowError):
+        return None, None
+    if (
+        not math.isfinite(lat)
+        or not math.isfinite(lon)
+        or not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0)
+        or (lat == 0.0 and lon == 0.0)
+    ):
+        return None, None
+    return lat, lon
 
 
 async def get_route_stops(
@@ -250,48 +299,116 @@ async def get_route_stops(
     Returns list of dicts with keys:
       route_code, stop_code, stop_name, sequence, lat, lon, district, direction_letter
     """
+    from collections import defaultdict  # noqa: PLC0415
+
+    from app.services.iett_parser import (  # noqa: PLC0415
+        has_upstream_error_indicator,
+        is_utf8_encodable,
+    )
+
     yon_map = {"G": "119", "D": "120"}
     yon = yon_map.get(direction.upper(), direction)
     payload = {
         "HATYONETIM.GUZERGAH.YON": yon,
         "HATYONETIM.HAT.HAT_KODU": hat_kodu,
     }
-    raw: list[dict] = await _call_service(session, "mainGetRoute", payload)
+    raw: Any = await _call_service(session, "mainGetRoute", payload)
     if not isinstance(raw, list):
+        raise NtcApiError(
+            f"ntcapi mainGetRoute returned invalid payload type ({type(raw).__name__}) for {hat_kodu}"
+        )
+    if not raw:
         return []
 
     # Group all stops by their route variant code (e.g. "14M_G_D0", "14M_G_D1991", …).
-    # ntcapi returns every service-pattern variant for this direction; we want only the
-    # canonical one.  Selection priority:
-    #   1. Variant whose code ends with "_D0"  (base/canonical service pattern)
-    #   2. Variant with the most stops         (covers edge cases where _D0 is missing)
-    from collections import defaultdict  # noqa: PLC0415
-
-    variants: dict[str, list[dict]] = defaultdict(list)
+    variants: dict[str, list[dict[str, Any]]] = defaultdict(list)
     seen_keys: set[str] = set()
     for item in raw:
-        rc = item.get("GUZERGAH_GUZERGAH_KODU") or f"{hat_kodu}_{direction}_D0"
-        dcode = str(item.get("DURAK_DURAK_KODU") or "")
-        key = f"{rc}:{dcode}:{item.get('GUZERGAH_SEGMENT_SIRA')}"
+        if not isinstance(item, dict):
+            continue
+        if has_upstream_error_indicator(item):
+            raise NtcApiError(f"ntcapi mainGetRoute returned upstream error object for {hat_kodu}")
+
+        raw_dcode = item.get("DURAK_DURAK_KODU")
+        if isinstance(raw_dcode, bool) or raw_dcode is None:
+            continue
+        if isinstance(raw_dcode, int):
+            dcode = str(raw_dcode)
+        elif isinstance(raw_dcode, str):
+            if not is_utf8_encodable(raw_dcode):
+                raise NtcApiError(f"ntcapi mainGetRoute returned invalid UTF-8 stop code for {hat_kodu}")
+            dcode = raw_dcode.strip()
+        else:
+            continue
+        if not dcode:
+            continue
+
+        raw_rc = item.get("GUZERGAH_GUZERGAH_KODU")
+        if raw_rc is None or raw_rc == "":
+            rc = f"{hat_kodu}_{direction}_D0"
+        elif isinstance(raw_rc, str):
+            if not is_utf8_encodable(raw_rc):
+                raise NtcApiError(f"ntcapi mainGetRoute returned invalid UTF-8 route code for {hat_kodu}")
+            rc = raw_rc.strip() or f"{hat_kodu}_{direction}_D0"
+        else:
+            raise NtcApiError(f"ntcapi mainGetRoute returned invalid route code type for {hat_kodu}")
+
+        raw_name = item.get("DURAK_ADI")
+        if raw_name is None:
+            stop_name = ""
+        elif isinstance(raw_name, str):
+            if not is_utf8_encodable(raw_name):
+                raise NtcApiError(f"ntcapi mainGetRoute returned invalid UTF-8 stop name for {hat_kodu}")
+            stop_name = raw_name
+        else:
+            raise NtcApiError(f"ntcapi mainGetRoute returned invalid stop name type for {hat_kodu}")
+
+        raw_district = item.get("ILCELER_ILCEADI")
+        if raw_district is None:
+            district: str | None = None
+        elif isinstance(raw_district, str):
+            if not is_utf8_encodable(raw_district):
+                raise NtcApiError(f"ntcapi mainGetRoute returned invalid UTF-8 district for {hat_kodu}")
+            district = raw_district
+        else:
+            raise NtcApiError(f"ntcapi mainGetRoute returned invalid district type for {hat_kodu}")
+
+        raw_seq = item.get("GUZERGAH_SEGMENT_SIRA")
+        if raw_seq is None or isinstance(raw_seq, bool):
+            seq = 0
+        else:
+            try:
+                seq = int(raw_seq)
+            except (TypeError, ValueError):
+                seq = 0
+
+        geoloc = item.get("DURAK_GEOLOC")
+        if isinstance(geoloc, dict):
+            lat, lon = _parse_valid_stop_coord(geoloc.get("y"), geoloc.get("x"))
+        else:
+            lat, lon = None, None
+
+        key = f"{rc}:{dcode}:{seq}"
         if key in seen_keys:
             continue
         seen_keys.add(key)
-        geoloc = item.get("DURAK_GEOLOC") or {}
         variants[rc].append(
             {
                 "route_code": rc,
                 "stop_code": dcode,
-                "stop_name": item.get("DURAK_ADI") or "",
-                "sequence": item.get("GUZERGAH_SEGMENT_SIRA") or 0,
-                "lat": geoloc.get("y"),
-                "lon": geoloc.get("x"),
-                "district": item.get("ILCELER_ILCEADI"),
+                "stop_name": stop_name,
+                "sequence": seq,
+                "lat": lat,
+                "lon": lon,
+                "district": district,
                 "direction_letter": direction.upper(),
             }
         )
 
     if not variants:
-        return []
+        raise NtcApiError(
+            f"ntcapi mainGetRoute returned nonempty list with no usable stops for {hat_kodu}"
+        )
 
     all_stops = []
     for variant_stops in variants.values():
