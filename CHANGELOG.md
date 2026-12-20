@@ -3,12 +3,12 @@
 All notable changes to iett-middle are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
+## [0.5.1] - 2026-12-21
 
-- Added the bounded Home bundle with per-stop arrival timestamps, per-item errors and a server clock. Added a Metrobüs summary that combines planned departures and notices while keeping partial refreshes out of the shared cache.
-- Added three read-only MCP overview tools, direct PWA links and district-aware stop search. Metrobüs links open the full corridor. Individual route links still open the route.
-- Preserved the optional route variant supplied with vehicle positions. Clients can distinguish short UK trips when the source provides it.
-- Documented [request limits, data freshness and recovery](./docs/TRANSIT_API.md). Updated the sample cache settings to match application defaults. Existing environment overrides remain in effect.
+- Added the bounded Home bundle (`POST /v1/home/bundle`) with per-stop arrival timestamps, per-item errors and a server clock. Added a Metrobüs summary (`GET /v1/metrobus/summary`) that combines planned departures and notices while keeping partial refreshes out of the shared cache.
+- Added three read-only MCP overview tools (`get_route_overview`, `get_stop_overview`, `get_metrobus_overview`), direct PWA links, sibling cancellation on budget timeout, and district-aware stop search. Metrobüs links open the full corridor while individual route links open the route.
+- Preserved the optional `route_variant` (`guzergahkodu`) supplied with vehicle positions across partial updates so clients can distinguish short UK trips without carrying stale variants across route/direction changes.
+- Documented [request limits, data freshness and recovery](./docs/TRANSIT_API.md) and published the [Privacy Policy](./docs/PRIVACY_POLICY.md) ([English](./docs/PRIVACY_POLICY.en.md)). Updated the sample cache settings to match application defaults; existing environment overrides remain in effect.
 
 ## [0.5.0.5] - 2026-12-20
 
