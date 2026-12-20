@@ -198,17 +198,46 @@ async def get_stop_arrivals(
         "method": "POST",
         "path": ["real-time-information", "stop-arrivals", dcode],
     }
-    raw: list[dict] = await _call_service(session, "ybs", payload)
+    raw: Any = await _call_service(session, "ybs", payload)
     if not isinstance(raw, list):
-        return []
-    valid: list[dict] = []
+        raise NtcApiError(
+            f"ntcapi stop-arrivals returned invalid payload type ({type(raw).__name__}) for {dcode}"
+        )
+
+    from app.services.iett_parser import (  # noqa: PLC0415
+        has_upstream_error_indicator,
+        is_utf8_encodable,
+    )
+
+    def _dict_strings_utf8_clean(obj: Any) -> bool:
+        if isinstance(obj, str):
+            return is_utf8_encodable(obj)
+        if isinstance(obj, dict):
+            return all(
+                is_utf8_encodable(k) and _dict_strings_utf8_clean(v) for k, v in obj.items()
+            )
+        if isinstance(obj, list):
+            return all(_dict_strings_utf8_clean(v) for v in obj)
+        return True
+
+    valid: list[dict[str, Any]] = []
+    saw_corrupt = False
     for item in raw:
         if not isinstance(item, dict):
+            saw_corrupt = True
+            continue
+        if has_upstream_error_indicator(item):
+            raise NtcApiError(f"ntcapi stop-arrivals returned upstream error object for {dcode}")
+        if not _dict_strings_utf8_clean(item):
+            saw_corrupt = True
+            logger.warning("ntcapi: rejecting arrival item with invalid UTF-8 for stop %s", dcode)
             continue
         if not (item.get("hatkodu") or item.get("saat")):
             logger.warning("ntcapi: skipping arrival item with no route/time: %r", item)
             continue
         valid.append(item)
+    if raw and not valid and saw_corrupt:
+        raise NtcApiError(f"ntcapi stop-arrivals returned only corrupt records for {dcode}")
     return valid
 
 
@@ -236,12 +265,12 @@ async def get_bus_location(
 
     clean_req = re.sub(r"[^A-Z0-9]", "", str(kapino or "").upper())
     raw_kapino = item.get("K_ARAC_KAPINUMARASI")
-    if raw_kapino is not None:
-        if not isinstance(raw_kapino, str) or not is_utf8_encodable(raw_kapino):
-            return None
-        clean_ret = re.sub(r"[^A-Z0-9]", "", raw_kapino.upper())
-        if clean_req and clean_ret and clean_ret != clean_req:
-            return None
+    # Require a non-empty, UTF-8 valid returned vehicle identity that matches the requested kapino.
+    if not isinstance(raw_kapino, str) or not is_utf8_encodable(raw_kapino):
+        return None
+    clean_ret = re.sub(r"[^A-Z0-9]", "", raw_kapino.upper())
+    if not clean_req or not clean_ret or clean_ret != clean_req:
+        return None
 
     raw_plate = item.get("K_ARAC_PLAKA")
     plate: str | None = None
@@ -262,6 +291,41 @@ async def get_bus_location(
         "speed": item.get("H_OTOBUSKONUM_HIZ"),
         "ts": ts,
     }
+
+
+def _parse_strict_sequence(raw: Any) -> int | None:
+    """Parse a bounded finite integral route-stop sequence, rejecting inf/nan/oversized values."""
+    if raw is None:
+        return 0
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if -10_000_000 <= raw <= 10_000_000 else None
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return None
+        val = int(raw)
+        return val if -10_000_000 <= val <= 10_000_000 else None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return 0
+        if len(s) > 18:
+            return None
+        if re.fullmatch(r"[+-]?\d+", s):
+            try:
+                val = int(s)
+                return val if -10_000_000 <= val <= 10_000_000 else None
+            except ValueError:
+                return None
+        if re.fullmatch(r"[+-]?\d+\.0+", s):
+            try:
+                val = int(s.split(".", 1)[0])
+                return val if -10_000_000 <= val <= 10_000_000 else None
+            except ValueError:
+                return None
+        return None
+    return None
 
 
 def _parse_valid_stop_coord(raw_lat: Any, raw_lon: Any) -> tuple[float | None, float | None]:
@@ -374,13 +438,11 @@ async def get_route_stops(
             raise NtcApiError(f"ntcapi mainGetRoute returned invalid district type for {hat_kodu}")
 
         raw_seq = item.get("GUZERGAH_SEGMENT_SIRA")
-        if raw_seq is None or isinstance(raw_seq, bool):
-            seq = 0
-        else:
-            try:
-                seq = int(raw_seq)
-            except (TypeError, ValueError):
-                seq = 0
+        seq = _parse_strict_sequence(raw_seq)
+        if seq is None:
+            raise NtcApiError(
+                f"ntcapi mainGetRoute returned invalid stop sequence for {hat_kodu}"
+            )
 
         geoloc = item.get("DURAK_GEOLOC")
         if isinstance(geoloc, dict):

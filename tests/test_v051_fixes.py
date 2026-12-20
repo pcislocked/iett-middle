@@ -2438,7 +2438,7 @@ class TestAstraRound5Hardening:
                     aiohttp.ClientTimeout(total=5.0),
                 )
 
-        assert "<redacted-proxy>" in caplog.text
+        assert "proxy#1" in caplog.text
         assert "InvalidURL" in str(exc_info.value)
         assert "ssSUFFIX" not in str(exc_info.value)
         assert "ssFRAG" not in str(exc_info.value)
@@ -2826,12 +2826,22 @@ class TestAstraRound6Hardening:
             AsyncMock(side_effect=IettApiError("soap down on retry")),
         )
 
+        follower_joined = asyncio.Event()
+        orig_shield = asyncio.shield
+
+        def _track_shield(arg):
+            if arg is cache_mod._strict_inflight.get("routes:announcements:500T"):
+                follower_joined.set()
+            return orig_shield(arg)
+
+        monkeypatch.setattr(cache_mod.asyncio, "shield", _track_shield)
+
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
             t_leader = asyncio.create_task(ac.get("/v1/routes/500T/announcements"))
             await mobiett_started.wait()
             t_follower = asyncio.create_task(ac.get("/v1/routes/500T/announcements"))
-            await asyncio.sleep(0.02)
+            await asyncio.wait_for(follower_joined.wait(), timeout=2.0)
 
             # Advance clock past global hard expiry (151.0 -> 152.0) before Mobiett finishes
             fake_now[0] = 152.0

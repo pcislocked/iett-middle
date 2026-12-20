@@ -129,6 +129,9 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
             headers={"User-Agent": settings.user_agent(via_proxy=False)},
         )
     )
+    from app.deps import reopen_plate_writes  # noqa: PLC0415
+
+    reopen_plate_writes()
     logger.info("HTTP session started")
 
     watchdog_handler = RingBufferLogHandler(maxlen=settings.watchdog_log_buffer_lines)
@@ -187,16 +190,16 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         pass
 
     await cancel_fleet_refresh_task()
-    from app.deps import flush_plate_writes  # noqa: PLC0415
+    from app.deps import shutdown_plate_writes  # noqa: PLC0415
     from app.services.cache import cancel_background_tasks  # noqa: PLC0415
 
     await cancel_background_tasks()
-    await flush_plate_writes()
+    await shutdown_plate_writes()
     await close_session()
     from app.services import stop_cache, vehicle_cache  # noqa: PLC0415
 
-    vehicle_cache.close_connection()
-    stop_cache.close_connection()
+    await asyncio.to_thread(vehicle_cache.close_connection)
+    await asyncio.to_thread(stop_cache.close_connection)
     logger.info("HTTP session and database connections closed")
 
 

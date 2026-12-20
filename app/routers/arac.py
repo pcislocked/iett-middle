@@ -310,8 +310,9 @@ async def suggest_arac_bus(
             if isinstance(payload, dict) and payload.get("isSuccess"):
                 items = payload.get("data", [])
                 if isinstance(items, list):
-                    loop = asyncio.get_running_loop()
-                    loop.run_in_executor(None, vehicle_cache.upsert_vehicles_batch, items)
+                    from app.deps import record_arac_vehicles_batch
+
+                    record_arac_vehicles_batch(items)
                     return [
                         {
                             "doorNumber": _as_str(item.get("doorNumber")) or "",

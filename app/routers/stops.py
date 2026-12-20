@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from app.config import settings
 from app.deps import (
     get_fleet_generation,
+    get_in_memory_plate_by_kapino,
     get_plates_by_kapinos_async,
     get_session,
     get_stop_info_by_code,
@@ -310,6 +311,49 @@ async def get_arrivals_raw(
     return PlainTextResponse(content=html)
 
 
+def _sanitize_canonical_arrival(arr: CanonicalArrival) -> CanonicalArrival | None:
+    """Reject arrival records with invalid UTF-8 surrogates and strip out-of-range coordinates."""
+    for v in arr.values():
+        if isinstance(v, str) and not is_utf8_encodable(v):
+            return None
+        if isinstance(v, dict):
+            if any(
+                (isinstance(dk, str) and not is_utf8_encodable(dk))
+                or (isinstance(dv, str) and not is_utf8_encodable(dv))
+                for dk, dv in v.items()
+            ):
+                return None
+    lat = arr.get("lat")
+    lon = arr.get("lon")
+    if lat is not None or lon is not None:
+        valid_coord = False
+        if (
+            lat is not None
+            and lon is not None
+            and not isinstance(lat, bool)
+            and not isinstance(lon, bool)
+        ):
+            try:
+                f_lat = float(lat)
+                f_lon = float(lon)
+                if (
+                    _math.isfinite(f_lat)
+                    and _math.isfinite(f_lon)
+                    and -90.0 <= f_lat <= 90.0
+                    and -180.0 <= f_lon <= 180.0
+                    and not (f_lat == 0.0 and f_lon == 0.0)
+                ):
+                    arr["lat"] = f_lat
+                    arr["lon"] = f_lon
+                    valid_coord = True
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if not valid_coord:
+            arr["lat"] = None
+            arr["lon"] = None
+    return arr
+
+
 @router.get("/{dcode}/arrivals", response_model=list[Arrival])
 @limiter.limit("60/minute")
 async def get_arrivals(
@@ -343,7 +387,12 @@ async def get_arrivals(
         # ———————————————————————— primary: ntcapi ybs (has kapino + live bus location) ———————
         try:
             raw_items = await ntcapi_client.get_stop_arrivals(dcode, session)
-            canonical = [normalizers.arrivals.from_ntcapi_ybs(r) for r in raw_items]
+            raw_canonical = [normalizers.arrivals.from_ntcapi_ybs(r) for r in raw_items]
+            canonical = [
+                clean for c in raw_canonical if (clean := _sanitize_canonical_arrival(c)) is not None
+            ]
+            if raw_items and not canonical:
+                raise NtcApiError(f"All ntcapi arrival records for stop {dcode} were invalid/unencodable")
 
             # Enrich empty or incomplete destinations via route search fallback
             # Resolve missing destinations per-route to avoid cache stampede
@@ -427,13 +476,13 @@ async def get_arrivals(
                     if not isinstance(loc, dict):
                         return
                     loc_kapino = loc.get("kapino")
-                    if loc_kapino is not None:
-                        if not isinstance(loc_kapino, str) or not is_utf8_encodable(loc_kapino):
-                            return
-                        clean_req = re.sub(r"[^A-Z0-9]", "", k.upper())
-                        clean_ret = re.sub(r"[^A-Z0-9]", "", loc_kapino.upper())
-                        if clean_req and clean_ret and clean_ret != clean_req:
-                            return
+                    # Require a non-empty, UTF-8 valid returned vehicle identity matching requested kapino.
+                    if not isinstance(loc_kapino, str) or not is_utf8_encodable(loc_kapino):
+                        return
+                    clean_req = re.sub(r"[^A-Z0-9]", "", k.upper())
+                    clean_ret = re.sub(r"[^A-Z0-9]", "", loc_kapino.upper())
+                    if not clean_req or not clean_ret or clean_ret != clean_req:
+                        return
                     loc_plate = loc.get("plate")
                     if not isinstance(loc_plate, str) or not loc_plate or not is_utf8_encodable(loc_plate):
                         return
@@ -455,10 +504,17 @@ async def get_arrivals(
 
             for a in canonical:
                 k = a.get("kapino")
-                if not a.get("plate") and k:
-                    pl = request_plate_memo.get(k)
-                    if pl:
+                if k:
+                    # Recheck authoritative in-memory fleet plate before caching enriched arrivals
+                    live_pl = get_in_memory_plate_by_kapino(k)
+                    pl = live_pl or request_plate_memo.get(k)
+                    if pl and is_utf8_encodable(pl):
                         a["plate"] = pl
+                        request_plate_memo[k] = pl
+
+            canonical = [
+                clean for c in canonical if (clean := _sanitize_canonical_arrival(c)) is not None
+            ]
 
             def _sort_by_eta(arr: CanonicalArrival) -> int:
                 eta = arr.get("eta_minutes")
@@ -555,7 +611,8 @@ async def get_arrivals(
     result = []
     for a in arrivals_data:
         kapino = a.get("kapino")
-        plate = a.get("plate")
+        live_plate = get_in_memory_plate_by_kapino(kapino) if kapino else None
+        plate = live_plate or a.get("plate")
         if not plate and kapino:
             plate = request_plate_memo.get(kapino)
         result.append(Arrival.model_validate({**a, "plate": plate}))

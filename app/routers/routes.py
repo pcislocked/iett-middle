@@ -887,6 +887,9 @@ async def get_route_announcements(
                     if canonical_dir in dir_groups:
                         ordered_groups.append(dir_groups.pop(canonical_dir))
                 ordered_groups.extend(dir_groups.values())
+                # Cap direction fan-out to at most 2 directions (e.g. G/D or 2 HTML terminal names)
+                # so synthetic/malformed stop payloads cannot trigger unbounded Mobiett fan-out.
+                ordered_groups = ordered_groups[:2]
 
                 def _stop_seq(item: dict[str, Any]) -> int:
                     seq = item.get("sequence")
@@ -922,8 +925,8 @@ async def get_route_announcements(
                     elif len(ordered_unique_codes) == 1:
                         stops_to_check.append(ordered_unique_codes[0])
 
-            # Deduplicate stops preserving deterministic order
-            stops_to_check = list(dict.fromkeys(stops_to_check))
+            # Deduplicate stops preserving deterministic order and enforce strict Mobiett call budget
+            stops_to_check = list(dict.fromkeys(stops_to_check))[:6]
 
             # 3. Pull from mobiett ybs API concurrently
             stop_anns = []

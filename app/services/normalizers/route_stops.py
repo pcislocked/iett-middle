@@ -99,14 +99,35 @@ def from_iett_html_route_stops(item: dict[str, Any]) -> CanonicalRouteStop:
 
 
 def _safe_int(value: Any) -> int | None:
-    try:
-        return int(float(value))
-    except (TypeError, ValueError):
+    import math
+
+    if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, int):
+        return value if -10_000_000 <= value <= 10_000_000 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s or len(s) > 32:
+            return None
+        value = s
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(f) or not f.is_integer() or not (-10_000_000 <= f <= 10_000_000):
+        return None
+    return int(f)
 
 
 def _safe_float(value: Any) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+    import math
+
+    if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, str) and len(value.strip()) > 64:
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None

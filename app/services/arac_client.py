@@ -251,8 +251,11 @@ class AracClient:
             if not isinstance(items, list):
                 return None, False
 
-            # Always populate / update persistent cache with returned vehicles
-            await asyncio.to_thread(vehicle_cache.upsert_vehicles_batch, items)
+            # Populate / update persistent cache via coordinated ordered persister
+            # (preserves authoritative active fleet plates while still updating ARAC hashes).
+            from app.deps import persist_arac_vehicles_batch  # noqa: PLC0415
+
+            await persist_arac_vehicles_batch(items)
 
             # 1. First priority: match on clean doorNumber (e.g. M-2001 or M2001)
             for item in items:

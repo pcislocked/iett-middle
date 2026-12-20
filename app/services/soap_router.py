@@ -419,6 +419,8 @@ class SoapRouteManager:
             sock_read=timeout.sock_read,
         )
 
+        proxy_labels = {u: f"proxy#{idx + 1}" for idx, u in enumerate(proxy_urls)}
+
         while len(excluded_urls) < len(proxy_urls):
             try:
                 ep, wait_sec = await self._select_available_proxy(proxy_urls, excluded_urls)
@@ -431,7 +433,9 @@ class SoapRouteManager:
                 break
 
             excluded_urls.add(ep.url)
-            safe_proxy = _redact_proxy_url(ep.url)
+            # Use opaque gateway labels in logs so malformed/comma-split credentials in
+            # SOAP_PROXY_URLS can never render as apparent hosts or ports.
+            safe_proxy = proxy_labels.get(ep.url, "<redacted-proxy>")
 
             if wait_sec > 0:
                 logger.debug("Spacing requests for proxy %s by %.2fs", safe_proxy, wait_sec)

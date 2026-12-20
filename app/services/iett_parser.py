@@ -65,7 +65,7 @@ _ERROR_VALUE_KEYS = frozenset(
     }
 )
 _ERROR_CODE_KEYS = frozenset({"errorcode", "error_code"})
-_STATUS_KEYS = frozenset({"status", "state", "result"})
+_STATUS_KEYS = frozenset({"status", "state", "result", "statuscode", "status_code", "httpstatus", "http_status"})
 _STATUS_ERROR_VALUES = frozenset({"error", "fail", "failed", "failure"})
 _SUCCESS_BOOL_KEYS = frozenset({"success", "issuccess", "is_success", "ok"})
 _MOBIETT_ANN_FIELDS = ("HAT", "BILGI", "GUNCELLEME_SAATI")
@@ -95,8 +95,17 @@ def has_upstream_error_indicator(obj: dict[str, Any]) -> bool:
             if val not in (None, False, "", 0, "0", [], {}):
                 return True
         elif lk in _STATUS_KEYS:
-            if isinstance(val, str) and val.strip().lower() in _STATUS_ERROR_VALUES:
+            if isinstance(val, bool):
+                if val is False:
+                    return True
+            elif isinstance(val, int) and val >= 400:
                 return True
+            elif isinstance(val, str):
+                sv = val.strip().lower()
+                if sv in _STATUS_ERROR_VALUES:
+                    return True
+                if len(sv) == 3 and sv.isascii() and sv.isdigit() and 400 <= int(sv) <= 599:
+                    return True
         elif lk in _SUCCESS_BOOL_KEYS:
             if val is False:
                 return True
