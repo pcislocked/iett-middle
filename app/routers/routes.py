@@ -276,28 +276,44 @@ async def get_route_buses(
     key = f"routes:buses:{hat_kodu}"
 
     async def _fetch():
+        # Enforce a single end-to-end deadline (12s) leaving >=6s headroom under
+        # nginx's 18s proxy_read_timeout so fleet fallback always completes before 504.
+        import time  # noqa: PLC0415
+
+        deadline = time.monotonic() + 12.0
+
+        def _rem(cap: float) -> float:
+            return min(cap, max(0.0, deadline - time.monotonic()))
+
         # ── primary: ntcapi ybs point-passing ──────────────────────────────────
         try:
             # HAT_ID is returned by mainGetLine_basic and cached with route metadata.
             # Check the metadata cache first to avoid an extra round-trip.
-            try:
-                raw_meta = await get_route_metadata(hat_kodu)
-                hat_id = next(
-                    (m.get("hat_id") for m in (raw_meta or []) if m.get("hat_id")),
-                    None,
+            hat_id = None
+            meta_budget = _rem(3.0)
+            if meta_budget > 0.2:
+                try:
+                    raw_meta = await asyncio.wait_for(
+                        get_route_metadata(hat_kodu), timeout=meta_budget
+                    )
+                    hat_id = next(
+                        (m.get("hat_id") for m in (raw_meta or []) if m.get("hat_id")),
+                        None,
+                    )
+                except HTTPException as exc:
+                    logger.warning(
+                        "Upstream metadata API failed (HTTP %s): %s",
+                        exc.status_code,
+                        exc.detail,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to get route metadata for hat_id: %s", exc)
+            ybs_budget = _rem(4.5)
+            if hat_id is not None and ybs_budget > 0.2:
+                buses = await asyncio.wait_for(
+                    ntcapi_client.get_route_buses_ybs(hat_id, hat_kodu, session),
+                    timeout=ybs_budget,
                 )
-            except HTTPException as exc:
-                logger.warning(
-                    "Upstream metadata API failed (HTTP %s): %s",
-                    exc.status_code,
-                    exc.detail,
-                )
-                hat_id = None
-            except Exception as exc:
-                logger.warning("Failed to get route metadata for hat_id: %s", exc)
-                hat_id = None
-            if hat_id is not None:
-                buses = await ntcapi_client.get_route_buses_ybs(hat_id, hat_kodu, session)
                 if buses:
                     from app.deps import get_plate_by_kapino, update_fleet
 
@@ -316,26 +332,33 @@ async def get_route_buses(
             )
 
         # ── secondary: IETT SOAP GetHatOtoKonum ────────────────────────────────
-        try:
-            client = IettClient(session)
-            buses = await asyncio.wait_for(
-                client.get_route_buses(hat_kodu, use_mobiett=False),
-                timeout=6.0,
-            )
-            if buses:
-                from app.deps import update_fleet
+        soap_budget = _rem(5.0)
+        if soap_budget > 0.2:
+            try:
+                client = IettClient(session)
+                buses = await asyncio.wait_for(
+                    client.get_route_buses(hat_kodu, use_mobiett=False),
+                    timeout=soap_budget,
+                )
+                if buses:
+                    from app.deps import update_fleet
 
-                update_fleet(buses, is_full_snapshot=False)
-                return buses
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "get_route_buses SOAP failed for %s, falling back to fleet: %s",
-                hat_kodu,
-                exc,
-            )
+                    update_fleet(buses, is_full_snapshot=False)
+                    return buses
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "get_route_buses SOAP failed for %s, falling back to fleet: %s",
+                    hat_kodu,
+                    exc,
+                )
 
         # ── last resort: in-memory fleet ───────────────────────────────────────
-        await ensure_fleet_fresh()
+        fleet_budget = _rem(2.0)
+        if fleet_budget > 0.2:
+            try:
+                await asyncio.wait_for(ensure_fleet_fresh(), timeout=fleet_budget)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("ensure_fleet_fresh skipped/timed out for %s: %s", hat_kodu, exc)
         fallback_buses = get_buses_by_route(hat_kodu)
         if not fallback_buses:
             raise SkipCache(fallback_buses)

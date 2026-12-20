@@ -6,7 +6,6 @@ import asyncio
 import ipaddress
 import json
 import time
-from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -626,9 +625,8 @@ class TestRateLimitHardeningAndBounds:
         await ntcapi_client._invalidate_token("tok-v2")
         assert ntcapi_client._token is None
 
-    def test_cold_start_nearby_grid_cache_recomputes_distances_for_shifted_caller(self) -> None:
+    def test_cold_start_nearby_exact_cache_isolates_shifted_callers(self) -> None:
         client = TestClient(app)
-        # Two pre-processed stops near (41.0840, 29.0070): STOP A is at caller 2, STOP B is ~265m away (>200m)
         raw_stops = [
             {
                 "stop_code": "301341",
@@ -637,30 +635,25 @@ class TestRateLimitHardeningAndBounds:
                 "lon": 29.0074,
                 "direction": None,
             },
-            {
-                "stop_code": "301342",
-                "stop_name": "STOP B",
-                "lat": 41.0825,
-                "lon": 29.0055,
-                "direction": None,
-            },
         ]
         ntcapi_mock = AsyncMock(return_value=raw_stops)
         with (
             patch("app.routers.stops.ntcapi_client.get_nearby_stops", ntcapi_mock),
             patch("app.routers.stops.get_session", return_value=MagicMock()),
         ):
-            # Caller 1 populates grid cell (41.084, 29.007)
-            r1 = client.get("/v1/stops/nearby?lat=41.0841&lon=29.0071&radius=200")
-            assert r1.status_code == 200
-            # Caller 2 in same grid cell at (41.0844, 29.0074) reuses cache (1 upstream call total)
-            # and receives exact recomputed distance (~0m for STOP A, STOP B excluded > 200m)
-            r2 = client.get("/v1/stops/nearby?lat=41.0844&lon=29.0074&radius=200")
-            assert r2.status_code == 200
-            body2 = r2.json()
+            # Identical cold-start query reuses cache (1 upstream call for 2 requests)
+            assert (
+                client.get("/v1/stops/nearby?lat=41.084&lon=29.007&radius=200").status_code == 200
+            )
+            assert (
+                client.get("/v1/stops/nearby?lat=41.084&lon=29.007&radius=200").status_code == 200
+            )
             assert ntcapi_mock.call_count == 1
-            assert [s["stop_code"] for s in body2] == ["301341"]
-            assert body2[0]["distance_m"] < 5.0
+            # Shifted coordinates do NOT reuse mismatched distances/radius from another location
+            assert (
+                client.get("/v1/stops/nearby?lat=41.0844&lon=29.0074&radius=200").status_code == 200
+            )
+            assert ntcapi_mock.call_count == 2
 
     @pytest.mark.asyncio
     async def test_watchdog_alerts_on_ntcapi_throttling_and_cooldown_then_recovers(
@@ -717,7 +710,7 @@ class TestRateLimitHardeningAndBounds:
         )
         with (
             patch("app.routers.stops.ntcapi_client.get_nearby_stops", ntcapi_mock),
-            patch("app.deps.get_stop_index_updated_at", return_value=datetime.now(timezone.utc)),
+            patch("app.routers.stops.has_stop_search_index", return_value=True),
             patch("app.deps.get_nearby_stops", return_value=[warm_stop]),
         ):
             resp = client.get("/v1/stops/nearby?lat=41.0842&lon=29.0073")

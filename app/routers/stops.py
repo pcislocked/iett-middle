@@ -183,32 +183,22 @@ async def nearby_stops(
     sorted by distance (closest first).
 
     - Primary source: Local in-memory spatial index (Haversine distance, 0 upstream calls when warm).
-    - Cold-start fallback: Cached NTCAPI nearby lookup (rounded coordinate grid) before index warms.
+    - Cold-start fallback: Exact-coordinate cached NTCAPI nearby lookup (60s TTL) before index warms.
     """
     from app.deps import get_nearby_stops as _get_nearby  # noqa: PLC0415
     from app.deps import get_stop_index_updated_at  # noqa: PLC0415
 
-    # ── primary: local in-memory spatial index (zero ntcapi traffic once warmed) ──
-    if get_stop_index_updated_at() is not None:
+    # ── primary: full in-memory spatial index (zero ntcapi traffic once full catalogue loaded) ──
+    if has_stop_search_index():
         return _get_nearby(lat, lon, radius)[:limit]
 
-    # ── cold-start fallback: cached grid-centered ntcapi mainGetBusStopNearby ──
+    # ── cold-start fallback: exact-coordinate cached ntcapi mainGetBusStopNearby ──
     session = get_session()
-    grid_lat = round(lat, 3)
-    grid_lon = round(lon, 3)
-    grid_radius = int(round(radius / 50.0) * 50)
-    cache_key = f"stops:nearby:{grid_lat:.3f}:{grid_lon:.3f}:{grid_radius}"
-    # Grid rounding shifts center by at most ~70 m; expand upstream search radius when snapped
-    snapped = (lat != grid_lat) or (lon != grid_lon)
-    fetch_radius_m = min(3000.0, float(grid_radius) + 100.0) if snapped else float(radius)
-    fetch_lat = grid_lat if snapped else lat
-    fetch_lon = grid_lon if snapped else lon
+    cache_key = f"stops:nearby:{lat:.6f}:{lon:.6f}:{radius:.1f}"
 
-    async def _fetch_nearby_ntcapi() -> dict[str, Any]:
+    async def _fetch_nearby_ntcapi() -> list[dict[str, Any]]:
         try:
-            raw_stops = await ntcapi_client.get_nearby_stops(
-                fetch_lat, fetch_lon, fetch_radius_m / 1000.0, session
-            )
+            raw_stops = await ntcapi_client.get_nearby_stops(lat, lon, radius / 1000.0, session)
         except NtcApiError as exc:
             logger.warning(
                 "ntcapi nearby stops failed during cold start (lat=%s lon=%s): %s",
@@ -216,6 +206,12 @@ async def nearby_stops(
                 lon,
                 exc,
             )
+            if get_stop_index_updated_at() is not None:
+                fallback = _get_nearby(lat, lon, radius)
+                dumped_fb = [
+                    s.model_dump() if isinstance(s, NearbyStop) else dict(s) for s in fallback
+                ]
+                raise SkipCache(dumped_fb) from exc
             raise HTTPException(
                 503, detail="Stop index not ready yet — try again in a moment"
             ) from exc
@@ -246,7 +242,7 @@ async def nearby_stops(
             distance_m = (
                 float(dist_raw)
                 if dist_raw is not None
-                else _haversine_m(fetch_lat, fetch_lon, latitude, longitude)
+                else _haversine_m(lat, lon, latitude, longitude)
             )
 
             cached_stop = get_stop_info_by_code(stop_code)
@@ -271,30 +267,16 @@ async def nearby_stops(
         dumped = [s.model_dump() for s in nearby_results]
         if dumped:
             record_stops_batch(dumped)
-        return {"query_lat": fetch_lat, "query_lon": fetch_lon, "items": dumped}
+        return dumped
 
-    cached_bundle = await cache_get_or_fetch(
+    cached_results = await cache_get_or_fetch(
         cache_key,
         60,
         _fetch_nearby_ntcapi,
         stale_ttl=settings.cache_stale_ttl,
         jitter=True,
     )
-    items = cached_bundle.get("items", []) if isinstance(cached_bundle, dict) else cached_bundle
-    query_lat = cached_bundle.get("query_lat") if isinstance(cached_bundle, dict) else None
-    query_lon = cached_bundle.get("query_lon") if isinstance(cached_bundle, dict) else None
-
-    if query_lat != lat or query_lon != lon:
-        recomputed: list[NearbyStop] = []
-        for raw_item in items:
-            stop = NearbyStop.model_validate(raw_item)
-            dist = _haversine_m(lat, lon, stop.latitude, stop.longitude)
-            if dist <= radius:
-                recomputed.append(stop.model_copy(update={"distance_m": dist}))
-        recomputed.sort(key=lambda s: s.distance_m)
-        return recomputed[:limit]
-
-    return [NearbyStop.model_validate(item) for item in items[:limit]]
+    return [NearbyStop.model_validate(item) for item in cached_results[:limit]]
 
 
 @router.get("/{dcode}/arrivals/raw", include_in_schema=False)
