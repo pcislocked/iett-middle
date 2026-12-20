@@ -3,6 +3,10 @@
 All notable changes to iett-middle are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.5.1.1] - 2026-12-21
+
+- Routed `TrafficClient` (`tkmservices.ibb.gov.tr`) requests through `soap_router.get()` with fast direct-first failover and shared TR proxy-pool fallback (`SOAP_PROXY_URLS`), resolving 15-second timeouts on `GET /v1/traffic/index` and MCP `get_traffic_index` from non-Turkey hosts.
+
 ## [0.5.1] - 2026-12-21
 
 - Added the bounded Home bundle (`POST /v1/home/bundle`) with per-stop arrival timestamps, per-item errors and a server clock. Added a Metrobüs summary (`GET /v1/metrobus/summary`) that combines planned departures and notices while keeping partial refreshes out of the shared cache.
