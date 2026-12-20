@@ -32,7 +32,7 @@ _LLMS_TXT_PATH = Path(__file__).resolve().parent.parent / "llms.txt"
 _LLMS_TXT_FALLBACK = (
     "# iett-middle\n\n"
     "Read-only Istanbul IETT transit gateway.\n"
-    "MCP: https://iettapi.pcislocked.net/mcp (Streamable HTTP 2025-06-18)\n"
+    "MCP: https://iettapi.pcislocked.net/mcp (Streamable HTTP 2025-11-25 / 2025-06-18 / 2025-03-26)\n"
     "Policy: https://iettapi.pcislocked.net/v1/policy\n"
     "Contact: admin@pcislocked.net\n"
 )
@@ -627,6 +627,7 @@ async def get_usage_policy(request: Request) -> JSONResponse:
                 "endpoint": f"{base}/mcp",
                 "transport": "streamable-http-stateless",
                 "protocol_version": mcp.MCP_PROTOCOL_VERSION,
+                "supported_protocol_versions": list(mcp.MCP_SUPPORTED_PROTOCOL_VERSIONS),
                 "public_limits": {
                     "tr_rpm": settings.mcp_public_rpm_tr,
                     "tr_distinct_routes_5m": settings.mcp_public_distinct_routes_tr,

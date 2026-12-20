@@ -5,6 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [0.5.0.4] - 2026-12-20
+### Fixed
+- **MCP Protocol Version Negotiation (`2025-11-25` Google Gemini Compatibility):** Expanded Streamable HTTP `/mcp` support to revisions `2025-11-25`, `2025-06-18`, and `2025-03-26`, echoing negotiated versions in both `initialize` results and `MCP-Protocol-Version` response headers and gracefully negotiating newer client revisions on `initialize` instead of returning HTTP `400`.
+
+---
+
 ## [0.5.0.3] - 2026-12-20
 ### Added
 - **Public Rate-Limited Streamable HTTP `/mcp` (`2025-06-18`):** Added stateless JSON-RPC `/mcp` endpoint with 8 bounded read-only transit tools (`search_stops`, `get_nearby_stops`, `get_stop_arrivals`, `search_routes`, `get_route_buses`, `get_route_schedule`, `get_announcements`, `get_traffic_index`), `16 KiB` body cap, `Origin` validation + MCP-isolated CORS preflight, M1 international pool limits + single-env M2 kill-switch (`MCP_REQUIRE_API_KEY_FOR_FOREIGN`), privacy-safe telemetry (`ua_family`, `initialize` `clientInfo.name`, pseudonymized `ip_hash`), and `/health` `mcp` counters.

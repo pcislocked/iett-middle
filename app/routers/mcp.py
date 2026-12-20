@@ -1,4 +1,4 @@
-"""Public rate-limited Streamable HTTP MCP router — /mcp (MCP 2025-06-18)."""
+"""Public rate-limited Streamable HTTP MCP router — /mcp (MCP 2025-11-25 / 2025-06-18 / 2025-03-26)."""
 
 from __future__ import annotations
 
@@ -30,7 +30,8 @@ from app.utils.search_normalize import turkish_upper
 router = APIRouter()
 mcp_logger = logging.getLogger("iett.mcp")
 
-MCP_PROTOCOL_VERSION = "2025-06-18"
+MCP_SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26")
+MCP_PROTOCOL_VERSION = MCP_SUPPORTED_PROTOCOL_VERSIONS[0]
 _MAX_TOOL_RESPONSE_BYTES = 24 * 1024
 _STOP_CODE_RE = re.compile(r"^\d{4,10}$")
 _ROUTE_CODE_RE = re.compile(routes_router.ROUTE_CODE_PATTERN)
@@ -276,6 +277,7 @@ def get_mcp_stats() -> dict[str, Any]:
         return {
             "enabled": bool(settings.enable_mcp),
             "protocol_version": MCP_PROTOCOL_VERSION,
+            "supported_protocol_versions": list(MCP_SUPPORTED_PROTOCOL_VERSIONS),
             "foreign_api_key_required": bool(settings.mcp_require_api_key_for_foreign),
             "total_requests": _total_requests,
             "total_tool_calls": _total_tool_calls,
@@ -362,9 +364,11 @@ def _emit_mcp_log(
     mcp_logger.info("%s", json.dumps(record, separators=(",", ":"), ensure_ascii=False))
 
 
-def _mcp_cors_headers(origin: str | None) -> dict[str, str]:
+def _mcp_cors_headers(
+    origin: str | None, *, protocol_version: str = MCP_PROTOCOL_VERSION
+) -> dict[str, str]:
     headers = {
-        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
+        "MCP-Protocol-Version": protocol_version,
         "Cache-Control": "no-store",
     }
     if origin:
@@ -796,16 +800,12 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
         return origin_err
     base_headers = _mcp_cors_headers(origin)
 
-    # 2. Protocol version, Content-Type, and Accept validation
+    # 2. Protocol version header extraction, Content-Type, and Accept validation
+    # Full version enforcement runs after parsing method so `initialize` can negotiate
+    # down gracefully even when a client advertises a newer revision in MCP-Protocol-Version.
     proto_hdr = request.headers.get("mcp-protocol-version", "").strip()
-    if proto_hdr and proto_hdr != MCP_PROTOCOL_VERSION:
-        return _jsonrpc_error(
-            None,
-            -32600,
-            f"Unsupported MCP-Protocol-Version '{proto_hdr}'. Supported: {MCP_PROTOCOL_VERSION}.",
-            status_code=400,
-            headers=base_headers,
-        )
+    if proto_hdr in MCP_SUPPORTED_PROTOCOL_VERSIONS:
+        base_headers = _mcp_cors_headers(origin, protocol_version=proto_hdr)
 
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != "application/json":
@@ -926,7 +926,7 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
         return _jsonrpc_error(
             None,
             -32600,
-            "Batch requests are not supported on MCP 2025-06-18.",
+            "Batch requests are not supported on stateless Streamable HTTP MCP.",
             status_code=400,
             headers=base_headers,
         )
@@ -951,6 +951,16 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
         )
 
     method = payload["method"].strip()
+    if method != "initialize" and proto_hdr and proto_hdr not in MCP_SUPPORTED_PROTOCOL_VERSIONS:
+        supported = ", ".join(MCP_SUPPORTED_PROTOCOL_VERSIONS)
+        return _jsonrpc_error(
+            None,
+            -32600,
+            f"Unsupported MCP-Protocol-Version '{proto_hdr}'. Supported: {supported}.",
+            status_code=400,
+            headers=base_headers,
+        )
+
     with _stats_lock:
         _total_requests += 1
 
@@ -998,6 +1008,17 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
             )
 
     if method == "initialize":
+        requested_version = params.get("protocolVersion")
+        if (
+            isinstance(requested_version, str)
+            and requested_version.strip() in MCP_SUPPORTED_PROTOCOL_VERSIONS
+        ):
+            negotiated_version = requested_version.strip()
+        elif proto_hdr in MCP_SUPPORTED_PROTOCOL_VERSIONS:
+            negotiated_version = proto_hdr
+        else:
+            negotiated_version = MCP_PROTOCOL_VERSION
+        init_headers = _mcp_cors_headers(origin, protocol_version=negotiated_version)
         client_info = params.get("clientInfo")
         client_name = (
             _sanitize_client_name(client_info.get("name"))
@@ -1023,12 +1044,12 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
         return _jsonrpc_result(
             req_id,
             {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "protocolVersion": negotiated_version,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": "iett-middle", "version": settings.app_version},
                 "instructions": _MCP_INSTRUCTIONS,
             },
-            headers=base_headers,
+            headers=init_headers,
         )
 
     if method == "ping":

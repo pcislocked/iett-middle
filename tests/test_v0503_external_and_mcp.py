@@ -681,13 +681,15 @@ class TestStreamableHttpMcpAndDiscovery:
 
         llms = client.get("/llms.txt")
         assert llms.status_code == 200
+        assert "2025-11-25" in llms.text
         assert "2025-06-18" in llms.text
         assert "admin@pcislocked.net" in llms.text
         assert "max-age=3600" in llms.headers.get("cache-control", "")
 
         pol = client.get("/v1/policy")
         assert pol.status_code == 200
-        assert pol.json()["mcp"]["protocol_version"] == "2025-06-18"
+        assert pol.json()["mcp"]["protocol_version"] == "2025-11-25"
+        assert "2025-06-18" in pol.json()["mcp"]["supported_protocol_versions"]
 
         root = client.get("/")
         assert root.status_code == 200
@@ -865,10 +867,10 @@ class TestStreamableHttpMcpAndDiscovery:
         assert notif.status_code == 202
         assert notif.content == b""
 
-        # Initialize & tools/list
+        # Initialize & protocol version negotiation (2025-06-18, 2025-11-25 Gemini, future fallback)
         init = client.post(
             "/mcp",
-            headers=hdrs,
+            headers={**hdrs, "MCP-Protocol-Version": "2025-06-18"},
             json={
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -882,12 +884,62 @@ class TestStreamableHttpMcpAndDiscovery:
         )
         assert init.status_code == 200
         assert init.json()["result"]["protocolVersion"] == "2025-06-18"
+        assert init.headers.get("mcp-protocol-version") == "2025-06-18"
         assert mcp_router.get_mcp_stats()["init_clients"]["google-gemini-test"] == 1
 
+        # Exact Google Gemini wire headers (2025-11-25 + charset=utf-8 + User-Agent: Google)
+        gemini_hdrs = {
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": "2025-11-25",
+            "CF-Connecting-IP": "66.249.83.110",
+            "CF-IPCountry": "US",
+            "User-Agent": "Google",
+        }
+        init_gemini = client.post(
+            "/mcp",
+            headers=gemini_hdrs,
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "Gemini", "version": "1.0"},
+                },
+            },
+        )
+        assert init_gemini.status_code == 200
+        assert init_gemini.json()["result"]["protocolVersion"] == "2025-11-25"
+        assert init_gemini.headers.get("mcp-protocol-version") == "2025-11-25"
+
+        # Future client revision on initialize negotiates cleanly to latest supported revision
+        init_future = client.post(
+            "/mcp",
+            headers={**hdrs, "MCP-Protocol-Version": "2026-07-28"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2026-07-28",
+                    "capabilities": {},
+                    "clientInfo": {"name": "future-client", "version": "1.0"},
+                },
+            },
+        )
+        assert init_future.status_code == 200
+        assert init_future.json()["result"]["protocolVersion"] == "2025-11-25"
+        assert init_future.headers.get("mcp-protocol-version") == "2025-11-25"
+
         listed = client.post(
-            "/mcp", headers=hdrs, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+            "/mcp",
+            headers=gemini_hdrs,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         )
         assert listed.status_code == 200
+        assert listed.headers.get("mcp-protocol-version") == "2025-11-25"
         tool_names = [t["name"] for t in listed.json()["result"]["tools"]]
         assert tool_names == [
             "search_stops",
