@@ -19,14 +19,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-@router.get("/index", response_model=TrafficIndex)
-@limiter.limit("60/minute")
-async def get_traffic_index(request: Request):
-    """Get the city-wide Istanbul traffic congestion index.
-
-    Returns a single percentage value representing the overall traffic density
-    across Istanbul. Cached for 30 seconds.
-    """
+async def fetch_traffic_index_data() -> dict[str, Any]:
+    """Return cached Istanbul city-wide traffic congestion index."""
     key = "traffic:index"
 
     async def _fetch():
@@ -42,8 +36,19 @@ async def get_traffic_index(request: Request):
         key,
         settings.cache_ttl_traffic,
         _fetch,
-        stale_ttl=settings.cache_stale_ttl,
+        stale_ttl=settings.cache_stale_ttl_traffic,
     )
+
+
+@router.get("/index", response_model=TrafficIndex)
+@limiter.limit("60/minute")
+async def get_traffic_index(request: Request):
+    """Get the city-wide Istanbul traffic congestion index.
+
+    Returns a single percentage value representing the overall traffic density
+    across Istanbul. Cached for 30 seconds.
+    """
+    return await fetch_traffic_index_data()
 
 
 async def get_traffic_segments() -> list[dict[str, Any]]:
@@ -67,7 +72,7 @@ async def get_traffic_segments() -> list[dict[str, Any]]:
         key,
         settings.cache_ttl_traffic,
         _fetch,
-        stale_ttl=settings.cache_stale_ttl,
+        stale_ttl=settings.cache_stale_ttl_traffic,
     )
 
 

@@ -443,11 +443,11 @@ class TestRateLimitHardeningAndBounds:
                     f"/v1/routes/R{i}/buses",
                     headers={"CF-Connecting-IP": "198.51.100.10"},
                 ).status_code
-                for i in range(22)
+                for i in range(62)
             ]
-        # /v1/routes/{hat_kodu}/buses is 20/minute across ALL route codes combined
-        assert statuses[:20] == [200] * 20
-        assert 429 in statuses[20:]
+        # /v1/routes/{hat_kodu}/buses is 60/minute across ALL route codes combined
+        assert statuses[:60] == [200] * 60
+        assert 429 in statuses[60:]
 
     def test_distinct_route_cardinality_cap_blocks_enumeration_but_allows_same_route(
         self, monkeypatch: pytest.MonkeyPatch

@@ -1,12 +1,12 @@
-﻿> **⚠️ Dış API Erişimi Kapatıldı:**
-> Yoğun kötüye kullanım nedeniyle dış erişim kalıcı olarak kapatılmıştır. Normal uygulama kullanımı etkilenmez. Kendi projeleriniz için bu repoyu (`iett-middle`) kendi sunucunuzda self-host edebilirsiniz.
+﻿> **ℹ️ Kontrollü Dış API & Genel MCP Erişimi:**
+> `https://iett.pcislocked.net/v1/*` yalnızca resmi `iett-pwa` uygulaması için aynı-kaynak (same-origin) olarak çalışır. Dış yapay zeka asistanları için hız sınırlı Streamable HTTP MCP uç noktası (`https://iettapi.pcislocked.net/mcp` — rehber: `https://iettapi.pcislocked.net/llms.txt`), düşük hacimli topluluk/kişisel uygulamalar için ise kapsamlı `X-API-Key` REST erişimi sunulmaktadır ([PUBLIC_USAGE_POLICY.txt](./PUBLIC_USAGE_POLICY.txt)). Özel panolar veya yoğun sorgu yükleri için `iett-middle` reposunu kendi sunucunuzda self-host etmeniz önerilir.
 
 # iett-middle
 
-[![Tests](https://img.shields.io/badge/tests-555%20passed-brightgreen)](#-testleri-çalıştırma)
+[![Tests](https://img.shields.io/badge/tests-576%20passed-brightgreen)](#-testleri-çalıştırma)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688?logo=fastapi)](https://fastapi.tiangolo.com/)
-[![Version](https://img.shields.io/badge/version-0.5.0.2-orange)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.5.0.4-orange)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-CC%20BY%204.0-blue)](https://data.ibb.gov.tr/license)
 
 [🇹🇷 Türkçe (Turkish)](#-türkçe) | [🇬🇧 English](#-english)
@@ -78,6 +78,12 @@ uvicorn app.main:app --reload --port 8000
 | `FLEET_POLL_INTERVAL` | `30` | Arka plan filo yenileme aralığı (saniye) |
 | `SOAP_PROXY_URLS` | *(boş)* | Virgüle ayrılmış yedek HTTP proxy havuzu |
 | `IBB_DATA_API_KEY` | *(boş)* | Opsiyonel İBB Açık Veri CKAN API anahtarı |
+| `ENABLE_EXTERNAL_API_SURFACE` | `false` | Kontrollü dış REST API (`X-API-Key`) ve keşif uç noktalarını (`/llms.txt`, `/v1/policy`) açar |
+| `ENABLE_MCP` | `false` | Durumsuz Streamable HTTP `/mcp` (`2025-06-18`) uç noktasını açar |
+| `EXTERNAL_POLICY_FILE` | *(boş)* | Başlangıçta yüklenen özel API anahtarı/politika JSON dosyası (`external_policy.example.json` şemasına bakın) |
+| `TRUSTED_PROXY_IPS` | *(boş)* | İletilen IP/ülke başlıklarına güvenilen proxy CIDR/IP listesi |
+| `TRUSTED_PWA_PROXY_IPS` | *(boş)* | `X-IETT-Internal-Token` sunmasına izin verilen PWA proxy IP/CIDR listesi |
+| `MCP_REQUIRE_API_KEY_FOR_FOREIGN` | `false` | Acil durum anahtarı (M2): TR dışı `/mcp` istekleri için `X-API-Key` zorunlu kılar |
 | `ENABLE_OUTGOING_TRACE` | `false` | Ayrıntılı giden istek izleme logları |
 | `PORT` | `8000` | Dinleme portu |
 
@@ -122,6 +128,9 @@ GET  /v1/garages                               tüm İETT otobüs garaj konumlar
 GET  /v1/traffic/index                         şehir geneli trafik yoğunluk % indeksi (30s önbellek)
 GET  /v1/traffic/segments                      yol segment bazlı canlı hız ve yoğunluk verileri (30s önbellek)
 GET  /v1/time                                  TÜBİTAK NTP senkronlu sunucu saati
+GET  /v1/policy                                makine tarafından okunabilir dış kullanım ve limit politikası
+GET  /llms.txt                                 yapay zeka ajanları ve geliştiriciler için erişim rehberi
+POST /mcp                                      hız sınırlı, durumsuz Streamable HTTP MCP uç noktası (2025-06-18, 8 salt-okunur araç)
 GET  /health                                   sürüm, çalışma süresi + önbellek istatistikleri
 ```
 
@@ -208,6 +217,8 @@ uvicorn app.main:app --reload --port 8000
 ### ⚙️ Configuration (`.env`)
 
 Copy `.env.example` to `.env` and adjust as needed (`CACHE_TTL_FLEET=30`, `CACHE_TTL_ARRIVALS=20`, `STOP_CACHE_PATH=data/stops.db`, `VEHICLE_CACHE_PATH=data/vehicles.db`, optional `SOAP_PROXY_URLS`, `IBB_DATA_API_KEY`, `PORT=8000`).
+
+For optional controlled external access and Streamable HTTP MCP (`/mcp`, `/llms.txt`, `/v1/policy`), see `ENABLE_EXTERNAL_API_SURFACE`, `ENABLE_MCP`, `EXTERNAL_POLICY_FILE` (template: [`external_policy.example.json`](./external_policy.example.json)), `TRUSTED_PROXY_IPS`, `TRUSTED_PWA_PROXY_IPS`, `ALLOW_LEGACY_KNOWN_CONSUMERS`, and `MCP_REQUIRE_API_KEY_FOR_FOREIGN` in [`.env.example`](./.env.example), plus the optional external proxy template in [`deploy/api-proxy/README.md`](./deploy/api-proxy/README.md) and [`PUBLIC_USAGE_POLICY.txt`](./PUBLIC_USAGE_POLICY.txt).
 
 ---
 

@@ -1,14 +1,14 @@
-"""New JSON Mobiett Client for iett-middle."""
+"""New JSON Mobiett Client for iett-middle (consolidated behind ntcapi_client governor)."""
 
 import logging
-import time
 from typing import Any
 
 import aiohttp
 
 from app.config import settings
+from app.services import ntcapi_client
 from app.services.iett_client import IettApiError
-from app.utils.lock import LazyLock
+from app.services.ntcapi_client import ExternalNtcApiBudgetError, NtcApiError
 
 logger = logging.getLogger(__name__)
 
@@ -21,82 +21,27 @@ class MobiettApiError(IettApiError):
 
 
 class MobiettClient:
-    _access_token: str | None = None
-    _token_expires_at: float = 0.0
-    _auth_lock = LazyLock()
     _hat_id_cache: dict[str, int | None] = {}
 
     def __init__(self, session: aiohttp.ClientSession) -> None:
         self._session = session
 
     async def _ensure_token(self) -> str:
-        """Fetch and cache OAuth2 token if missing or expired."""
-        if MobiettClient._access_token and time.monotonic() < MobiettClient._token_expires_at:
-            return MobiettClient._access_token
-
-        async with MobiettClient._auth_lock:
-            # Check again inside lock
-            if MobiettClient._access_token and time.monotonic() < MobiettClient._token_expires_at:
-                return MobiettClient._access_token
-
-            payload = {
-                "client_id": settings.ntcapi_client_id,
-                "client_secret": settings.ntcapi_client_secret,
-                "grant_type": "client_credentials",
-                "scope": settings.ntcapi_scope,
-            }
-            try:
-                async with self._session.post(
-                    MOBIETT_AUTH_URL,
-                    json=payload,
-                    timeout=aiohttp.ClientTimeout(total=8.0, connect=3.0, sock_connect=3.0),
-                ) as resp:
-                    resp.raise_for_status()
-                    data = await resp.json()
-                    token = str(data["access_token"])
-                    MobiettClient._access_token = token
-                    # Token expires in 3600 seconds, refresh a bit early (3500)
-                    raw_exp = data.get("expires_in")
-                    if (
-                        isinstance(raw_exp, (int, float))
-                        and not isinstance(raw_exp, bool)
-                        and raw_exp > 0
-                    ):
-                        expires_in = float(raw_exp)
-                    else:
-                        expires_in = 3600.0
-                    MobiettClient._token_expires_at = time.monotonic() + max(
-                        0.0, expires_in - 100.0
-                    )
-                    return token
-            except Exception as e:
-                raise MobiettApiError(f"OAuth2 failed: {e}") from e
+        """Fetch and cache OAuth2 token through the shared ntcapi_client governor."""
+        try:
+            return await ntcapi_client._ensure_token(self._session)
+        except ExternalNtcApiBudgetError:
+            raise
+        except NtcApiError as e:
+            raise MobiettApiError(f"OAuth2 failed: {e}") from e
 
     async def _post_service(self, alias: str, data: dict[str, Any] | None = None) -> Any:
-        """Make a POST request to the Mobiett /service endpoint."""
-        token = await self._ensure_token()
-        headers = {
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json; charset=UTF-8",
-        }
-        payload: dict[str, Any] = {"alias": alias}
-        if data:
-            payload["data"] = data
-
+        """Make a governed POST request to the shared ntcapi /service endpoint."""
         try:
-            async with self._session.post(
-                MOBIETT_SERVICE_URL,
-                json=payload,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=8.0, connect=3.0, sock_connect=3.0),
-            ) as resp:
-                resp.raise_for_status()
-                return await resp.json()
-        except aiohttp.ClientResponseError as e:
-            if e.status == 401:
-                MobiettClient._access_token = None
-            raise MobiettApiError(f"Mobiett API ({alias}) failed: {e}") from e
-        except Exception as e:
+            return await ntcapi_client._call_service(self._session, alias, data or {})
+        except ExternalNtcApiBudgetError:
+            raise
+        except NtcApiError as e:
             raise MobiettApiError(f"Mobiett API ({alias}) failed: {e}") from e
 
     async def get_hat_id(self, hat_kodu: str) -> int | None:

@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any
+from typing import Any, cast
 
-from fastapi import APIRouter, HTTPException, Path, Query, Request
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from app.config import settings
 from app.deps import get_session, limiter, record_stops_batch
@@ -24,7 +24,7 @@ from app.services import normalizers, ntcapi_client
 from app.services.cache import SkipCache, cache_get_or_fetch, cache_set
 from app.services.iett_client import IettApiError, IettClient
 from app.services.mobiett_client import MobiettClient
-from app.services.ntcapi_client import NtcApiError
+from app.services.ntcapi_client import ExternalNtcApiBudgetError, NtcApiError
 from app.utils.http import call_optional_async
 from app.utils.search_normalize import (
     compact_key,
@@ -101,17 +101,36 @@ async def _get_route_catalog(client: IettClient) -> list[dict[str, str]]:
         return []
 
 
-@router.get("/search", response_model=list[RouteSearchResult])
-@limiter.limit("60/minute")
-async def search_routes(
-    request: Request,
-    q: str = Query(..., min_length=1, max_length=50),
-):
-    """Search for routes by code or name with Turkish, space, and hyphen normalization.
+_cardinality_warn_last: float | None = None
+_cardinality_warn_suppressed: int = 0
 
-    Returns a relevance-ranked list of matching routes (e.g. 'E 58' / 'E58' -> 'E-58',
-    'sabiha gokcen' / 'levent sabiha' -> 'E-3 SABİHA GÖKÇEN - LEVENT').
-    """
+
+def _log_cardinality_rejection(hat_kodu: str, client_key: str) -> None:
+    """Rate-limit distinct-route 429 warning logs to prevent log flooding."""
+    global _cardinality_warn_last, _cardinality_warn_suppressed  # noqa: PLW0603
+    now = time.monotonic()
+    interval = max(0.0, float(settings.rate_limit_log_interval_seconds))
+    if (
+        _cardinality_warn_last is not None
+        and interval > 0
+        and (now - _cardinality_warn_last) < interval
+    ):
+        _cardinality_warn_suppressed += 1
+        return
+    suppressed = _cardinality_warn_suppressed
+    _cardinality_warn_suppressed = 0
+    _cardinality_warn_last = now
+    suffix = f" (+{suppressed} suppressed)" if suppressed else ""
+    logger.warning(
+        "[RateLimit] Distinct-route cardinality exceeded on /v1/routes/%s/buses for %s%s",
+        hat_kodu,
+        client_key,
+        suffix,
+    )
+
+
+async def search_routes_data(q: str) -> list[dict[str, str]]:
+    """Search cached route catalog (or fallback Mobiett) with Turkish/hyphen normalization."""
     q_compact = compact_key(q)
     if not q_compact:
         return []
@@ -156,7 +175,7 @@ async def search_routes(
                 last_exc = exc
 
         if not merged and last_exc is not None:
-            logger.warning("search_routes failed for q=%s: %s", q, last_exc)
+            logger.warning("search_routes upstream failed: %s", type(last_exc).__name__)
             raise HTTPException(502, detail="Hat arama servisine ulaşılamadı.") from last_exc
 
         fallback_items = list(merged.values())
@@ -184,6 +203,20 @@ async def search_routes(
     )
 
 
+@router.get("/search", response_model=list[RouteSearchResult])
+@limiter.limit("60/minute")
+async def search_routes(
+    request: Request,
+    q: str = Query(..., min_length=1, max_length=50),
+):
+    """Search for routes by code or name with Turkish, space, and hyphen normalization.
+
+    Returns a relevance-ranked list of matching routes (e.g. 'E 58' / 'E58' -> 'E-58',
+    'sabiha gokcen' / 'levent sabiha' -> 'E-3 SABİHA GÖKÇEN - LEVENT').
+    """
+    return await search_routes_data(q)
+
+
 async def get_route_metadata(hat_kodu: str) -> list[dict]:
     """Get metadata for a specific route.
 
@@ -201,6 +234,8 @@ async def get_route_metadata(hat_kodu: str) -> list[dict]:
         try:
             raw_meta = await ntcapi_client.get_route_metadata(hat_kodu, session)
             data = raw_meta
+        except ExternalNtcApiBudgetError:
+            raise
         except NtcApiError as exc:
             logger.warning(
                 "ntcapi metadata failed for %s, falling back to IETT SOAP: %s",
@@ -228,7 +263,7 @@ async def get_route_metadata(hat_kodu: str) -> list[dict]:
 
 
 @router.get("/{hat_kodu}", response_model=list[RouteMetadata])
-@limiter.limit("30/minute")
+@limiter.limit("60/minute")
 async def get_route_metadata_endpoint(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
@@ -236,50 +271,20 @@ async def get_route_metadata_endpoint(
     return await get_route_metadata(hat_kodu)
 
 
-@router.get("/{hat_kodu}/buses", response_model=list[BusPosition])
-@limiter.limit("20/minute")
-async def get_route_buses(
-    request: Request,
-    hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
-):
-    """Get live GPS positions of all buses currently operating on a route.
-
-    Returns a list of buses on the route, including their coordinates, door numbers, and next stops.
-
-    - Primary source: NTCAPI `point-passing` (includes stop sequence).
-    - Secondary source: IETT SOAP `GetHatOtoKonum_json`.
-    - Fallback: Filters the global in-memory fleet store.
-    """
+async def fetch_route_buses_data(hat_kodu: str) -> list[Any]:
+    """Fetch live GPS positions for a normalized route with 12s deadline & fallbacks."""
     hat_kodu = _normalize_hat_kodu(hat_kodu)
     from app.deps import (  # noqa: PLC0415
-        check_route_buses_cardinality,
         ensure_fleet_fresh,
         get_buses_by_route,
-        get_real_ip,
     )
 
-    client_ip = get_real_ip(request)
-    if not check_route_buses_cardinality(client_ip, hat_kodu):
-        logger.warning(
-            "[RateLimit] Distinct-route cardinality exceeded on /v1/routes/%s/buses from %s",
-            hat_kodu,
-            client_ip,
-        )
-        raise HTTPException(
-            status_code=429,
-            detail="Too many distinct routes queried in a short window.",
-            headers={"Retry-After": "60"},
-        )
-
     session = get_session()
-
     key = f"routes:buses:{hat_kodu}"
 
     async def _fetch():
         # Enforce a single end-to-end deadline (12s) leaving >=6s headroom under
         # nginx's 18s proxy_read_timeout so fleet fallback always completes before 504.
-        import time  # noqa: PLC0415
-
         deadline = time.monotonic() + 12.0
 
         def _rem(cap: float) -> float:
@@ -287,8 +292,6 @@ async def get_route_buses(
 
         # ── primary: ntcapi ybs point-passing ──────────────────────────────────
         try:
-            # HAT_ID is returned by mainGetLine_basic and cached with route metadata.
-            # Check the metadata cache first to avoid an extra round-trip.
             hat_id = None
             meta_budget = _rem(3.0)
             if meta_budget > 0.2:
@@ -300,6 +303,8 @@ async def get_route_buses(
                         (m.get("hat_id") for m in (raw_meta or []) if m.get("hat_id")),
                         None,
                     )
+                except ExternalNtcApiBudgetError:
+                    raise
                 except HTTPException as exc:
                     logger.warning(
                         "Upstream metadata API failed (HTTP %s): %s",
@@ -324,6 +329,8 @@ async def get_route_buses(
                                 buses[i] = b.model_copy(update={"plate": pl})
                     update_fleet(buses, is_full_snapshot=False)
                     return buses
+        except ExternalNtcApiBudgetError:
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "ybs point-passing failed for %s, falling back to SOAP: %s",
@@ -373,6 +380,42 @@ async def get_route_buses(
     )
 
 
+@router.get("/{hat_kodu}/buses", response_model=list[BusPosition])
+@limiter.limit("60/minute")
+async def get_route_buses(
+    request: Request,
+    hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
+):
+    """Get live GPS positions of all buses currently operating on a route.
+
+    Returns a list of buses on the route, including their coordinates, door numbers, and next stops.
+
+    - Primary source: NTCAPI `point-passing` (includes stop sequence).
+    - Secondary source: IETT SOAP `GetHatOtoKonum_json`.
+    - Fallback: Filters the global in-memory fleet store.
+    """
+    hat_kodu = _normalize_hat_kodu(hat_kodu)
+    from app.deps import (  # noqa: PLC0415
+        check_route_buses_cardinality,
+        get_real_ip,
+    )
+
+    principal = getattr(request.state, "external_principal", None)
+    # External principals have canonical distinct-route admission enforced in middleware
+    # across all route-scoped operations; enforce per-IP cardinality here for PWA surface.
+    if principal is None:
+        card_key = get_real_ip(request)
+        if not check_route_buses_cardinality(card_key, hat_kodu):
+            _log_cardinality_rejection(hat_kodu, card_key)
+            raise HTTPException(
+                status_code=429,
+                detail="Too many distinct routes queried in a short window.",
+                headers={"Retry-After": "60"},
+            )
+
+    return await fetch_route_buses_data(hat_kodu)
+
+
 async def get_route_stops(hat_kodu: str) -> list[dict[str, Any]]:
     """Get the ordered sequence of stops for a route.
 
@@ -408,6 +451,8 @@ async def get_route_stops(hat_kodu: str) -> list[dict[str, Any]]:
                 )
                 for c in canonical
             ]
+        except ExternalNtcApiBudgetError:
+            raise
         except NtcApiError as exc:
             logger.warning(
                 "ntcapi stops failed for %s, falling back to IETT SOAP: %s",
@@ -473,7 +518,7 @@ async def get_route_stops(hat_kodu: str) -> list[dict[str, Any]]:
 
 
 @router.get("/{hat_kodu}/stops", response_model=list[RouteStop])
-@limiter.limit("30/minute")
+@limiter.limit("60/minute")
 async def get_route_stops_endpoint(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
@@ -481,20 +526,8 @@ async def get_route_stops_endpoint(
     return await get_route_stops(hat_kodu)
 
 
-@router.get("/{hat_kodu}/schedule", response_model=list[ScheduledDeparture])
-@limiter.limit("30/minute")
-async def get_route_schedule(
-    request: Request,
-    hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
-):
-    """Get the official timetable schedule for a route.
-
-    Returns the planned departure times from the origin stops for all day types
-    (Weekdays, Saturdays, Sundays).
-
-    - Primary source: NTCAPI timetable.
-    - Fallback: IETT SOAP timetable.
-    """
+async def fetch_route_schedule_data(hat_kodu: str) -> list[dict[str, Any]]:
+    """Fetch cached official timetable schedule for a route."""
     hat_kodu = _normalize_hat_kodu(hat_kodu)
     key = f"routes:schedule:{hat_kodu}"
 
@@ -517,6 +550,8 @@ async def get_route_schedule(
                 for c in canonical
                 if c.get("route_code") and c.get("departure_time")
             ]
+        except ExternalNtcApiBudgetError:
+            raise
         except NtcApiError as exc:
             logger.warning(
                 "ntcapi schedule failed for %s, falling back to IETT SOAP: %s",
@@ -560,6 +595,23 @@ async def get_route_schedule(
     )
 
 
+@router.get("/{hat_kodu}/schedule", response_model=list[ScheduledDeparture])
+@limiter.limit("60/minute")
+async def get_route_schedule(
+    request: Request,
+    hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
+):
+    """Get the official timetable schedule for a route.
+
+    Returns the planned departure times from the origin stops for all day types
+    (Weekdays, Saturdays, Sundays).
+
+    - Primary source: NTCAPI timetable.
+    - Fallback: IETT SOAP timetable.
+    """
+    return await fetch_route_schedule_data(hat_kodu)
+
+
 def fix_encoding(text: str | None) -> str | None:
     if not text:
         return text
@@ -584,12 +636,8 @@ async def fetch_filtered_announcements(route_list: set[str]) -> list[dict]:
         try:
             announcements = await asyncio.wait_for(client.get_announcements(), timeout=3.0)
         except (IettApiError, asyncio.TimeoutError) as exc:
-            logger.warning(
-                "IETT API failed for global announcements, applying 300s negative cache: %s",
-                exc,
-            )
-            await cache_set(key, [], 300)
-            raise SkipCache([])
+            logger.warning("IETT API failed for global announcements: %s", exc)
+            raise HTTPException(502, detail="İETT duyuru servisine ulaşılamadı.") from exc
         return [a.model_dump() for a in announcements]
 
     all_anns = await cache_get_or_fetch(
@@ -630,27 +678,19 @@ async def get_batch_announcements(
     return await fetch_filtered_announcements(route_list)
 
 
-@router.get("/{hat_kodu}/announcements", response_model=list[Announcement])
-@limiter.limit("30/minute")
-async def get_route_announcements(
-    request: Request,
-    hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
-):
-    """Active disruption and traffic announcements for a specific route.
-
-    This endpoint aggregates alerts from multiple sources to provide a complete picture of issues affecting a route.
-
-    **Merged Sources:**
-      1) **Route Disruptions:** Global system announcements filtered by this route (e.g., "GÜZERGAH DEĞİŞİKLİĞİ").
-      2) **Live Traffic Notices:** Real-time traffic alerts (e.g., "TRAFİK YOĞUNLUĞU") pulled dynamically for key stops along this route.
-    """
+async def fetch_route_announcements_data(
+    hat_kodu: str,
+    response: Response | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch merged route disruption and stop-level traffic announcements."""
     hat_kodu = _normalize_hat_kodu(hat_kodu)
     key = f"routes:announcements:{hat_kodu}"
 
-    async def _fetch():
+    async def _fetch() -> list[dict[str, Any]]:
         route_list = {hat_kodu}
 
         # 1. Get global announcements for the route
+        global_ok = True
         try:
             global_anns = await asyncio.wait_for(
                 fetch_filtered_announcements(route_list), timeout=3.0
@@ -658,50 +698,59 @@ async def get_route_announcements(
         except Exception as exc:
             logger.warning("Failed to fetch global announcements for route %s: %s", hat_kodu, exc)
             global_anns = []
+            global_ok = False
 
         # 2. Get stops for the route to pull stop-specific announcements
         stops = []
+        stops_lookup_ok = True
         try:
             stops = await asyncio.wait_for(get_route_stops(hat_kodu), timeout=3.0)
+        except ExternalNtcApiBudgetError:
+            raise
         except Exception as exc:
             logger.warning("Failed to get route stops for announcements enrichment: %s", exc)
+            stops_lookup_ok = False
 
         stops_to_check = []
         if stops:
             g_stops = [s for s in stops if s["direction"] == "G"]
             d_stops = [s for s in stops if s["direction"] == "D"]
 
-            # Pick 2nd, 3rd, and 4th stop from each direction
-            # Why [1:4]? We want a few stops near the beginning of the route
-            # to catch route-wide traffic warnings, skipping the 1st (origin)
-            # which might have different properties or be a terminal.
             for stop_list in (g_stops, d_stops):
                 if len(stop_list) > 1:
                     stops_to_check.extend([s["stop_code"] for s in stop_list[1:4]])
 
-        # Deduplicate stops
         stops_to_check = list(set(stops_to_check))
 
         # 3. Pull from mobiett ybs API concurrently
         stop_anns = []
+        stop_any_ok = False
+        stop_complete = stops_lookup_ok
         if stops_to_check:
             session = get_session()
             m_client = MobiettClient(session)
 
-            async def _fetch_stop(dcode: str):
+            async def _fetch_stop(dcode: str) -> tuple[bool, list[dict[str, Any]]]:
                 try:
-                    return await m_client.get_stop_announcements(dcode)
+                    res = await m_client.get_stop_announcements(dcode)
+                    return True, res if isinstance(res, list) else []
+                except ExternalNtcApiBudgetError:
+                    raise
                 except Exception as exc:
                     logger.warning("Failed to fetch stop announcements for %s: %s", dcode, exc)
-                    return []
+                    return False, []
 
             results = await asyncio.gather(*[_fetch_stop(code) for code in stops_to_check])
-            for res_list in results:
+            any_stop_failed = False
+            for ok, res_list in results:
+                if ok:
+                    stop_any_ok = True
+                else:
+                    any_stop_failed = True
                 for item in res_list:
                     if item.get("HAT") == hat_kodu:
                         msg = fix_encoding(item.get("BILGI", ""))
                         if msg:
-                            # Split combined messages by ' | ' if present
                             for sub_msg in msg.split(" | "):
                                 sub_msg = sub_msg.strip()
                                 if sub_msg:
@@ -714,6 +763,11 @@ async def get_route_announcements(
                                             "message": sub_msg,
                                         }
                                     )
+            if any_stop_failed:
+                stop_complete = False
+
+        if not global_ok and not stop_any_ok:
+            raise HTTPException(502, detail="Hat duyuruları alınamadı.")
 
         # 4. Merge and deduplicate
         seen_messages = set()
@@ -721,20 +775,45 @@ async def get_route_announcements(
 
         for ann in global_anns + stop_anns:
             msg = ann.get("message", "").strip()
-            # Fuzzy deduplication could be added here later
             if msg not in seen_messages:
                 seen_messages.add(msg)
                 final_anns.append(ann)
 
+        if not global_ok or not stop_complete:
+            raise SkipCache({"_degraded": True, "items": final_anns})
+
         return final_anns
 
-    return await cache_get_or_fetch(
+    result: Any = await cache_get_or_fetch(
         key,
         settings.cache_ttl_announcements,
         _fetch,
         stale_ttl=settings.cache_stale_ttl,
         jitter=True,
     )
+    if isinstance(result, dict) and result.get("_degraded"):
+        if response is not None:
+            response.headers["X-IETT-Announcements-Degraded"] = "true"
+        return cast(list[dict[str, Any]], result["items"])
+    return cast(list[dict[str, Any]], result)
+
+
+@router.get("/{hat_kodu}/announcements", response_model=list[Announcement])
+@limiter.limit("60/minute")
+async def get_route_announcements(
+    request: Request,
+    response: Response,
+    hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
+):
+    """Active disruption and traffic announcements for a specific route.
+
+    This endpoint aggregates alerts from multiple sources to provide a complete picture of issues affecting a route.
+
+    **Merged Sources:**
+      1) **Route Disruptions:** Global system announcements filtered by this route (e.g., "GÜZERGAH DEĞİŞİKLİĞİ").
+      2) **Live Traffic Notices:** Real-time traffic alerts (e.g., "TRAFİK YOĞUNLUĞU") pulled dynamically for key stops along this route.
+    """
+    return await fetch_route_announcements_data(hat_kodu, response=response)
 
 
 @router.get("/{hat_kodu}/info", response_model=RouteInfo)

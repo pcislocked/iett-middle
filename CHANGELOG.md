@@ -5,6 +5,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [0.5.0.4] - 2026-12-20
+### Added & Fixed
+- **MCP Protocol Version Negotiation (`2025-11-25` Google Gemini Compatibility):** Expanded Streamable HTTP `/mcp` support to revisions `2025-11-25`, `2025-06-18`, and `2025-03-26`, echoing negotiated versions in both `initialize` results and `MCP-Protocol-Version` response headers and gracefully negotiating newer client revisions on `initialize` instead of returning HTTP `400`.
+- **MCP Branding, Icons & Read-Only Tool Metadata (`2025-11-25`):** Added `serverInfo` display identity (`title: "İETT Canlı Otobüs"`, `description`, `websiteUrl`, `icons`), served same-origin Sarı Hat brand icons on `/icon.png`, `/icon.svg`, and `/favicon.ico` (with `deploy/api-proxy/nginx.conf` pass-through), and added Turkish display `title` + `readOnlyHint` annotations to all 8 MCP tools.
+- **PWA Home/Favorites Rate-Limit & Governor Calibration:** Raised cached PWA inbound ceilings (`default_limits` & `/v1/stops/{dcode}` `1200/min`, `/arrivals`/`/routes`/`/announcements`/`/info`/`/time` `600/min`, `/nearby` `240/min`, `/announcements/global|official` `300/180/min`), bumped internal `ntcapi` governor defaults (`6` concurrent / `0.25s` interval / `90 req / 60s`, keeping external `2` conc / `15 req / 60s` and live-route `/buses` limits unchanged), and raised Watchdog `ntcapi:rate_limit` threshold from `5` to `25` throttles / `300s`.
+
+---
+
+## [0.5.0.3] - 2026-12-20
+### Added
+- **Public Rate-Limited Streamable HTTP `/mcp` (`2025-06-18`):** Added stateless JSON-RPC `/mcp` endpoint with 8 bounded read-only transit tools (`search_stops`, `get_nearby_stops`, `get_stop_arrivals`, `search_routes`, `get_route_buses`, `get_route_schedule`, `get_announcements`, `get_traffic_index`), `16 KiB` body cap, `Origin` validation + MCP-isolated CORS preflight, M1 international pool limits + single-env M2 kill-switch (`MCP_REQUIRE_API_KEY_FOR_FOREIGN`), privacy-safe telemetry (`ua_family`, `initialize` `clientInfo.name`, pseudonymized `ip_hash`), and `/health` `mcp` counters.
+- **Controlled External REST Surface & Startup-Only Private Policy:** Added `EXTERNAL_POLICY_FILE` startup loader (fail-closed for external surface on invalid/missing config without impacting `iett-pwa`), scoped `X-API-Key` authentication with shared REST+MCP principal RPM/route cardinality quotas, time-boxed multi-signal legacy grace migration rules emitting RFC 9745 `Deprecation` + RFC 8594 `Sunset` headers, and canonical endpoint/query blocking (`/v1/fleet`, `/v1/arac/*`, `/v1/health`, `/arrivals/raw`, `/v1/traffic/segments`, `?force=true`).
+- **Standalone External Proxy Template & Agentic Discovery:** Added `deploy/api-proxy/nginx.conf` (External-Only Topology B stripping privileged internal headers) plus `GET /llms.txt`, `GET /v1/policy`, informative `GET /`, `external_policy.example.json`, and updated `AGENTS.md` / `PUBLIC_USAGE_POLICY.txt` / `PROXY_NOTICE.md`.
+
+### Changed & Fixed
+- **PWA-First Atomic `ntcapi` Dispatch Budget & Unified Governor:** Consolidated `MobiettClient` onto the shared `ntcapi_client` governor, raised staged outbound limits (`4` concurrent / `0.35s` interval / `60 req / 60s`, reserving `<= 2` concurrent and `15 req / 60s` for external traffic), isolated mixed-surface singleflight/Watchdog handling on `ExternalNtcApiBudgetError`, and relaxed CGNAT-safe inbound limits (`600/240/60`, `40` distinct routes / `5m`).
+- **Multi-Layer Log Hygiene:** Added production `403`/`429` access log suppression with query-string stripping on Uvicorn access logs, throttled `429` warnings, and removed raw coordinates/free-text search queries from operational logs.
+
+---
+
 ## [0.5.0.2] - 2026-12-20
 ### Security & Rate-Limit Hardening
 - **Direct-Only `ntcapi.iett.istanbul` & `iett.istanbul` Rollback:** Reverted TR proxy fallback on `ntcapi_client.py` and `iett_scraper.py`; `SOAP_PROXY_URLS` is strictly reserved for `api.ibb.gov.tr` SOAP requests only.

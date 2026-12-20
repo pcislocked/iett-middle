@@ -11,7 +11,8 @@ import logging
 import math
 import re
 import time
-from collections import deque
+from collections import OrderedDict, deque
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -29,96 +30,117 @@ from app.utils.search_normalize import compact_key, extract_search_keys, score_m
 
 logger = logging.getLogger(__name__)
 
-_TRUSTED_PROXY_NETS = (
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("100.64.0.0/10"),
-    ipaddress.ip_network("169.254.0.0/16"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
-)
+
+def _peer_in_networks(
+    host: str | None, networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
+) -> bool:
+    if not host or "%" in host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return any(addr in net for net in networks)
 
 
 def _is_trusted_proxy_peer(host: str | None) -> bool:
-    """Return True when the direct TCP peer is a trusted local/Docker/Tailscale proxy."""
-    if not host:
-        return True
-    cleaned = host.strip().lower()
-    if cleaned in {"testclient", "localhost"}:
-        return True
-    try:
-        addr = ipaddress.ip_address(cleaned)
-    except ValueError:
-        return False
-    return any(addr in net for net in _TRUSTED_PROXY_NETS)
+    if host == "testclient":
+        return not settings.trusted_proxy_ips.strip()
+    return _peer_in_networks(host, settings.effective_trusted_proxy_networks)
+
+
+def is_trusted_pwa_proxy_peer(host: str | None) -> bool:
+    if not settings.trusted_pwa_proxy_ips.strip():
+        return _is_trusted_proxy_peer(host)
+    return _peer_in_networks(host, settings.effective_trusted_pwa_proxy_networks)
 
 
 def get_real_ip(request: Request) -> str:
-    """Extract real client IP from proxy headers only when received from a trusted proxy peer."""
+    """Only accept a single CF address or the original client address from XFF."""
     peer_host = request.client.host if request.client else None
     if _is_trusted_proxy_peer(peer_host):
-        if cf_ip := request.headers.get("CF-Connecting-IP"):
-            return cf_ip.split(",")[0].strip()
-        if xfwd := request.headers.get("X-Forwarded-For"):
-            return xfwd.split(",")[0].strip()
-    return peer_host or "127.0.0.1"
+        for candidate in (
+            request.headers.get("CF-Connecting-IP", ""),
+            request.headers.get("X-Forwarded-For", "").partition(",")[0],
+        ):
+            if candidate and "%" not in candidate:
+                try:
+                    return str(ipaddress.ip_address(candidate.strip()))
+                except ValueError:
+                    continue
+    return peer_host or "unknown"
 
 
-# key_style="endpoint" ensures parameterized endpoints like /v1/routes/{hat_kodu}/buses
-# share ONE rate-limit bucket per IP instead of spawning 811 separate per-URL buckets.
-limiter = Limiter(key_func=get_real_ip, default_limits=["240/minute"], key_style="endpoint")
+def get_client_country(request: Request) -> str:
+    if _is_trusted_proxy_peer(request.client.host if request.client else None):
+        country = request.headers.get("CF-IPCountry", "").strip()
+        if re.fullmatch("[a-zA-Z]{2}", country) and country.upper() != "XX":
+            return country.upper()
+    return "UNKNOWN"
 
-# ---------------------------------------------------------------------------
-# Per-IP distinct-route cardinality guard for /v1/routes/{hat_kodu}/buses
-# ---------------------------------------------------------------------------
+
+def get_rate_limit_key(request: Request) -> str:
+    key = getattr(request.state, "rate_limit_key", None)
+    return key if isinstance(key, str) and key.strip() else get_real_ip(request)
+
+
+# Parameterized endpoints share one bucket per principal or anonymous IP.
+limiter = Limiter(key_func=get_rate_limit_key, default_limits=["1200/minute"], key_style="endpoint")
+
 _MAX_TRACKED_CARDINALITY_IPS = 4096
-_route_buses_cardinality: dict[str, dict[str, float]] = {}
+_route_buses_cardinality: OrderedDict[str, dict[str, float]] = OrderedDict()
+_route_buses_principal_cardinality: OrderedDict[str, dict[str, float]] = OrderedDict()
 
 
 def reset_route_cardinality_tracker() -> None:
-    """Reset per-IP distinct-route tracking state (for tests)."""
     _route_buses_cardinality.clear()
+    _route_buses_principal_cardinality.clear()
 
 
-def check_route_buses_cardinality(client_ip: str, hat_kodu: str) -> bool:
-    """Return False if *client_ip* exceeds distinct route limit within the sliding window."""
-    limit = int(settings.route_buses_distinct_limit)
-    window = float(settings.route_buses_distinct_window_seconds)
-    if limit <= 0 or window <= 0:
+def check_routes_cardinality(
+    key: str,
+    routes: Sequence[str],
+    *,
+    limit: int | None = None,
+    window_seconds: float | None = None,
+) -> bool:
+    """Atomically admit all *routes* for *key* within the sliding distinct-route window."""
+    if limit is None:
+        limit = settings.route_buses_distinct_limit
+    window = (
+        settings.route_buses_distinct_window_seconds if window_seconds is None else window_seconds
+    )
+    unique_routes = tuple(dict.fromkeys(r for r in routes if r))
+    if limit <= 0 or window <= 0 or not unique_routes:
         return True
 
+    tracker = (
+        _route_buses_principal_cardinality
+        if key.startswith(("key:", "grace:"))
+        else _route_buses_cardinality
+    )
     now = time.monotonic()
-    seen = _route_buses_cardinality.get(client_ip)
-    if seen is not None:
-        expired = [code for code, ts in seen.items() if (now - ts) >= window]
-        for code in expired:
-            del seen[code]
-        if hat_kodu in seen:
-            seen[hat_kodu] = now
-            return True
-        if len(seen) >= limit:
-            return False
-        seen[hat_kodu] = now
-        return True
-
-    if len(_route_buses_cardinality) >= _MAX_TRACKED_CARDINALITY_IPS:
-        # Evict expired buckets first; if still full, drop the oldest key
-        stale_ips = [
-            ip
-            for ip, routes_map in _route_buses_cardinality.items()
-            if not routes_map or max(routes_map.values()) <= (now - window)
-        ]
-        for ip in stale_ips:
-            _route_buses_cardinality.pop(ip, None)
-        if len(_route_buses_cardinality) >= _MAX_TRACKED_CARDINALITY_IPS:
-            oldest_ip = next(iter(_route_buses_cardinality))
-            _route_buses_cardinality.pop(oldest_ip, None)
-
-    _route_buses_cardinality[client_ip] = {hat_kodu: now}
+    if key not in tracker:
+        if len(tracker) >= _MAX_TRACKED_CARDINALITY_IPS:
+            tracker.popitem(last=False)
+        tracker[key] = {}
+    seen = tracker[key]
+    tracker.move_to_end(key)
+    for code in [code for code, ts in seen.items() if now - ts >= window]:
+        del seen[code]
+    unseen = [code for code in unique_routes if code not in seen]
+    if len(seen) + len(unseen) > limit:
+        return False
+    for code in unique_routes:
+        seen[code] = now
     return True
+
+
+def check_route_buses_cardinality(
+    key: str, hat_kodu: str, *, limit: int | None = None, window_seconds: float | None = None
+) -> bool:
+    """Track a sliding window of distinct routes, isolating principals from IP churn."""
+    return check_routes_cardinality(key, (hat_kodu,), limit=limit, window_seconds=window_seconds)
 
 
 # ---------------------------------------------------------------------------
@@ -169,6 +191,8 @@ _known_plate_mappings: dict[str, str] = {}
 
 def clear_fleet_store() -> None:
     """Clear all in-memory fleet state (used for test teardown)."""
+    global _fleet_updated_at, _fleet_updated_at_mono
+    _fleet_updated_at = _fleet_updated_at_mono = None
     _fleet.clear()
     _clean_fleet.clear()
     _plate_fleet.clear()
@@ -271,11 +295,11 @@ def get_buses_near_stop(dcode: str) -> list[dict[str, Any]]:
     return [b for b in get_fleet_snapshot() if b.get("nearest_stop") == dcode]
 
 
-async def ensure_fleet_fresh(max_age_seconds: int = 30) -> None:
+async def ensure_fleet_fresh(max_age_seconds: int = 30) -> asyncio.Task[None] | None:
     """Trigger a background fleet refresh if data is absent or older than max_age_seconds.
 
-    Returns immediately — caller gets the current (possibly stale) snapshot;
-    the next request after the refresh completes will see fresh data.
+    Returns the shared task immediately, or None when already fresh.
+    Request handlers can keep serving the current (possibly stale) snapshot.
     Concurrent calls are deduplicated: at most one refresh task runs at a time.
     """
     global _fleet_refresh_task  # noqa: PLW0603
@@ -287,11 +311,12 @@ async def ensure_fleet_fresh(max_age_seconds: int = 30) -> None:
 
     # Debounce: don't start a second refresh while one is already in flight
     if _fleet_refresh_task is not None and not _fleet_refresh_task.done():
-        return
+        return _fleet_refresh_task
 
     from app.services.fleet_poller import refresh_fleet_once  # noqa: PLC0415
 
     _fleet_refresh_task = asyncio.create_task(refresh_fleet_once())
+    return _fleet_refresh_task
 
 
 async def cancel_fleet_refresh_task() -> None:

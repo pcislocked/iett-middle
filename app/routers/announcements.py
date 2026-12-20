@@ -14,7 +14,7 @@ router = APIRouter()
 
 
 @router.get("/global", response_model=list[dict[str, Any]])
-@limiter.limit("60/minute")
+@limiter.limit("300/minute")
 async def get_global_notices_endpoint(request: Request) -> list[dict[str, Any]]:
     """Get system-wide global announcements.
 
@@ -29,7 +29,7 @@ async def get_global_notices_endpoint(request: Request) -> list[dict[str, Any]]:
 
 
 @router.get("/official", response_model=OfficialAnnouncementsResponse)
-@limiter.limit("30/minute")
+@limiter.limit("180/minute")
 async def get_official_announcements(
     request: Request,
     page: int = Query(0, ge=0, le=100, description="Page number (0-indexed)"),
