@@ -13,7 +13,7 @@ import aiohttp
 from app.config import settings
 from app.models.traffic import TrafficIndex, TrafficSegment
 from app.services.iett_client import IettApiError
-from app.utils.http import read_bounded_text
+from app.services.soap_router import soap_router
 
 logger = logging.getLogger(__name__)
 
@@ -55,10 +55,15 @@ class TrafficClient:
     async def _get_json(self, path: str) -> list | dict | int | float | str:
         url = f"{settings.trafik_base.rstrip('/')}/{path}"
         try:
-            async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                resp.raise_for_status()
-                text = await read_bounded_text(resp)
+            text = await soap_router.get(
+                self._session,
+                url,
+                headers={},
+                timeout=aiohttp.ClientTimeout(total=15),
+            )
             return await asyncio.to_thread(json.loads, text)
+        except IettApiError:
+            raise
         except (
             aiohttp.ClientError,
             asyncio.TimeoutError,
