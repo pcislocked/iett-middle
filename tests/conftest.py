@@ -19,17 +19,24 @@ import pytest
 from app import deps
 from app.config import settings
 from app.routers import stops as stops_router
-from app.services import stop_cache, vehicle_cache
+from app.services import ntcapi_client, stop_cache, vehicle_cache
 from app.services.cache import _inflight, _store
 
 settings.vehicle_cache_path = ":memory:"
 settings.stop_cache_path = ":memory:"
+settings.require_pwa_client_header = False
+settings.health_restrict_ips = False
+settings.enable_docs = True
+settings.ntcapi_min_interval = 0.0
 
 
 @pytest.fixture(autouse=True)
 def clear_cache():
     _store.clear()
     _inflight.clear()
+    deps.limiter.reset()
+    deps.reset_route_cardinality_tracker()
+    ntcapi_client.reset_rate_governor()
     stops_router._reset_arrivals_force_cooldown()
     vehicle_cache.reopen_connection()
     stop_cache.reopen_connection()

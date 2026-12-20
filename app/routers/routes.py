@@ -245,7 +245,7 @@ async def get_route_metadata(hat_kodu: str) -> list[dict]:
 
     return await cache_get_or_fetch(
         key,
-        settings.cache_ttl_search,
+        settings.cache_ttl_route_metadata,
         _fetch,
         stale_ttl=86400,
         jitter=True,
@@ -253,7 +253,7 @@ async def get_route_metadata(hat_kodu: str) -> list[dict]:
 
 
 @router.get("/{hat_kodu}", response_model=list[RouteMetadata])
-@limiter.limit("60/minute")
+@limiter.limit("30/minute")
 async def get_route_metadata_endpoint(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
@@ -262,7 +262,7 @@ async def get_route_metadata_endpoint(
 
 
 @router.get("/{hat_kodu}/buses", response_model=list[BusPosition])
-@limiter.limit("60/minute")
+@limiter.limit("20/minute")
 async def get_route_buses(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
@@ -276,34 +276,65 @@ async def get_route_buses(
     - Fallback: Filters the global in-memory fleet store.
     """
     hat_kodu = _normalize_hat_kodu(hat_kodu)
-    from app.deps import ensure_fleet_fresh, get_buses_by_route  # noqa: PLC0415
+    from app.deps import (  # noqa: PLC0415
+        check_route_buses_cardinality,
+        ensure_fleet_fresh,
+        get_buses_by_route,
+        get_real_ip,
+    )
+
+    client_ip = get_real_ip(request)
+    if not check_route_buses_cardinality(client_ip, hat_kodu):
+        logger.warning(
+            "[RateLimit] Distinct-route cardinality exceeded on /v1/routes/%s/buses from %s",
+            hat_kodu,
+            client_ip,
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="Too many distinct routes queried in a short window.",
+            headers={"Retry-After": "60"},
+        )
 
     session = get_session()
 
     key = f"routes:buses:{hat_kodu}"
 
     async def _fetch():
+        # Enforce a single end-to-end deadline (12s) leaving >=6s headroom under
+        # nginx's 18s proxy_read_timeout so fleet fallback always completes before 504.
+        import time  # noqa: PLC0415
+
+        deadline = time.monotonic() + 12.0
+
+        def _rem(cap: float) -> float:
+            return min(cap, max(0.0, deadline - time.monotonic()))
+
         # ── primary: ntcapi ybs point-passing ──────────────────────────────────
         try:
             # HAT_ID is returned by mainGetLine_basic and cached with route metadata.
             # Check the metadata cache first to avoid an extra round-trip.
-            try:
-                raw_meta = await get_route_metadata(hat_kodu)
-                hat_id = next(
-                    (m.get("hat_id") for m in (raw_meta or []) if m.get("hat_id")),
-                    None,
-                )
-            except HTTPException as exc:
-                logger.warning(
-                    "Upstream metadata API failed (HTTP %s): %s",
-                    exc.status_code,
-                    exc.detail,
-                )
-                hat_id = None
-            except Exception as exc:
-                logger.warning("Failed to get route metadata for hat_id: %s", exc)
-                hat_id = None
-            if hat_id is not None:
+            hat_id = None
+            meta_budget = _rem(3.0)
+            if meta_budget > 0.2:
+                try:
+                    raw_meta = await asyncio.wait_for(
+                        get_route_metadata(hat_kodu), timeout=meta_budget
+                    )
+                    hat_id = next(
+                        (m.get("hat_id") for m in (raw_meta or []) if m.get("hat_id")),
+                        None,
+                    )
+                except HTTPException as exc:
+                    logger.warning(
+                        "Upstream metadata API failed (HTTP %s): %s",
+                        exc.status_code,
+                        exc.detail,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to get route metadata for hat_id: %s", exc)
+            ybs_budget = _rem(4.5)
+            if hat_id is not None and ybs_budget > 0.2:
                 from app.deps import (
                     get_fleet_generation,
                     get_historical_plate_revision,
@@ -318,7 +349,10 @@ async def get_route_buses(
                 fleet_gen_before = get_fleet_generation()
                 plate_rev_before = get_plate_mapping_revision()
                 hist_rev_before = get_historical_plate_revision()
-                buses = await ntcapi_client.get_route_buses_ybs(hat_id, hat_kodu, session)
+                buses = await asyncio.wait_for(
+                    ntcapi_client.get_route_buses_ybs(hat_id, hat_kodu, session),
+                    timeout=ybs_budget,
+                )
                 if buses:
                     missing_kapinos = [b.kapino for b in buses if not b.plate and b.kapino]
                     plate_memo = (
@@ -366,42 +400,56 @@ async def get_route_buses(
             )
 
         # ── secondary: IETT SOAP GetHatOtoKonum ────────────────────────────────
-        try:
-            from app.deps import (
-                get_fleet_generation,
-                get_plate_mapping_revision,
-                reconcile_partial_fleet_buses,
-                update_fleet,
-            )
-
-            fleet_gen_soap = get_fleet_generation()
-            plate_rev_soap = get_plate_mapping_revision()
-            client = IettClient(session)
-            buses = await asyncio.wait_for(
-                client.get_route_buses(hat_kodu, use_mobiett=False),
-                timeout=8.0,
-            )
-            if buses:
-                update_fleet(
-                    buses,
-                    is_full_snapshot=False,
-                    expected_gen=fleet_gen_soap,
-                    expected_plate_rev=plate_rev_soap,
+        soap_budget = _rem(5.0)
+        if soap_budget > 0.2:
+            try:
+                from app.deps import (
+                    get_fleet_generation,
+                    get_plate_mapping_revision,
+                    reconcile_partial_fleet_buses,
+                    update_fleet,
                 )
-                return reconcile_partial_fleet_buses(buses, fleet_gen_soap, route_code=hat_kodu)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "get_route_buses SOAP failed for %s, falling back to fleet: %s",
-                hat_kodu,
-                exc,
-            )
+
+                fleet_gen_soap = get_fleet_generation()
+                plate_rev_soap = get_plate_mapping_revision()
+                client = IettClient(session)
+                buses = await asyncio.wait_for(
+                    client.get_route_buses(hat_kodu, use_mobiett=False),
+                    timeout=soap_budget,
+                )
+                if buses:
+                    update_fleet(
+                        buses,
+                        is_full_snapshot=False,
+                        expected_gen=fleet_gen_soap,
+                        expected_plate_rev=plate_rev_soap,
+                    )
+                    return reconcile_partial_fleet_buses(buses, fleet_gen_soap, route_code=hat_kodu)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "get_route_buses SOAP failed for %s, falling back to fleet: %s",
+                    hat_kodu,
+                    exc,
+                )
 
         # ── last resort: in-memory fleet ───────────────────────────────────────
-        await ensure_fleet_fresh()
-        return get_buses_by_route(hat_kodu)
+        fleet_budget = _rem(2.0)
+        if fleet_budget > 0.2:
+            try:
+                await asyncio.wait_for(ensure_fleet_fresh(), timeout=fleet_budget)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("ensure_fleet_fresh skipped/timed out for %s: %s", hat_kodu, exc)
+        fallback_buses = get_buses_by_route(hat_kodu)
+        if not fallback_buses:
+            raise SkipCache(fallback_buses)
+        return fallback_buses
 
     cached_buses = await cache_get_or_fetch(
-        key, 5, _fetch, stale_ttl=settings.cache_stale_ttl, jitter=True
+        key,
+        settings.cache_ttl_route_buses,
+        _fetch,
+        stale_ttl=settings.cache_stale_ttl_route_buses,
+        jitter=True,
     )
     from app.deps import (  # noqa: PLC0415
         is_bus_authoritatively_off_route,
@@ -580,7 +628,7 @@ async def get_route_stops(hat_kodu: str, *, strict_expiry: bool = False) -> list
 
 
 @router.get("/{hat_kodu}/stops", response_model=list[RouteStop])
-@limiter.limit("60/minute")
+@limiter.limit("30/minute")
 async def get_route_stops_endpoint(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
@@ -589,7 +637,7 @@ async def get_route_stops_endpoint(
 
 
 @router.get("/{hat_kodu}/schedule", response_model=list[ScheduledDeparture])
-@limiter.limit("60/minute")
+@limiter.limit("30/minute")
 async def get_route_schedule(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
@@ -901,7 +949,7 @@ async def get_batch_announcements(
 
 
 @router.get("/{hat_kodu}/announcements", response_model=list[Announcement])
-@limiter.limit("60/minute")
+@limiter.limit("30/minute")
 async def get_route_announcements(
     request: Request,
     response: Response,

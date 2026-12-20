@@ -318,8 +318,25 @@ class SoapRouteManager:
             if max_wait is not None and best_wait > max_wait:
                 from app.services.iett_client import IettApiError
 
+                logger.warning(
+                    "SOAP proxy pool congested (best wait %.2fs > caller budget %.2fs); failing fast.",
+                    best_wait,
+                    max_wait,
+                )
                 raise IettApiError(
-                    f"SOAP proxy spacing wait ({best_wait:.2f}s) exceeds caller budget ({max_wait:.2f}s)."
+                    f"SOAP proxy pool congested: spacing wait ({best_wait:.2f}s) exceeds caller budget ({max_wait:.2f}s)."
+                )
+            max_queue_wait = max(0.0, float(settings.soap_proxy_max_queue_wait))
+            if max_queue_wait > 0 and best_wait > max_queue_wait:
+                from app.services.iett_client import IettApiError
+
+                logger.warning(
+                    "SOAP proxy pool congested (best wait %.2fs > cap %.2fs); failing fast without queuing.",
+                    best_wait,
+                    max_queue_wait,
+                )
+                raise IettApiError(
+                    f"SOAP proxy pool congested ({best_wait:.1f}s wait exceeds {max_queue_wait:.1f}s cap)."
                 )
             # Reserve the rate-limit slot atomically under self._lock so concurrent
             # callers cannot observe stale last_call/history and stampede the same proxy.
@@ -378,6 +395,8 @@ class SoapRouteManager:
         if not proxy_urls:
             direct_headers = dict(headers)
             direct_headers.setdefault("User-Agent", settings.user_agent(via_proxy=False))
+            for k, v in settings.contact_headers().items():
+                direct_headers.setdefault(k, v)
             async with session.post(
                 url, data=data, headers=direct_headers, timeout=timeout
             ) as resp:
@@ -404,6 +423,8 @@ class SoapRouteManager:
             )
             direct_headers = dict(headers)
             direct_headers["User-Agent"] = settings.user_agent(via_proxy=False)
+            for k, v in settings.contact_headers().items():
+                direct_headers.setdefault(k, v)
             try:
                 async with session.post(
                     url,
@@ -428,7 +449,7 @@ class SoapRouteManager:
                 direct_exc = exc
                 logger.warning("SOAP direct failed (%s). Attempting proxy pool fallback.", exc)
 
-        # Mode 3: Proxy pool fallback
+        # Mode 3: Proxy pool fallback (bounded attempts to prevent cascading timeouts)
         excluded_urls: set[str] = set()
         last_proxy_exc: Exception | None = None
         proxy_conn_cap = 2.5 if timeout.connect is None else min(2.5, timeout.connect)
@@ -439,6 +460,8 @@ class SoapRouteManager:
             sock_connect=proxy_sock_cap,
             sock_read=timeout.sock_read,
         )
+        max_attempts = max(1, int(settings.soap_proxy_max_attempts))
+        attempts = 0
 
         proxy_labels = {u: f"proxy#{idx + 1}" for idx, u in enumerate(proxy_urls)}
         ambiguous_urls = _detect_ambiguous_proxy_tokens(proxy_urls)
@@ -453,7 +476,8 @@ class SoapRouteManager:
             if not valid_proxy_urls:
                 last_proxy_exc = ValueError("Invalid proxy configuration")
 
-        while len(excluded_urls) < len(valid_proxy_urls):
+        while len(excluded_urls) < len(valid_proxy_urls) and attempts < max_attempts:
+            attempts += 1
             try:
                 ep, wait_sec = await self._select_available_proxy(valid_proxy_urls, excluded_urls)
             except Exception as select_exc:
@@ -484,6 +508,8 @@ class SoapRouteManager:
             dispatch_gen = ep.failure_gen
             proxy_headers = dict(headers)
             proxy_headers["User-Agent"] = settings.user_agent(via_proxy=True)
+            for k, v in settings.contact_headers().items():
+                proxy_headers.setdefault(k, v)
 
             try:
                 async with session.post(

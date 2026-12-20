@@ -5,6 +5,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [0.5.0.2] - 2026-12-20
+### Security & Rate-Limit Hardening
+- **Direct-Only `ntcapi.iett.istanbul` & `iett.istanbul` Rollback:** Reverted TR proxy fallback on `ntcapi_client.py` and `iett_scraper.py`; `SOAP_PROXY_URLS` is strictly reserved for `api.ibb.gov.tr` SOAP requests only.
+- **Global Outbound `ntcapi` Governor, Blackhole Circuit Breaker & Telegram Watchdog Alerts:** Enforced single-deadline concurrency (`3`), pacing (`350ms`), rolling-window budget (`45 req / 60s`), bounded response reads (`64 KiB` / `10 MiB`), fast timeouts (`1.5s` connect / `4.0s` total), CAS `401` token invalidation, and automatic `120s` circuit breaker on HTTP `403`/`429` (`Retry-After`) or `3` consecutive connect/body timeouts. Integrated `ntcapi:rate_limit` (`warning`), `ntcapi:cooldown` (`critical`), and `recovered` alerts into `WatchdogMonitor` with `/health` telemetry (`watchdog.ntcapi_governor`).
+- **Transparent Contactable User-Agent & `From` Header:** Switched outbound IETT/IBB clients (`ntcapi.iett.istanbul`, `api.ibb.gov.tr`, `iett.istanbul`) to `User-Agent: iett-middle/0.5.0.2 (+https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md; contact: admin@pcislocked.net)` + `From: admin@pcislocked.net` (overridable via `NTCAPI_USER_AGENT` / `CONTACT_EMAIL`).
+- **`slowapi` Endpoint Bucketing & Anti-Enumeration Guard:** Fixed `Limiter(..., key_style="endpoint")` (closing the 811-route per-URL bucket bypass), restricted `CF-Connecting-IP`/`X-Forwarded-For` trust to explicit proxy CIDRs, added empirically calibrated tiered limits, enforced a per-IP `15` distinct routes / `5m` cardinality cap on `/v1/routes/{hat_kodu}/buses`, and required `Sec-Fetch-Site: same-origin` (or same-origin `Referer` for Safari <16.4) in `_is_authorized_pwa_api_request()`.
+- **Public Usage Policy:** Added `PUBLIC_USAGE_POLICY.txt` and updated `PROXY_NOTICE.md`.
+
+### Reliability & Resource Bounds
+- **Memory & `524` Storm Protection:** Bounded SWR background refresh tasks (`MAX_BG_REFRESH_TASKS=16`, `MAX_CONCURRENT_BG_REFRESH=8`, identity-checked `_inflight` cancellation cleanup, `MAX_CACHE_SIZE=3000`), capped `SoapRouteManager` queue wait (`3.0s`) and failover attempts (`2`), added `uvicorn` `--limit-concurrency 64 --backlog 64 --timeout-keep-alive 5` in `Dockerfile`, and enforced a `12s` end-to-end deadline on `/v1/routes/{hat_kodu}/buses` (`15s` TTL / `90s` stale, `6h` `route_metadata` TTL, `SkipCache([])` on empty outage fallback).
+- **Zero-`ntcapi` Warm Nearby & Bounded Arrivals Enrichment:** Served `/v1/stops/nearby` from the warm full local spatial index first (`has_stop_search_index()`) with exact-coordinate `60s` cold-start caching, and capped `/v1/stops/{dcode}/arrivals` plate enrichment fan-out (`arrivals_plate_enrichment_max=2`).
+
+---
+
+## [0.5.0.1] - 2026-12-20
+### Security & Access Hardening
+- **Internal / PWA-Only API Lockdown:** Removed wildcard `allow_origins=["*"]` default from `CORSMiddleware` (now configurable via `CORS_ALLOW_ORIGINS`, default empty), disabled `/docs`, `/redoc`, and `/openapi.json` in production (`ENABLE_DOCS=false`), and restricted `/v1/*` endpoints to `iett-pwa` clients (`X-IETT-Client: iett-pwa`, rejecting `Sec-Fetch-Mode: navigate` / `Sec-Fetch-Site: cross-site`) with optional shared proxy secret (`INTERNAL_API_TOKEN`).
+- **Dynamic Better Stack Health IP Allowlist:** Added continuous background refresh of `https://incidents.betterstack.com/ips-by-cluster.json` (`app/services/betterstack_ips.py`) so `/health`, `/healthz`, and `/v1/health` remain accessible and rate-limit-exempt for Better Stack Uptime probes and private/internal IPs while rejecting unauthorized public IPs with `403`.
+
+### Reliability & Upstream Recovery
+- **Adaptive TR Proxy Fallback for `ntcapi.iett.istanbul` & `iett.istanbul`:** Wired shared direct-first + multi-proxy fallback routing (`SOAP_PROXY_URLS`, sharing per-gateway quotas and failure cooldowns) into `ntcapi_client.py` and `iett_scraper.py` so direct datacenter IP bans recover automatically over healthy TR proxy peers.
+
+---
+
 ## [0.5.0] - 2026-12-06
 ### Breaking & Behavioral Changes
 - **Arrivals Cache TTL & `?force=true` Cooldown (`#108`):** Raised default `CACHE_TTL_ARRIVALS` from `20`s to `30`s (without downward jitter on arrivals) and introduced `ARRIVALS_FORCE_REFRESH_COOLDOWN=10`s so repeated `?force=true` stop refreshes enforce a per-stop cooldown (`10`s default).

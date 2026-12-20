@@ -1,12 +1,12 @@
-﻿> **⚠️ API & Erişim Politikası:**
-> Kötüye kullanım ve İETT ile olan trafiğin olumsuz etkilenmesi sebebiyle ekiplerle yapılan görüşmeler sonucunda; an itibarıyla iett-pwa uç noktalarına otomatik botlar yoluyla geldiği ve kötü niyetli olduğu değerlendirilen istekler önceden uyarı olmaksızın engellenecektir. Hayır hizmeti yapıyoruz, bokunu çıkarmayın. Normal tarayıcı kullanımı etkilenmeyecektir. Kendi projeniz için iett-middle'ı makul limitler içinde kullanabilir veya self-host edebilirsiniz.
+﻿> **⚠️ Dış API Erişimi Kapatıldı:**
+> Yoğun kötüye kullanım nedeniyle dış erişim kalıcı olarak kapatılmıştır. Normal uygulama kullanımı etkilenmez. Kendi projeleriniz için bu repoyu (`iett-middle`) kendi sunucunuzda self-host edebilirsiniz.
 
 # iett-middle
 
-[![Tests](https://img.shields.io/badge/tests-502%20passed-brightgreen)](#-testleri-çalıştırma)
+[![Tests](https://img.shields.io/badge/tests-555%20passed-brightgreen)](#-testleri-çalıştırma)
 [![Python](https://img.shields.io/badge/python-3.12%2B-blue)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688?logo=fastapi)](https://fastapi.tiangolo.com/)
-[![Version](https://img.shields.io/badge/version-0.5.0-orange)](./CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.5.0.2-orange)](./CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-CC%20BY%204.0-blue)](https://data.ibb.gov.tr/license)
 
 [🇹🇷 Türkçe (Turkish)](#-türkçe) | [🇬🇧 English](#-english)
@@ -199,7 +199,7 @@ pip install -r requirements-dev.txt
 uvicorn app.main:app --reload --port 8000
 ```
 
-- **Swagger UI API Docs:** [http://localhost:8000/docs](http://localhost:8000/docs) (live: [https://iettapi.pcislocked.net/docs](https://iettapi.pcislocked.net/docs))
+- **Swagger UI API Docs:** [http://localhost:8000/docs](http://localhost:8000/docs)
 - **ReDoc Docs:** [http://localhost:8000/redoc](http://localhost:8000/redoc)
 - **Health Metrics:** [http://localhost:8000/health](http://localhost:8000/health)
 

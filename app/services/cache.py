@@ -83,8 +83,10 @@ _strict_inflight: dict[str, asyncio.Future[_StrictFetchResult]] = {}
 _hits: dict[str, int] = {}
 _misses: dict[str, int] = {}
 
-MAX_CACHE_SIZE = 10000
+MAX_CACHE_SIZE = 3000
 MAX_STATS_SIZE = 1000
+MAX_BG_REFRESH_TASKS = 16
+MAX_CONCURRENT_BG_REFRESH = 8
 
 
 def _namespace(key: str) -> str:
@@ -280,6 +282,17 @@ def _is_result_hard_expired(
 
 
 _bg_tasks: set[asyncio.Task] = set()
+_bg_sem_loop: asyncio.AbstractEventLoop | None = None
+_bg_sem: asyncio.Semaphore | None = None
+
+
+def _get_bg_refresh_sem() -> asyncio.Semaphore:
+    global _bg_sem, _bg_sem_loop  # noqa: PLW0603
+    loop = asyncio.get_running_loop()
+    if _bg_sem is None or _bg_sem_loop is not loop:
+        _bg_sem = asyncio.Semaphore(MAX_CONCURRENT_BG_REFRESH)
+        _bg_sem_loop = loop
+    return _bg_sem
 
 
 async def cancel_background_tasks() -> None:
@@ -325,10 +338,17 @@ async def cache_get_or_fetch(
         if on_stale is not None:
             on_stale()
 
-        # It's stale. We should return value immediately, but kick off background fetch
+        # It's stale. Return stale value immediately and kick off bounded background refresh
         async with _lock:
             if key in _inflight:
                 # Already fetching in background
+                return value
+            if len(_bg_tasks) >= MAX_BG_REFRESH_TASKS:
+                logger.debug(
+                    "Skipping background SWR refresh for '%s': %d tasks already active",
+                    key,
+                    len(_bg_tasks),
+                )
                 return value
             fut: asyncio.Future[_CoalescedResult] = asyncio.get_running_loop().create_future()
             fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
@@ -338,7 +358,8 @@ async def cache_get_or_fetch(
             dep_bounds: list[float | None] = [None, None]
             dep_token = _dep_deadlines.set(dep_bounds)
             try:
-                new_value = await fetcher()
+                async with _get_bg_refresh_sem():
+                    new_value = await fetcher()
                 await cache_set(
                     key,
                     new_value,

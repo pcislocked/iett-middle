@@ -16,6 +16,7 @@ from typing import Any
 import aiohttp
 from bs4 import BeautifulSoup
 
+from app.config import settings
 from app.services.cache import cache_get_or_fetch
 from app.utils.http import read_bounded_text
 
@@ -23,6 +24,18 @@ logger = logging.getLogger(__name__)
 
 # 24-hour cache — timetable footnotes change very rarely
 _CACHE_TTL = 86400
+
+_scraper_sem_loop: asyncio.AbstractEventLoop | None = None
+_scraper_sem: asyncio.Semaphore | None = None
+
+
+def _get_scraper_sem() -> asyncio.Semaphore:
+    global _scraper_sem, _scraper_sem_loop  # noqa: PLW0603
+    loop = asyncio.get_running_loop()
+    if _scraper_sem is None or _scraper_sem_loop is not loop:
+        _scraper_sem = asyncio.Semaphore(2)
+        _scraper_sem_loop = loop
+    return _scraper_sem
 
 
 _FOOTNOTES_EMPTY_MARKERS = (
@@ -221,19 +234,25 @@ async def _fetch_official_footnotes(
     headers = {
         "Content-Type": "application/x-www-form-urlencoded",
         "X-Requested-With": "XMLHttpRequest",
+        "User-Agent": settings.user_agent(via_proxy=False),
+        **settings.contact_headers(),
     }
     data = {"hCode": hat_kodu}
 
     try:
-        async with session.post(
-            url, headers=headers, data=data, timeout=aiohttp.ClientTimeout(total=8)
-        ) as resp:
-            if resp.status != 200:
-                logger.warning("IETT scraper HTTP %s for %s", resp.status, hat_kodu)
-                if raise_on_error:
-                    raise IettApiError(f"IETT footnotes HTTP {resp.status} for {hat_kodu}")
-                return {}
-            html = await read_bounded_text(resp, errors="strict")
+        async with _get_scraper_sem():
+            async with session.post(
+                url,
+                headers=headers,
+                data=data,
+                timeout=aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_connect=2.0),
+            ) as resp:
+                if resp.status != 200:
+                    logger.warning("IETT scraper HTTP %s for %s", resp.status, hat_kodu)
+                    if raise_on_error:
+                        raise IettApiError(f"IETT footnotes HTTP {resp.status} for {hat_kodu}")
+                    return {}
+                html = await read_bounded_text(resp, errors="strict")
     except IettApiError:
         raise
     except Exception as exc:
@@ -435,15 +454,13 @@ async def fetch_official_announcements(
 
     payload = {"Page": str(page), "lngid": "1"}
     headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
-        ),
+        "User-Agent": settings.user_agent(via_proxy=False),
+        **settings.contact_headers(),
         "X-Requested-With": "XMLHttpRequest",
     }
 
     close_session_at_end = False
+    active_session: aiohttp.ClientSession
     if session is None:
         connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
         active_session = aiohttp.ClientSession(connector=connector)
@@ -452,19 +469,22 @@ async def fetch_official_announcements(
         active_session = session
 
     try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with active_session.post(
-            IETT_ANNOUNCEMENT_URL,
-            data=payload,
-            headers=headers,
-            timeout=timeout,
-        ) as resp:
-            if resp.status != 200:
-                logger.warning("iett.istanbul announcements returned HTTP %s", resp.status)
-                if raise_on_error:
-                    raise IettApiError(f"iett.istanbul announcements returned HTTP {resp.status}")
-                return {"page": page, "total_items": 0, "items": []}
-            html = await read_bounded_text(resp, errors="strict")
+        timeout = aiohttp.ClientTimeout(total=6.0, connect=2.0, sock_connect=2.0)
+        async with _get_scraper_sem():
+            async with active_session.post(
+                IETT_ANNOUNCEMENT_URL,
+                data=payload,
+                headers=headers,
+                timeout=timeout,
+            ) as resp:
+                if resp.status != 200:
+                    logger.warning("iett.istanbul announcements returned HTTP %s", resp.status)
+                    if raise_on_error:
+                        raise IettApiError(
+                            f"iett.istanbul announcements returned HTTP {resp.status}"
+                        )
+                    return {"page": page, "total_items": 0, "items": []}
+                html = await read_bounded_text(resp, errors="strict")
 
         return await asyncio.to_thread(
             _parse_official_announcements_html, html, page, strict=raise_on_error
