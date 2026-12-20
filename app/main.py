@@ -587,7 +587,7 @@ app.add_middleware(
         "X-IETT-Client",
         "X-Arac-Session-Key",
     ],
-    expose_headers=["X-IETT-Updated-At"],
+    expose_headers=["X-IETT-Updated-At", "X-IETT-Fleet-Snapshot"],
 )
 
 

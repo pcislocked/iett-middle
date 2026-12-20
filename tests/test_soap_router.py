@@ -242,6 +242,51 @@ def test_soap_router_cli_arg_override() -> None:
             assert settings.effective_soap_proxy_urls == ["http://p3.test:8080"]
 
 
+@pytest.mark.parametrize("direct", [True, False])
+async def test_layer7_rate_limit_pauses_requests_without_marking_success(
+    router: SoapRouteManager, direct: bool,
+) -> None:
+    session = AsyncMock(spec=aiohttp.ClientSession)
+    router._direct_healthy = direct
+    router._last_direct_failure = time.monotonic()
+    resp = _mock_response("<faultstring>Rate limit exceeded.</faultstring>")
+    resp.status = 500
+    resp.reason = "Policy Falsified"
+    session.post.return_value.__aenter__.return_value = resp
+    endpoint = router.get_endpoint(DUMMY_PROXY_1)
+    with (
+        patch.object(settings, "soap_proxy_urls", f"{DUMMY_PROXY_1},{DUMMY_PROXY_2}"),
+        patch.object(settings, "soap_direct_probe_interval", 3600.0),
+        patch.object(settings, "soap_proxy_min_interval", 0.0),
+        patch.object(endpoint, "mark_success") as success,
+    ):
+        for _ in range(2):
+            with pytest.raises(aiohttp.ClientError, match="rate limit"):
+                await router.post(session, "https://test", b"", {}, aiohttp.ClientTimeout())
+        success.assert_not_called()
+        assert session.post.call_count == 1
+        router._throttled_until = time.monotonic() - 1
+        session.post.return_value.__aenter__.return_value = _mock_response("ok")
+        assert await router.post(session, "https://test", b"", {}, aiohttp.ClientTimeout()) == "ok"
+
+
+async def test_unrelated_policy_fault_preserves_http_error(router: SoapRouteManager) -> None:
+    session = AsyncMock(spec=aiohttp.ClientSession)
+    resp = _mock_response("<faultstring>Invalid request</faultstring>")
+    resp.status = 500
+    resp.reason = "Policy Falsified"
+    resp.raise_for_status.side_effect = aiohttp.ClientResponseError(Mock(), (), status=500)
+    session.post.return_value.__aenter__.return_value = resp
+    with (
+        patch.object(settings, "soap_proxy_urls", None),
+        patch.object(settings, "soap_proxy_url", None),
+        pytest.raises(aiohttp.ClientResponseError) as error,
+    ):
+        await router.post(session, "https://test", b"", {}, aiohttp.ClientTimeout())
+    assert error.value.status == 500
+    assert router._throttled_until == 0
+
+
 @pytest.mark.asyncio()
 async def test_soap_router_upstream_503_does_not_cascade_proxy_pool(
     router: SoapRouteManager,

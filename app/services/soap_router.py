@@ -32,6 +32,10 @@ from app.utils.lock import LazyLock
 logger = logging.getLogger(__name__)
 
 
+class _UpstreamThrottled(aiohttp.ClientError):
+    """The SOAP gateway explicitly asked us to slow down."""
+
+
 class ProxyEndpoint:
     """Tracks health, spacing, and sliding-window quota for an individual proxy gateway."""
 
@@ -113,6 +117,7 @@ class SoapRouteManager:
     def __init__(self) -> None:
         self._direct_healthy: bool = True
         self._last_direct_failure: float = 0.0
+        self._throttled_until = 0.0
         self._endpoints: dict[str, ProxyEndpoint] = {}
         self._lock = LazyLock()
 
@@ -210,6 +215,25 @@ class SoapRouteManager:
             best_ep.history.append(scheduled_at)
             return best_ep, best_wait
 
+    def _check_throttle(self) -> None:
+        if time.monotonic() < self._throttled_until:
+            raise _UpstreamThrottled("SOAP upstream rate limit in effect")
+
+    async def _read_response(self, resp: aiohttp.ClientResponse) -> str:
+        # Layer7 can signal throttling as HTTP 500. Match both markers so
+        # unrelated SOAP faults retain their normal HTTP error handling.
+        if resp.status == 500:
+            try:
+                body = (await read_bounded_text(resp, max_bytes=64 * 1024)).lower()
+            except (aiohttp.ClientError, TimeoutError, ValueError, LookupError):
+                body = ""
+            policy_fault = "policy falsified" in str(resp.reason).lower() or "policy falsified" in body
+            if policy_fault and "rate limit exceeded" in body:
+                self._throttled_until = time.monotonic() + 60
+                raise _UpstreamThrottled("SOAP upstream rate limit exceeded")
+        resp.raise_for_status()
+        return await read_bounded_text(resp)
+
     async def post(
         self,
         session: aiohttp.ClientSession,
@@ -219,6 +243,7 @@ class SoapRouteManager:
         timeout: aiohttp.ClientTimeout,
     ) -> str:
         """Execute SOAP POST request with direct-first priority and resilient multi-proxy fallback."""
+        self._check_throttle()
         proxy_urls = settings.effective_soap_proxy_urls
 
         # Mode 1: No proxies configured — pure direct call
@@ -230,8 +255,7 @@ class SoapRouteManager:
             async with session.post(
                 url, data=data, headers=direct_headers, timeout=timeout
             ) as resp:
-                resp.raise_for_status()
-                return await read_bounded_text(resp)
+                return await self._read_response(resp)
 
         # Mode 2: Direct connection attempt (preferred if healthy or due for periodic probe)
         direct_exc: Exception | None = None
@@ -263,12 +287,13 @@ class SoapRouteManager:
                     headers=direct_headers,
                     timeout=direct_timeout,
                 ) as resp:
-                    resp.raise_for_status()
-                    text = await read_bounded_text(resp)
+                    text = await self._read_response(resp)
                     if is_probe:
                         logger.info("SOAP direct connection restored! Resuming direct routing.")
                         self._direct_healthy = True
                     return text
+            except _UpstreamThrottled:
+                raise
             except Exception as exc:
                 self._direct_healthy = False
                 self._last_direct_failure = time.monotonic()
@@ -301,6 +326,7 @@ class SoapRouteManager:
                 logger.debug("Spacing requests for proxy %s by %.2fs", ep.url, wait_sec)
                 await asyncio.sleep(wait_sec)
 
+            self._check_throttle()
             proxy_headers = dict(headers)
             proxy_headers["User-Agent"] = settings.user_agent(via_proxy=True)
             for k, v in settings.contact_headers().items():
@@ -314,10 +340,11 @@ class SoapRouteManager:
                     timeout=proxy_timeout,
                     proxy=ep.url,
                 ) as resp:
-                    resp.raise_for_status()
-                    text = await read_bounded_text(resp)
+                    text = await self._read_response(resp)
                     ep.mark_success()
                     return text
+            except _UpstreamThrottled:
+                raise
             except aiohttp.ClientHttpProxyError as proxy_exc:
                 cooldown = ep.mark_failure()
                 excluded_urls.add(ep.url)

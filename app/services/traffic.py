@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 
 import aiohttp
@@ -10,6 +11,7 @@ import aiohttp
 from app.config import settings
 from app.models.traffic import TrafficIndex, TrafficSegment
 from app.services.iett_client import IettApiError
+from app.utils.http import read_bounded_text
 
 logger = logging.getLogger(__name__)
 
@@ -33,23 +35,23 @@ class TrafficClient:
         try:
             async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 resp.raise_for_status()
-                return await resp.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
-            raise IettApiError(f"Traffic API GET failed: {exc}") from exc
+                text = await read_bounded_text(resp)
+            return await asyncio.to_thread(json.loads, text)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, LookupError, RecursionError) as exc:
+            raise IettApiError("Traffic API GET failed") from exc
 
     async def get_traffic_index(self) -> TrafficIndex:
         """City-wide congestion percentage."""
         data = await self._get_json("TrafficIndex_Sc1_Cont")
-        if isinstance(data, bool):
-            raise IettApiError(f"Traffic API returned invalid index: {data!r}")
-        if isinstance(data, (int, float, str)):
-            try:
-                raw_val = data.strip() if isinstance(data, str) else data
-                percent = int(float(raw_val))
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise IettApiError(f"Traffic API returned non-numeric index: {data!r}") from exc
-        else:
-            percent = 0
+        if isinstance(data, bool) or not isinstance(data, (int, float, str)):
+            raise IettApiError("Traffic API returned invalid index")
+        try:
+            value = float(data)
+        except (ValueError, OverflowError) as exc:
+            raise IettApiError("Traffic API returned non-numeric index") from exc
+        if not 0 <= value <= 100:
+            raise IettApiError("Traffic API index outside percentage range")
+        percent = int(value)
         level = min(7, max(1, round(percent / 16)))
         return TrafficIndex(percent=percent, description=_CONGESTION_LABELS.get(level, "Unknown"))
 
@@ -58,6 +60,10 @@ class TrafficClient:
         data = await self._get_json("SegmentData")
         if not isinstance(data, list):
             return []
+        return await asyncio.to_thread(self._parse_segments, data)
+
+    @staticmethod
+    def _parse_segments(data: list) -> list[TrafficSegment]:
         result: list[TrafficSegment] = []
         for r in data:
             try:
@@ -69,6 +75,6 @@ class TrafficClient:
                         timestamp=r.get("D", ""),
                     )
                 )
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
         return result

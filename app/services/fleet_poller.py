@@ -7,6 +7,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 MAX_PERIODIC_REFRESH_INTERVAL_SECONDS = 900
+STARTUP_RETRY_SECONDS = 30
 
 
 async def refresh_fleet_once() -> None:
@@ -22,6 +23,10 @@ async def refresh_fleet_once() -> None:
     try:
         client = IettClient(get_session())
         buses = await client.get_all_buses()
+        # Empty and unparseable SOAP responses both yield an empty list.
+        if not buses:
+            logger.warning("Fleet refresh returned no usable buses, keeping current snapshot")
+            return
         update_fleet(buses)
         logger.debug("Fleet snapshot updated: %d buses", len(buses))
     except IettApiError as exc:
@@ -36,14 +41,17 @@ async def refresh_fleet_forever(interval_seconds: int) -> None:
     Uses deps.ensure_fleet_fresh(max_age_seconds=0) so refresh task creation
     remains deduplicated with request-triggered refreshes.
     """
-    from app.deps import ensure_fleet_fresh  # noqa: PLC0415
+    from app.deps import ensure_fleet_fresh, get_fleet_updated_at  # noqa: PLC0415
 
     interval_seconds = max(1, min(MAX_PERIODIC_REFRESH_INTERVAL_SECONDS, int(interval_seconds)))
     logger.info("Fleet periodic refresher started (interval=%ss)", interval_seconds)
 
     while True:
         try:
-            await ensure_fleet_fresh(max_age_seconds=0)
+            task = await ensure_fleet_fresh(max_age_seconds=0)
+            if get_fleet_updated_at() is None and task is not None:
+                # Only the cold poller waits. Requests share this task without blocking.
+                await asyncio.shield(task)
         except asyncio.CancelledError:
             logger.info("Fleet periodic refresher cancelled")
             raise
@@ -51,7 +59,10 @@ async def refresh_fleet_forever(interval_seconds: int) -> None:
             logger.exception("Unexpected error scheduling periodic fleet refresh")
 
         try:
-            await asyncio.sleep(interval_seconds)
+            delay = interval_seconds
+            if get_fleet_updated_at() is None:
+                delay = min(delay, STARTUP_RETRY_SECONDS)
+            await asyncio.sleep(delay)
         except asyncio.CancelledError:
             logger.info("Fleet periodic refresher cancelled during sleep")
             raise

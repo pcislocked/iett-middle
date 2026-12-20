@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from collections.abc import AsyncIterator
@@ -99,10 +100,10 @@ class TestGetRouteBuses:
 
                 alias = kwargs["json"]["alias"]
                 if alias == "mainGetRoute":
-                    return CallbackResult(payload=[{"HAT_ID": "290"}])
+                    return CallbackResult(body=json.dumps([{"HAT_ID": "290"}]))
                 if alias == "ybs":
                     return CallbackResult(
-                        payload=[
+                        body=json.dumps([
                             {
                                 "H_GOREV_DURAK_GECIS_DURAKID": 1130,
                                 "H_GOREV_D_G_GECISZAMANI": "2026-06-05T14:58:17.000+0000",
@@ -117,9 +118,9 @@ class TestGetRouteBuses:
                                 "BOYLAM": 29.25863,
                                 "SISTEMSAATI": "2026-06-05T14:58:23.000+0000",
                             }
-                        ]
+                        ])
                     )
-                return CallbackResult(payload=[])
+                return CallbackResult(body="[]")
 
             m.post(MOBIETT_SERVICE_URL, callback=callback, repeat=True)
 
