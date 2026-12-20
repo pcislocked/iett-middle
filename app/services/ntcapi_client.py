@@ -52,8 +52,8 @@ def _normalize_kapino(raw: Any) -> str:
         return ""
     m = re.match(r"^([A-Za-z]{1,2})(\d+)$", k)
     if m:
-        return f"{m.group(1)}-{m.group(2)}"
-    return k
+        return f"{m.group(1).upper()}-{m.group(2)}"
+    return k.upper()
 
 
 async def _ensure_token(session: aiohttp.ClientSession) -> str:
@@ -210,14 +210,19 @@ async def get_stop_arrivals(
     )
 
     def _dict_strings_utf8_clean(obj: Any) -> bool:
-        if isinstance(obj, str):
-            return is_utf8_encodable(obj)
-        if isinstance(obj, dict):
-            return all(
-                is_utf8_encodable(k) and _dict_strings_utf8_clean(v) for k, v in obj.items()
-            )
-        if isinstance(obj, list):
-            return all(_dict_strings_utf8_clean(v) for v in obj)
+        stack: list[Any] = [obj]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, str):
+                if not is_utf8_encodable(cur):
+                    return False
+            elif isinstance(cur, dict):
+                for k, v in cur.items():
+                    if isinstance(k, str) and not is_utf8_encodable(k):
+                        return False
+                    stack.append(v)
+            elif isinstance(cur, list):
+                stack.extend(cur)
         return True
 
     valid: list[dict[str, Any]] = []
@@ -233,6 +238,7 @@ async def get_stop_arrivals(
             logger.warning("ntcapi: rejecting arrival item with invalid UTF-8 for stop %s", dcode)
             continue
         if not (item.get("hatkodu") or item.get("saat")):
+            saw_corrupt = True
             logger.warning("ntcapi: skipping arrival item with no route/time: %r", item)
             continue
         valid.append(item)

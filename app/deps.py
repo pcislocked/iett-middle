@@ -533,12 +533,12 @@ async def _drain_plate_writes() -> None:
             epoch = _plate_store_epoch
             batch = sorted(_pending_plate_writes.items(), key=lambda kv: kv[1][3])
             payload = _build_vehicle_upsert_payload(batch)
-            worker_fut = asyncio.ensure_future(
-                asyncio.to_thread(vehicle_cache.upsert_vehicles_batch, payload)
+            worker_fut = asyncio.get_running_loop().run_in_executor(
+                None, vehicle_cache.upsert_vehicles_batch, payload
             )
             _active_plate_worker_fut = worker_fut
             try:
-                await worker_fut
+                await asyncio.shield(worker_fut)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -553,7 +553,7 @@ async def _drain_plate_writes() -> None:
                         _pending_plate_writes.pop(ck, None)
                 continue
             finally:
-                if _active_plate_worker_fut is worker_fut:
+                if _active_plate_worker_fut is worker_fut and worker_fut.done():
                     _active_plate_worker_fut = None
 
             if epoch != _plate_store_epoch:
@@ -957,6 +957,20 @@ def _parse_observation_ts(raw: Any) -> tuple[str, float] | None:
     if not s:
         return None
 
+    # Fast path for the common IETT time-only "HH:MM:SS" format (avoids regex & datetime overhead)
+    if (
+        len(s) == 8
+        and s[2] == ":"
+        and s[5] == ":"
+        and s[0:2].isdigit()
+        and s[3:5].isdigit()
+        and s[6:8].isdigit()
+    ):
+        hh, mm, ss = int(s[0:2]), int(s[3:5]), int(s[6:8])
+        if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+            return ("tod", hh * 3600.0 + mm * 60.0 + ss)
+        return None
+
     # 1. Full ISO-8601 date+time strings (e.g. 2026-12-20T14:58:23+0000, 2026-12-20 17:58:00+03:00)
     if len(s) >= 10 and s[4:5] == "-" and s[7:8] == "-":
         try:
@@ -1021,6 +1035,8 @@ def _parse_observation_ts(raw: Any) -> tuple[str, float] | None:
 
 def _is_strictly_older_observation(candidate_ts: Any, current_ts: Any) -> bool:
     """Return True if candidate_ts is strictly older than current_ts across dates, offsets, and midnight rollover."""
+    if candidate_ts == current_ts:
+        return False
     cand = _parse_observation_ts(candidate_ts)
     cur = _parse_observation_ts(current_ts)
     if cand is None or cur is None:
@@ -1065,23 +1081,30 @@ def reconcile_partial_fleet_buses(
 ) -> list[BusPosition]:
     """Project route-bus observations against the latest accepted in-memory fleet state.
 
-    Ensures route responses stay consistent with accepted observations when a newer full
-    snapshot updated, reassigned to another route, or removed a vehicle while async
-    plate enrichment was in flight.
+    Uses the same normalized vehicle identity (`_clean_fleet`) as `update_fleet()` so
+    case/punctuation variants deduplicate cleanly and vehicles reassigned to another
+    route or removed by a newer full snapshot are excluded consistently.
     """
     from app.models.bus import BusPosition as BusPositionModel  # noqa: PLC0415
 
-    result_by_kapino: dict[str, BusPosition] = {}
+    result_by_clean: dict[str, BusPosition] = {}
     for b in buses:
-        k = b.kapino
-        cur = _fleet.get(k)
+        raw_k = b.kapino.strip() if isinstance(b.kapino, str) else ""
+        clean_k = _CLEAN_ID_RE.sub("", raw_k.upper())
+        if not clean_k:
+            continue
+        cur = _clean_fleet.get(clean_k)
         if cur is None:
             if _full_snapshot_gen > expected_gen:
                 # Omitted by a newer full snapshot -> do not return removed bus
                 continue
             if route_code is not None and b.route_code and not _route_code_matches(b.route_code, route_code):
                 continue
-            result_by_kapino[k] = b
+            prev_out = result_by_clean.get(clean_k)
+            if prev_out is None or not _is_strictly_older_observation(b.last_seen, prev_out.last_seen):
+                result_by_clean[clean_k] = (
+                    b if b.kapino == raw_k.upper() else b.model_copy(update={"kapino": raw_k.upper()})
+                )
             continue
         if (
             route_code is not None
@@ -1090,8 +1113,8 @@ def reconcile_partial_fleet_buses(
         ):
             # Vehicle has since been reassigned to another route -> exclude from this route's response
             continue
-        result_by_kapino[k] = BusPositionModel.model_validate(cur)
-    return list(result_by_kapino.values())
+        result_by_clean[clean_k] = BusPositionModel.model_validate(cur)
+    return list(result_by_clean.values())
 
 
 def update_fleet(
@@ -1099,6 +1122,7 @@ def update_fleet(
     is_full_snapshot: bool = True,
     *,
     expected_gen: int | None = None,
+    expected_plate_rev: int | None = None,
 ) -> None:  # noqa: C901
     """Called by the background poller or route enrichment. Updates fleet dict and trail deques."""
     global _fleet_updated_at, _fleet_updated_at_mono, _fleet_update_gen, _full_snapshot_gen  # noqa: PLW0603
@@ -1111,9 +1135,9 @@ def update_fleet(
     )
 
     # Phase 1: Deduplicate incoming batch by normalized identity (clean_k) keeping the newest
-    # observation per vehicle BEFORE mutating any shared state (rejects punctuation-only kapinos
-    # like '---' and merges case variants such as 'C-466' and 'c-466' into one canonical key).
-    winning_by_clean: dict[str, tuple[str, BusPosition]] = {}
+    # position observation AND tracking plate provenance (plate + its own observation timestamp)
+    # independently so an older duplicate plate never inherits a newer position's timestamp.
+    winning_by_clean: dict[str, tuple[str, BusPosition, str | None, str | None]] = {}
     for b in buses:
         raw_k = b.kapino.strip() if isinstance(b.kapino, str) else ""
         clean_k = _CLEAN_ID_RE.sub("", raw_k.upper())
@@ -1125,25 +1149,32 @@ def update_fleet(
             if existing_fleet_bus is not None and existing_fleet_bus.get("kapino")
             else raw_k.upper()
         )
-        existing_pair = winning_by_clean.get(clean_k)
-        if existing_pair is None:
-            winning_by_clean[clean_k] = (canonical_k, b)
+        cand_plate = normalize_plate(b.plate) if isinstance(b.plate, str) else None
+        cand_plate_ts = b.last_seen if cand_plate else None
+
+        existing_entry = winning_by_clean.get(clean_k)
+        if existing_entry is None:
+            winning_by_clean[clean_k] = (canonical_k, b, cand_plate, cand_plate_ts)
             continue
-        prev_k, existing_b = existing_pair
-        if _is_strictly_older_observation(b.last_seen, existing_b.last_seen):
-            if b.plate and not existing_b.plate:
-                winning_by_clean[clean_k] = (
-                    prev_k,
-                    existing_b.model_copy(update={"plate": b.plate}),
-                )
-        else:
-            if not b.plate and existing_b.plate:
-                winning_by_clean[clean_k] = (
-                    prev_k,
-                    b.model_copy(update={"plate": existing_b.plate}),
-                )
+
+        prev_k, existing_b, existing_plate, existing_plate_ts = existing_entry
+        win_bus = (
+            existing_b
+            if _is_strictly_older_observation(b.last_seen, existing_b.last_seen)
+            else b
+        )
+        if cand_plate and not existing_plate:
+            win_plate, win_plate_ts = cand_plate, cand_plate_ts
+        elif existing_plate and not cand_plate:
+            win_plate, win_plate_ts = existing_plate, existing_plate_ts
+        elif cand_plate and existing_plate:
+            if _is_strictly_older_observation(cand_plate_ts, existing_plate_ts):
+                win_plate, win_plate_ts = existing_plate, existing_plate_ts
             else:
-                winning_by_clean[clean_k] = (prev_k, b)
+                win_plate, win_plate_ts = cand_plate, cand_plate_ts
+        else:
+            win_plate, win_plate_ts = None, None
+        winning_by_clean[clean_k] = (prev_k, win_bus, win_plate, win_plate_ts)
 
     if is_full_snapshot and not winning_by_clean:
         # Never let a full snapshot containing only invalid/punctuation-only identities wipe a healthy fleet
@@ -1166,11 +1197,8 @@ def update_fleet(
     ensure_trail_keys: list[str] = []
     accepted_plate_updates: list[tuple[str, str, str | None]] = []
 
-    for clean_k, (k, b) in winning_by_clean.items():
+    for clean_k, (k, b, norm_cand_plate, cand_plate_ts) in winning_by_clean.items():
         prev = _fleet.get(k) or _clean_fleet.get(clean_k)
-
-        # Resolve candidate plate through the unified acceptance policy BEFORE staging
-        norm_cand_plate = normalize_plate(b.plate) if isinstance(b.plate, str) else None
 
         if not is_full_snapshot:
             if prev is None and expected_gen is not None and _full_snapshot_gen > expected_gen:
@@ -1183,14 +1211,15 @@ def update_fleet(
                     eff_p, accept_p = _resolve_accepted_plate(
                         clean_k,
                         norm_cand_plate,
-                        candidate_ts=b.last_seen,
+                        candidate_ts=cand_plate_ts,
+                        expected_plate_rev=expected_plate_rev,
                         existing_bus=prev,
                     )
                     if accept_p and eff_p and not prev.get("plate"):
                         updated_prev = dict(prev)
                         updated_prev["plate"] = eff_p
                         staged_updates[k] = updated_prev
-                        accepted_plate_updates.append((k, eff_p, b.last_seen))
+                        accepted_plate_updates.append((k, eff_p, cand_plate_ts))
                     continue
         else:
             # Even for full snapshots, never let a delayed/older observation overwrite a newer one
@@ -1198,14 +1227,15 @@ def update_fleet(
                 eff_p, accept_p = _resolve_accepted_plate(
                     clean_k,
                     norm_cand_plate,
-                    candidate_ts=b.last_seen,
+                    candidate_ts=cand_plate_ts,
+                    expected_plate_rev=expected_plate_rev,
                     existing_bus=prev,
                 )
                 if accept_p and eff_p and not prev.get("plate"):
                     updated_prev = dict(prev)
                     updated_prev["plate"] = eff_p
                     staged_updates[k] = updated_prev
-                    accepted_plate_updates.append((k, eff_p, b.last_seen))
+                    accepted_plate_updates.append((k, eff_p, cand_plate_ts))
                 staged_updated_at[k] = now
                 continue
             if stale_full_snapshot and prev is None:
@@ -1238,7 +1268,8 @@ def update_fleet(
         eff_plate, accept_plate = _resolve_accepted_plate(
             clean_k,
             norm_cand_plate,
-            candidate_ts=b.last_seen,
+            candidate_ts=cand_plate_ts,
+            expected_plate_rev=expected_plate_rev,
             existing_bus=prev,
         )
         dumped["plate"] = eff_plate
@@ -1306,7 +1337,7 @@ def update_fleet(
         staged_updates[k] = dumped
         staged_gens[k] = next_gen
         if accept_plate and eff_plate:
-            accepted_plate_updates.append((k, eff_plate, dumped.get("last_seen")))
+            accepted_plate_updates.append((k, eff_plate, cand_plate_ts))
         if b.route_code:
             staged_last_route[k.upper()] = b.route_code.strip().upper()
         staged_updated_at[k] = now
@@ -1328,7 +1359,7 @@ def update_fleet(
         for k in expired:
             next_fleet.pop(k, None)
         if not stale_full_snapshot:
-            current_kapinos = {k for k, _ in winning_by_clean.values()}
+            current_kapinos = {k for k, _, _, _ in winning_by_clean.values()}
             for k in list(next_fleet.keys()):
                 if k not in current_kapinos:
                     next_fleet.pop(k, None)
@@ -1530,18 +1561,18 @@ async def _drain_stop_writes() -> None:
             epoch = _stop_store_epoch
             batch_items = list(_pending_stop_writes.items())
             payload = [item for _, item in batch_items]
-            worker_fut = asyncio.ensure_future(
-                asyncio.to_thread(stop_cache.upsert_stops_batch, payload)
+            worker_fut = asyncio.get_running_loop().run_in_executor(
+                None, stop_cache.upsert_stops_batch, payload
             )
             _active_stop_worker_fut = worker_fut
             try:
-                await worker_fut
+                await asyncio.shield(worker_fut)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.debug("Failed to persist stop batch to sqlite: %s", exc)
             finally:
-                if _active_stop_worker_fut is worker_fut:
+                if _active_stop_worker_fut is worker_fut and worker_fut.done():
                     _active_stop_worker_fut = None
 
             if epoch != _stop_store_epoch:
@@ -1555,14 +1586,25 @@ async def _drain_stop_writes() -> None:
 
 
 def _enqueue_stop_persist(items: list[dict[str, Any]]) -> None:
-    """Queue discovered stops for tracked SQLite persistence."""
+    """Queue discovered stops for tracked SQLite persistence with non-destructive field merge."""
     global _stop_persist_task  # noqa: PLW0603
     if _stop_persist_closed or not items:
         return
     for item in items:
         code = str(item.get("stop_code") or "").strip()
-        if code:
-            _pending_stop_writes[code] = item
+        if not code:
+            continue
+        existing = _pending_stop_writes.get(code)
+        if existing is None:
+            _pending_stop_writes[code] = dict(item)
+        else:
+            merged = dict(existing)
+            for fk, fv in item.items():
+                if fv is not None and fv != "":
+                    merged[fk] = fv
+                elif fk not in merged:
+                    merged[fk] = fv
+            _pending_stop_writes[code] = merged
 
     if not _pending_stop_writes:
         return
@@ -1634,6 +1676,10 @@ async def shutdown_stop_writes(timeout: float = 5.0) -> None:
             pass
     _stop_persist_task = None
     _active_stop_worker_fut = None
+
+    from app.services.stop_indexer import await_stop_preload_worker  # noqa: PLC0415
+
+    await await_stop_preload_worker()
 
 
 def record_stops_batch(items: list[dict[str, Any]], persist: bool = True) -> None:

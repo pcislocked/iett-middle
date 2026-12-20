@@ -183,12 +183,21 @@ class TestGetStopArrivals:
         assert len(result) == 1
 
     async def test_skips_items_with_no_route_or_time(self, session: aiohttp.ClientSession) -> None:
-        raw = [{"some_field": "x"}]
+        # Mixed list preserves valid sibling while skipping unusable dict
+        raw_mixed = [{"some_field": "x"}, {"hatkodu": "500T", "saat": "10:05"}]
         with aioresponses() as m:
             _mock_token(m)
-            m.post(_SERVICE_URL, payload=raw)
+            m.post(_SERVICE_URL, payload=raw_mixed)
             result = await get_stop_arrivals("301341", session)
-        assert result == []
+        assert len(result) == 1
+        assert result[0]["hatkodu"] == "500T"
+
+        # Nonempty unusable-only payload must raise NtcApiError (so HTML fallback triggers)
+        with aioresponses() as m:
+            _mock_token(m)
+            m.post(_SERVICE_URL, payload=[{}])
+            with pytest.raises(NtcApiError):
+                await get_stop_arrivals("301341", session)
 
 
 # ---------------------------------------------------------------------------

@@ -305,12 +305,16 @@ async def get_route_buses(
             if hat_id is not None:
                 from app.deps import (
                     get_fleet_generation,
+                    get_in_memory_plate_by_kapino,
+                    get_plate_mapping_revision,
                     get_plates_by_kapinos_async,
                     reconcile_partial_fleet_buses,
+                    record_plate_mapping,
                     update_fleet,
                 )
 
                 fleet_gen_before = get_fleet_generation()
+                plate_rev_before = get_plate_mapping_revision()
                 buses = await ntcapi_client.get_route_buses_ybs(hat_id, hat_kodu, session)
                 if buses:
                     missing_kapinos = [b.kapino for b in buses if not b.plate and b.kapino]
@@ -319,15 +323,39 @@ async def get_route_buses(
                         if missing_kapinos
                         else {}
                     )
-                    for i, b in enumerate(buses):
+                    # Publish live YBS observations BEFORE historical SQLite fallback plates so
+                    # fallback plates never inherit a newer live position timestamp or overwrite
+                    # concurrently accepted plates.
+                    update_fleet(
+                        buses,
+                        is_full_snapshot=False,
+                        expected_gen=fleet_gen_before,
+                        expected_plate_rev=plate_rev_before,
+                    )
+                    for b in buses:
                         if not b.plate and b.kapino:
-                            pl = plate_memo.get(b.kapino)
-                            if pl:
-                                buses[i] = b.model_copy(update={"plate": pl})
-                    update_fleet(buses, is_full_snapshot=False, expected_gen=fleet_gen_before)
-                    return reconcile_partial_fleet_buses(
+                            if get_in_memory_plate_by_kapino(b.kapino) is None:
+                                pl = plate_memo.get(b.kapino)
+                                if pl:
+                                    record_plate_mapping(
+                                        b.kapino,
+                                        pl,
+                                        expected_gen=fleet_gen_before,
+                                        expected_plate_rev=plate_rev_before,
+                                        observation_ts=None,
+                                    )
+                    reconciled = reconcile_partial_fleet_buses(
                         buses, fleet_gen_before, route_code=hat_kodu
                     )
+                    for i, b in enumerate(reconciled):
+                        if not b.plate and b.kapino:
+                            pl = (
+                                get_in_memory_plate_by_kapino(b.kapino)
+                                or plate_memo.get(b.kapino)
+                            )
+                            if pl:
+                                reconciled[i] = b.model_copy(update={"plate": pl})
+                    return reconciled
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "ybs point-passing failed for %s, falling back to SOAP: %s",
@@ -339,18 +367,25 @@ async def get_route_buses(
         try:
             from app.deps import (
                 get_fleet_generation,
+                get_plate_mapping_revision,
                 reconcile_partial_fleet_buses,
                 update_fleet,
             )
 
             fleet_gen_soap = get_fleet_generation()
+            plate_rev_soap = get_plate_mapping_revision()
             client = IettClient(session)
             buses = await asyncio.wait_for(
                 client.get_route_buses(hat_kodu, use_mobiett=False),
                 timeout=8.0,
             )
             if buses:
-                update_fleet(buses, is_full_snapshot=False, expected_gen=fleet_gen_soap)
+                update_fleet(
+                    buses,
+                    is_full_snapshot=False,
+                    expected_gen=fleet_gen_soap,
+                    expected_plate_rev=plate_rev_soap,
+                )
                 return reconcile_partial_fleet_buses(buses, fleet_gen_soap, route_code=hat_kodu)
         except Exception as exc:  # noqa: BLE001
             logger.warning(

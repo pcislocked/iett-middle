@@ -318,11 +318,18 @@ def parse_route_fleet_xml(xml_text: str) -> list[BusPosition]:
 # ---------------------------------------------------------------------------
 
 
-def parse_stop_arrivals_html(html: str) -> list[Arrival]:
-    """Parse GetStationInfo HTML fragment into Arrival list."""
+def parse_stop_arrivals_html(html: str, *, strict: bool = False) -> list[Arrival]:
+    """Parse GetStationInfo HTML fragment into Arrival list.
+
+    When `strict=True`, distinguishes legitimate empty arrival fragments from
+    full error pages or unrecognized service-unavailable HTML.
+    """
+    if strict and html is not None:
+        validate_utf8_text(html, "GetStationInfo HTML")
     soup = BeautifulSoup(html, "html.parser")
     result: list[Arrival] = []
-    for item in soup.select("div.line-item div.content:not(.content-header)"):
+    rows = soup.select("div.line-item div.content:not(.content-header)")
+    for item in rows:
         route_el = item.select_one("span")
         b = item.select_one("b")
         p = item.select_one("p")
@@ -339,7 +346,23 @@ def parse_stop_arrivals_html(html: str) -> list[Arrival]:
                 kapino=_normalize_kapino(kapino_m.group(0)) if kapino_m else None,
             )
         )
-    return result
+    if result or not strict:
+        return result
+
+    stripped = html.strip()
+    if not stripped:
+        return []
+
+    # Present arrival row containers that failed to yield any valid Arrival indicate malformed markup
+    if rows:
+        raise SoapPayloadError("Malformed arrival row markup in GetStationInfo HTML")
+
+    # Recognized empty fragment from IETT RouteStation station-info widget
+    if soup.select_one("div.line-list, div.line-item, div.content-header") is not None:
+        return []
+
+    # Unrecognized non-empty HTML (e.g. HTTP 200 service-unavailable / WAF / error page)
+    raise SoapPayloadError("Unrecognized GetStationInfo HTML payload (missing station markup)")
 
 
 # ---------------------------------------------------------------------------

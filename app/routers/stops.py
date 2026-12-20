@@ -396,10 +396,16 @@ async def get_arrivals(
         # ———————————————————————— primary: ntcapi ybs (has kapino + live bus location) ———————
         try:
             raw_items = await ntcapi_client.get_stop_arrivals(dcode, session)
-            raw_canonical = [normalizers.arrivals.from_ntcapi_ybs(r) for r in raw_items]
-            canonical = [
-                clean for c in raw_canonical if (clean := _sanitize_canonical_arrival(c)) is not None
-            ]
+            canonical: list[CanonicalArrival] = []
+            for r in raw_items:
+                try:
+                    c = normalizers.arrivals.from_ntcapi_ybs(r)
+                except Exception as norm_exc:  # noqa: BLE001
+                    logger.warning("Skipping malformed ntcapi arrival for stop %s: %s", dcode, norm_exc)
+                    continue
+                clean = _sanitize_canonical_arrival(c)
+                if clean is not None:
+                    canonical.append(clean)
             if raw_items and not canonical:
                 raise NtcApiError(f"All ntcapi arrival records for stop {dcode} were invalid/unencodable")
 
@@ -548,12 +554,17 @@ async def get_arrivals(
             except IettApiError as exc:
                 logger.warning("HTML arrivals fallback failed for %s: %s", dcode, exc)
                 raise HTTPException(502, detail="İETT durak varış servisine ulaşılamadı.") from exc
-            raw_html_arrivals = [
-                normalizers.arrivals.from_iett_html(a.model_dump()) for a in iett_arrivals
-            ]
+            raw_html_arrivals: list[CanonicalArrival] = []
+            for a in iett_arrivals:
+                try:
+                    raw_html_arrivals.append(normalizers.arrivals.from_iett_html(a.model_dump()))
+                except Exception as norm_exc:  # noqa: BLE001
+                    logger.warning("Skipping malformed HTML arrival for stop %s: %s", dcode, norm_exc)
             arrivals_data = [
                 clean for c in raw_html_arrivals if (clean := _sanitize_canonical_arrival(c)) is not None
             ]
+            if iett_arrivals and not arrivals_data:
+                raise HTTPException(502, detail="İETT durak varış servisi geçersiz veri döndürdü.")
 
         # ———————————————————————— via filter (applied after ntcapi fetch if needed) ——————————
         if via and arrivals_data:

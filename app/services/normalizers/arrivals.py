@@ -156,12 +156,48 @@ def _safe_int(value: Any) -> int | None:
 
 
 def _safe_bool(value: Any) -> bool | None:
-    """Convert 0/1 int flag to bool, or None if absent."""
+    """Convert finite 0/1 int/float/string flag to bool, or None if absent/invalid."""
+    import math
+
     if value is None:
         return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return bool(value) if -10_000_000 <= value <= 10_000_000 else None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        try:
+            iv = int(value)
+        except (ValueError, OverflowError):
+            return None
+        return bool(iv) if -10_000_000 <= iv <= 10_000_000 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if not s or len(s) > 32:
+            return None
+        sl = s.lower()
+        if sl in ("true", "yes"):
+            return True
+        if sl in ("false", "no"):
+            return False
+        try:
+            iv = int(s)
+            return bool(iv) if -10_000_000 <= iv <= 10_000_000 else None
+        except ValueError:
+            try:
+                f = float(s)
+                if not math.isfinite(f):
+                    return None
+                iv = int(f)
+                return bool(iv) if -10_000_000 <= iv <= 10_000_000 else None
+            except (ValueError, OverflowError):
+                return None
     try:
-        return bool(int(value))
-    except (TypeError, ValueError):
+        iv = int(value)
+        return bool(iv) if -10_000_000 <= iv <= 10_000_000 else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -172,6 +208,8 @@ def _parse_son_konum(value: Any) -> tuple[float | None, float | None]:
     historically as ``"lon,lat"`` and now also as ``"lon;lat"``.
     We return ``(lat, lon)`` in the conventional order.
     """
+    import math
+
     if not value:
         return None, None
     try:
@@ -186,8 +224,10 @@ def _parse_son_konum(value: Any) -> tuple[float | None, float | None]:
 
         lon = float(parts[0].strip())
         lat = float(parts[1].strip())
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            return None, None
         return lat, lon
-    except (IndexError, ValueError):
+    except (IndexError, ValueError, OverflowError):
         return None, None
 
 
@@ -198,5 +238,5 @@ def _normalize_kapino(raw: Any) -> str | None:
         return None
     m = re.match(r"^([A-Za-z]{1,2})(\d+)$", k)
     if m:
-        return f"{m.group(1)}-{m.group(2)}"
-    return k
+        return f"{m.group(1).upper()}-{m.group(2)}"
+    return k.upper()

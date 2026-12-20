@@ -103,9 +103,15 @@ class TrafficClient:
         # Optional proxy fallback reusing shared SoapRouteManager quotas & cooldowns
         proxy_urls = settings.effective_soap_proxy_urls
         if proxy_urls:
+            from app.services.soap_router import _detect_ambiguous_proxy_tokens
+
+            ambiguous_urls = _detect_ambiguous_proxy_tokens(proxy_urls)
+            valid_proxy_urls = [u for u in proxy_urls if u not in ambiguous_urls]
+            if ambiguous_urls and not valid_proxy_urls:
+                last_exc = ValueError("Invalid proxy configuration")
             router = soap_router_mod.soap_router
             excluded: set[str] = set()
-            max_attempts = min(_TRAFFIC_MAX_PROXY_ATTEMPTS, len(proxy_urls))
+            max_attempts = min(_TRAFFIC_MAX_PROXY_ATTEMPTS, len(valid_proxy_urls))
             for _ in range(max_attempts):
                 if time.monotonic() < _traffic_throttled_until:
                     raise IettApiError("Traffic API rate limit in effect")
@@ -114,7 +120,7 @@ class TrafficClient:
                     break
                 try:
                     ep, wait_sec = await router.acquire_proxy(
-                        proxy_urls,
+                        valid_proxy_urls,
                         excluded,
                         max_wait=max(0.0, remaining - 0.5),
                     )
@@ -122,14 +128,6 @@ class TrafficClient:
                     last_exc = quota_exc
                     break
                 excluded.add(ep.url)
-
-                from app.services.soap_router import _detect_ambiguous_proxy_tokens
-
-                ambiguous_urls = _detect_ambiguous_proxy_tokens(proxy_urls)
-                if ep.url in ambiguous_urls:
-                    ep.mark_failure()
-                    last_exc = ValueError("Invalid proxy configuration")
-                    continue
 
                 if wait_sec > 0:
                     await asyncio.sleep(wait_sec)

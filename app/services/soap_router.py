@@ -440,10 +440,20 @@ class SoapRouteManager:
 
         proxy_labels = {u: f"proxy#{idx + 1}" for idx, u in enumerate(proxy_urls)}
         ambiguous_urls = _detect_ambiguous_proxy_tokens(proxy_urls)
+        valid_proxy_urls = [u for u in proxy_urls if u not in ambiguous_urls]
+        if ambiguous_urls:
+            for bad_url in ambiguous_urls:
+                safe_proxy = proxy_labels.get(bad_url, "<redacted-proxy>")
+                logger.warning(
+                    "SOAP proxy %s rejected due to invalid/ambiguous configuration.",
+                    safe_proxy,
+                )
+            if not valid_proxy_urls:
+                last_proxy_exc = ValueError("Invalid proxy configuration")
 
-        while len(excluded_urls) < len(proxy_urls):
+        while len(excluded_urls) < len(valid_proxy_urls):
             try:
-                ep, wait_sec = await self._select_available_proxy(proxy_urls, excluded_urls)
+                ep, wait_sec = await self._select_available_proxy(valid_proxy_urls, excluded_urls)
             except Exception as select_exc:
                 from app.services.iett_client import IettApiError
 
@@ -456,17 +466,6 @@ class SoapRouteManager:
             # Use opaque gateway labels in logs so malformed/comma-split credentials in
             # SOAP_PROXY_URLS can never render as apparent hosts or ports.
             safe_proxy = proxy_labels.get(ep.url, "<redacted-proxy>")
-
-            # Reject ambiguous/malformed proxy entries BEFORE any aiohttp/trace dispatch
-            if ep.url in ambiguous_urls:
-                cooldown = ep.mark_failure()
-                last_proxy_exc = ValueError("Invalid proxy configuration")
-                logger.warning(
-                    "SOAP proxy %s rejected due to invalid/ambiguous configuration. Marked degraded for %.0fs.",
-                    safe_proxy,
-                    cooldown,
-                )
-                continue
 
             if wait_sec > 0:
                 logger.debug("Spacing requests for proxy %s by %.2fs", safe_proxy, wait_sec)
