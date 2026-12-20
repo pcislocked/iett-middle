@@ -1333,7 +1333,10 @@ class TestStopsExtra:
             patch("app.routers.stops.cache_get", AsyncMock(return_value=None), create=True),
             patch("app.routers.stops.cache_set", AsyncMock(), create=True),
             patch("app.routers.stops.get_session", return_value=MagicMock(), create=True),
-            patch("app.routers.stops.get_plates_by_kapinos_async", new=AsyncMock(side_effect=lambda ks: {k: "34 HO 1000" for k in ks})),
+            patch(
+                "app.routers.stops.get_plates_by_kapinos_async",
+                new=AsyncMock(side_effect=lambda ks: {k: "34 HO 1000" for k in ks}),
+            ),
         ):
             resp = client.get("/v1/stops/220602/arrivals")
         assert resp.status_code == 200
@@ -1372,7 +1375,10 @@ class TestStopsExtra:
             patch("app.routers.stops.cache_get", AsyncMock(return_value=None), create=True),
             patch("app.routers.stops.cache_set", AsyncMock(), create=True),
             patch("app.routers.stops.get_session", return_value=MagicMock(), create=True),
-            patch("app.routers.stops.get_plates_by_kapinos_async", new=AsyncMock(side_effect=lambda ks: {k: "34 HO 2400" for k in ks})),
+            patch(
+                "app.routers.stops.get_plates_by_kapinos_async",
+                new=AsyncMock(side_effect=lambda ks: {k: "34 HO 2400" for k in ks}),
+            ),
         ):
             resp = client.get("/v1/stops/114044/arrivals")
 

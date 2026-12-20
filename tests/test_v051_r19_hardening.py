@@ -23,7 +23,7 @@ import app.deps as deps
 from app.main import app
 from app.models.bus import BusPosition
 from app.services import arac_client, iett_scraper, stop_cache, vehicle_cache
-from app.services.cache import _store, cache_get_or_fetch
+from app.services.cache import _bg_tasks, _store, cache_get_or_fetch
 from app.services.iett_client import IettApiError
 
 
@@ -83,8 +83,16 @@ class TestRound19Hardening:
         assert vehicle_cache.get_vehicle("34AAA01") is None
         row_466 = vehicle_cache.get_vehicle("C-466")
         row_467 = vehicle_cache.get_vehicle("C-467")
-        assert row_466 is not None and row_466["plate"] is None and row_466["hash_value"] == "hash-C-466"
-        assert row_467 is not None and row_467["plate"] is None and row_467["hash_value"] == "hash-C-467"
+        assert (
+            row_466 is not None
+            and row_466["plate"] is None
+            and row_466["hash_value"] == "hash-C-466"
+        )
+        assert (
+            row_467 is not None
+            and row_467["plate"] is None
+            and row_467["hash_value"] == "hash-C-467"
+        )
 
         # Direct door-number lookups still succeed cleanly
         assert await client.get_vehicle_hash("C-466") == "hash-C-466"
@@ -372,6 +380,7 @@ class TestRound19Hardening:
             def get_encoding(self) -> str:
                 return "utf-8"
 
+        loop = asyncio.get_running_loop()
         parse_done = asyncio.Event()
         parse_invocations: list[tuple[str, bool]] = []
         orig_parse = iett_scraper._parse_official_announcements_html
@@ -385,7 +394,8 @@ class TestRound19Hardening:
                 parse_invocations.append((html, False))
                 raise
             finally:
-                parse_done.set()
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(parse_done.set)
 
         monkeypatch.setattr(iett_scraper, "_parse_official_announcements_html", _spy_parse)
 
@@ -396,6 +406,7 @@ class TestRound19Hardening:
         fake_session.post = MagicMock(side_effect=lambda *a, **kw: _Resp(body_box[0]))
 
         # 1. Background refresh triggered on stale hit reaches real parser, raises IettApiError, keeps stale cache
+        before_tasks = set(_bg_tasks)
         res1 = await cache_get_or_fetch(
             "announcements:official:0",
             3600,
@@ -405,9 +416,10 @@ class TestRound19Hardening:
             stale_ttl=86400,
         )
         assert res1 == stale_payload
-        await asyncio.wait_for(parse_done.wait(), timeout=2.0)
-        # Let background task finish its exception handler cleanly
-        await asyncio.sleep(0.02)
+        new_tasks = list(_bg_tasks - before_tasks)
+        assert new_tasks, "Expected background refresh task to be scheduled"
+        await asyncio.wait_for(asyncio.gather(*new_tasks), timeout=5.0)
+        assert parse_done.is_set()
         assert len(parse_invocations) == 1
         assert parse_invocations[0][1] is False
         assert _store["announcements:official:0"][0] == stale_payload
@@ -422,6 +434,7 @@ class TestRound19Hardening:
             b"</a>"
         )
         _store["announcements:official:0"] = (stale_payload, now - 10.0, now + 600.0, now - 20.0)
+        before_tasks = set(_bg_tasks)
         await cache_get_or_fetch(
             "announcements:official:0",
             3600,
@@ -430,8 +443,10 @@ class TestRound19Hardening:
             ),
             stale_ttl=86400,
         )
-        await asyncio.wait_for(parse_done.wait(), timeout=2.0)
-        await asyncio.sleep(0.02)
+        new_tasks = list(_bg_tasks - before_tasks)
+        assert new_tasks, "Expected second background refresh task to be scheduled"
+        await asyncio.wait_for(asyncio.gather(*new_tasks), timeout=5.0)
+        assert parse_done.is_set()
         assert len(parse_invocations) == 2
         assert parse_invocations[1][1] is True
         assert _store["announcements:official:0"][0]["items"][0]["id"] == "8002"
@@ -464,10 +479,16 @@ class TestRound19Hardening:
             )
 
         # Wrap all index sets so ANY linear iteration raises AssertionError immediately
-        monkeypatch.setattr(deps, "_targeted_clears_active", _NoIterSet(deps._targeted_clears_active))
+        monkeypatch.setattr(
+            deps, "_targeted_clears_active", _NoIterSet(deps._targeted_clears_active)
+        )
         monkeypatch.setattr(deps, "_door_clears_active", _NoIterSet(deps._door_clears_active))
-        monkeypatch.setattr(deps, "_wildcard_clears_active", _NoIterSet(deps._wildcard_clears_active))
-        deps._displace_other_by_plate["34HOT001"] = _NoIterSet(deps._displace_other_by_plate["34HOT001"])
+        monkeypatch.setattr(
+            deps, "_wildcard_clears_active", _NoIterSet(deps._wildcard_clears_active)
+        )
+        deps._displace_other_by_plate["34HOT001"] = _NoIterSet(
+            deps._displace_other_by_plate["34HOT001"]
+        )
         deps._door_not_plate_by_kapino["C777"] = _NoIterSet(deps._door_not_plate_by_kapino["C777"])
 
         # Negative and positive lookups must complete in O(1) with ZERO iterations

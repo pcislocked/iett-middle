@@ -104,14 +104,56 @@ class TestR14Hardening:
         """H1: Empty/malformed duplicate timestamps & 'N/A' confirmations preserve valid provenance."""
         for order in (
             [
-                {"KapiNo": "C-466", "Plaka": "34 DUP 01", "Enlem": "41.01", "Boylam": "29.01", "Saat": "10:05:00", "HatKodu": "500T"},
-                {"KapiNo": "C466", "Plaka": "34 DUP 01", "Enlem": "41.011", "Boylam": "29.011", "Saat": "", "HatKodu": "500T"},
-                {"KapiNo": "C-467", "Plaka": "34 DUP 01", "Enlem": "41.02", "Boylam": "29.02", "Saat": "10:04:00", "HatKodu": "15F"},
+                {
+                    "KapiNo": "C-466",
+                    "Plaka": "34 DUP 01",
+                    "Enlem": "41.01",
+                    "Boylam": "29.01",
+                    "Saat": "10:05:00",
+                    "HatKodu": "500T",
+                },
+                {
+                    "KapiNo": "C466",
+                    "Plaka": "34 DUP 01",
+                    "Enlem": "41.011",
+                    "Boylam": "29.011",
+                    "Saat": "",
+                    "HatKodu": "500T",
+                },
+                {
+                    "KapiNo": "C-467",
+                    "Plaka": "34 DUP 01",
+                    "Enlem": "41.02",
+                    "Boylam": "29.02",
+                    "Saat": "10:04:00",
+                    "HatKodu": "15F",
+                },
             ],
             [
-                {"KapiNo": "C466", "Plaka": "34 DUP 01", "Enlem": "41.011", "Boylam": "29.011", "Saat": "", "HatKodu": "500T"},
-                {"KapiNo": "C-466", "Plaka": "34 DUP 01", "Enlem": "41.01", "Boylam": "29.01", "Saat": "10:05:00", "HatKodu": "500T"},
-                {"KapiNo": "C-467", "Plaka": "34 DUP 01", "Enlem": "41.02", "Boylam": "29.02", "Saat": "10:04:00", "HatKodu": "15F"},
+                {
+                    "KapiNo": "C466",
+                    "Plaka": "34 DUP 01",
+                    "Enlem": "41.011",
+                    "Boylam": "29.011",
+                    "Saat": "",
+                    "HatKodu": "500T",
+                },
+                {
+                    "KapiNo": "C-466",
+                    "Plaka": "34 DUP 01",
+                    "Enlem": "41.01",
+                    "Boylam": "29.01",
+                    "Saat": "10:05:00",
+                    "HatKodu": "500T",
+                },
+                {
+                    "KapiNo": "C-467",
+                    "Plaka": "34 DUP 01",
+                    "Enlem": "41.02",
+                    "Boylam": "29.02",
+                    "Saat": "10:04:00",
+                    "HatKodu": "15F",
+                },
             ],
         ):
             deps.clear_fleet_store()
@@ -320,7 +362,11 @@ class TestR14Hardening:
             await deps.flush_plate_writes(timeout=3.0)
             assert vehicle_cache.get_vehicle("34QQQ01") is None
             row_q = vehicle_cache.get_vehicle("C-466")
-            assert row_q is not None and row_q["plate"] is None and row_q["hash_value"] == "hash-Q-keep"
+            assert (
+                row_q is not None
+                and row_q["plate"] is None
+                and row_q["hash_value"] == "hash-Q-keep"
+            )
             assert (vehicle_cache.get_vehicle("34PPP02") or {}).get("clean_kapino") == "C467"
             _assert_full_plate_invariants()
 
@@ -524,8 +570,7 @@ class TestR14Hardening:
         )
         # Pump 80 historical ARAC entries (2x cap) to trigger multiple capacity evictions
         arac_items = [
-            {"doorNumber": f"H-{i:04d}", "plate": f"34 HIS {1000 + i}"}
-            for i in range(80)
+            {"doorNumber": f"H-{i:04d}", "plate": f"34 HIS {1000 + i}"} for i in range(80)
         ]
         deps.record_arac_vehicles_batch(arac_items)
         await deps.flush_plate_writes(timeout=3.0)
@@ -581,9 +626,13 @@ class TestR14Hardening:
         _store["announcements:official:0"] = (stale_ann, now - 10.0, now + 3600.0, now - 100.0)
 
         # 1. table.line-table containing only an error message
-        bad_table_html = '<table class="line-table"><tbody><tr><td>503 Upstream Error</td></tr></tbody></table>'
+        bad_table_html = (
+            '<table class="line-table"><tbody><tr><td>503 Upstream Error</td></tr></tbody></table>'
+        )
         # 2. Error page hiding Turkish empty-state marker inside <script>
-        script_only_notes_html = '<html><script>var emptyMsg = "sefer bulunamadı";</script><body>503 Error</body></html>'
+        script_only_notes_html = (
+            '<html><script>var emptyMsg = "sefer bulunamadı";</script><body>503 Error</body></html>'
+        )
         from app.services import cache as cache_mod
 
         for bad_html in (bad_table_html, script_only_notes_html):
@@ -600,11 +649,13 @@ class TestR14Hardening:
         # Valid schedule table with times and zero footnotes IS still accepted cleanly
         valid_no_fn_table = (
             '<table class="line-table"><thead><tr><th class="routedetailstartend">KALKIS</th></tr></thead>'
-            '<tbody><tr><td>06:10</td><td>07:00</td><td>08:00</td></tr></tbody></table>'
+            "<tbody><tr><td>06:10</td><td>07:00</td><td>08:00</td></tr></tbody></table>"
         )
         ok_sess = MagicMock()
         ok_sess.post = MagicMock(side_effect=lambda *a, **kw: _FakeHtmlResponse(valid_no_fn_table))
-        assert await iett_scraper._fetch_official_footnotes("500T", ok_sess, raise_on_error=True) == {}
+        assert (
+            await iett_scraper._fetch_official_footnotes("500T", ok_sess, raise_on_error=True) == {}
+        )
 
         # 3. Announcements page 0 with totalItems=18 and zero usable rows + malformed row + script-only empty text
         for bad_ann_html in (
@@ -615,7 +666,9 @@ class TestR14Hardening:
             sess = MagicMock()
             sess.post = MagicMock(side_effect=lambda *a, h=bad_ann_html, **kw: _FakeHtmlResponse(h))
             with pytest.raises(IettApiError):
-                await iett_scraper.fetch_official_announcements(page=0, session=sess, raise_on_error=True)
+                await iett_scraper.fetch_official_announcements(
+                    page=0, session=sess, raise_on_error=True
+                )
             app.dependency_overrides[deps.get_session] = lambda s=sess: s
             try:
                 resp = TestClient(app).get("/v1/announcements/official?page=0")

@@ -336,9 +336,7 @@ class SoapRouteManager:
         max_wait: float | None = None,
     ) -> tuple[ProxyEndpoint, float]:
         """Atomically reserve an available proxy endpoint respecting shared gateway quotas."""
-        return await self._select_available_proxy(
-            candidate_urls, excluded_urls, max_wait=max_wait
-        )
+        return await self._select_available_proxy(candidate_urls, excluded_urls, max_wait=max_wait)
 
     def _check_throttle(self) -> None:
         if time.monotonic() < self._throttled_until:
@@ -478,7 +476,9 @@ class SoapRouteManager:
             self._check_throttle()
             # Recheck cooldown right before dispatch in case another request degraded this proxy during sleep.
             if not ep.is_available():
-                logger.debug("SOAP proxy %s entered cooldown during spacing wait; skipping.", safe_proxy)
+                logger.debug(
+                    "SOAP proxy %s entered cooldown during spacing wait; skipping.", safe_proxy
+                )
                 continue
 
             dispatch_gen = ep.failure_gen

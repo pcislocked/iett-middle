@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 def _monotonic() -> float:
     return time.monotonic()
 
+
 cache_hit_time: contextvars.ContextVar[Union[dict, float, None]] = contextvars.ContextVar(
     "cache_hit_time", default=None
 )
@@ -429,9 +430,7 @@ async def _coalesced_fetch(
             is_leader = True
 
     def _fallback_if_allowed(exc: Exception) -> tuple[bool, Any]:
-        if stored_entry is not None and (
-            allow_expired_fallback or _monotonic() < stored_entry[2]
-        ):
+        if stored_entry is not None and (allow_expired_fallback or _monotonic() < stored_entry[2]):
             value, fresh_exp, stale_exp, created_at = stored_entry
             logger.warning(
                 "%s for cache key '%s': %s. Serving cached fallback.",
@@ -517,9 +516,7 @@ async def _coalesced_fetch(
             ):
                 if attempt + 1 < max_attempts:
                     continue
-                raise StrictCacheExpiredError(
-                    f"Strict cache fetch crossed hard expiry for '{key}'"
-                )
+                raise StrictCacheExpiredError(f"Strict cache fetch crossed hard expiry for '{key}'")
 
             dep_fresh_expired = dep_bounds[0] is not None and dep_bounds[0] <= now_mono
             skip_flag = skip_from_exc or (not allow_expired_fallback and dep_fresh_expired)
@@ -739,9 +736,7 @@ async def _coalesced_strict_fetch(
             return (res.value, res.is_degraded)
         except asyncio.CancelledError:
             if should_retry_cancelled_future(fut):
-                return await _coalesced_strict_fetch(
-                    key, ttl, fetcher, effective_stale, jitter
-                )
+                return await _coalesced_strict_fetch(key, ttl, fetcher, effective_stale, jitter)
             raise
 
     dep_bounds: list[float | None] = [None, None]
@@ -763,9 +758,7 @@ async def _coalesced_strict_fetch(
             if dep_bounds[1] is not None and now_mono >= dep_bounds[1]:
                 if attempt + 1 < max_attempts:
                     continue
-                raise StrictCacheExpiredError(
-                    f"Strict cache fetch crossed hard expiry for '{key}'"
-                )
+                raise StrictCacheExpiredError(f"Strict cache fetch crossed hard expiry for '{key}'")
 
             created_at_val: float | None = None
             fresh_exp_val: float | None = dep_bounds[0]

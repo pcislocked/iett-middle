@@ -30,6 +30,10 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# Shared navigable door identifier grammar enforced by both detail routes and suggestions.
+_VALID_DOOR_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,39}$"
+_VALID_DOOR_ID_RE = re.compile(_VALID_DOOR_ID_PATTERN)
+
 # Store cookies for captcha flows (max 1000 items, TTL 10 minutes)
 _captcha_cookies = TTLCache[str, dict[str, str]](maxsize=1000, ttl=600)
 
@@ -294,8 +298,9 @@ async def suggest_arac_bus(
 ) -> list[dict[str, str]]:
     """Suggest vehicles by Kapı No or Plaka via ARAC API with persistent cache fallback."""
     from app.deps import (  # noqa: PLC0415
-        find_bus_in_fleet_async,
+        AracBatchResolution,
         get_historical_plate_revision,
+        get_in_memory_kapino_by_plate,
         get_in_memory_plate_by_kapino,
         get_plate_mapping_revision,
         is_plate_owner_valid_for_lookup,
@@ -307,55 +312,89 @@ async def suggest_arac_bus(
 
     clean_q = re.sub(r"[^A-Z0-9]", "", q.upper())
 
-    async def _validate_suggestion(
+    def _is_navigable_door(val: str) -> bool:
+        return bool(val and is_utf8_encodable(val) and _VALID_DOOR_ID_RE.fullmatch(val))
+
+    def _validate_suggestion_sync(
         door_val: str,
         plate_val: str,
         source: str,
+        *,
+        resolution: AracBatchResolution | None = None,
+        batched_plate_owners: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, str] | None:
-        clean_door = re.sub(r"[^A-Z0-9]", "", door_val.upper())
+        door_val = door_val.strip()
+        plate_val = plate_val.strip()
         clean_plate = re.sub(r"[^A-Z0-9]", "", plate_val.upper())
-        # Require a navigable doorNumber (AracQueryPage navigates to /arac/{doorNumber}).
-        # For plate-only upstream rows without doorNumber, resolve a uniquely known valid owner
-        # or drop the suggestion so unusable empty-door items are never returned.
+
+        if door_val and not _is_navigable_door(door_val):
+            return None
+
+        clean_door = re.sub(r"[^A-Z0-9]", "", door_val.upper()) if door_val else ""
+
+        # Resolve plate-only upstream rows against current RAM ownership or batched SQLite lookup
         if not clean_door:
             if not clean_plate:
                 return None
-            _, resolved_kap = await find_bus_in_fleet_async(clean_plate)
-            if isinstance(resolved_kap, str) and resolved_kap.strip():
-                resolved_ck = re.sub(r"[^A-Z0-9]", "", resolved_kap.upper())
-                if resolved_ck and is_plate_owner_valid_for_lookup(clean_plate, resolved_ck):
-                    door_val = resolved_kap.strip()
-                    clean_door = resolved_ck
-            if not clean_door:
-                veh = await run_tracked_vehicle_read(vehicle_cache.get_vehicle, clean_plate)
+            if resolution is not None and clean_plate in resolution.ambiguous_plates:
+                return None
+            ram_kap = get_in_memory_kapino_by_plate(clean_plate)
+            if ram_kap and _is_navigable_door(ram_kap):
+                cand_ck = re.sub(r"[^A-Z0-9]", "", ram_kap.upper())
+                if cand_ck and is_plate_owner_valid_for_lookup(clean_plate, cand_ck):
+                    door_val = ram_kap
+                    clean_door = cand_ck
+            if not clean_door and batched_plate_owners:
+                veh = batched_plate_owners.get(clean_plate)
                 if veh:
-                    cand_door = _as_str(veh.get("door_number")) or ""
+                    cand_door = (_as_str(veh.get("door_number")) or "").strip()
                     cand_ck = re.sub(r"[^A-Z0-9]", "", cand_door.upper())
                     if (
-                        cand_door
+                        _is_navigable_door(cand_door)
                         and cand_ck
-                        and is_utf8_encodable(cand_door)
                         and is_plate_owner_valid_for_lookup(clean_plate, cand_ck)
                     ):
                         door_val = cand_door
                         clean_door = cand_ck
             if not clean_door:
                 return None
-        if clean_door and clean_plate and not is_plate_owner_valid_for_lookup(clean_plate, clean_door):
+
+        # Reject/strip batch-level ambiguous plates and self-conflicting doors deterministically
+        # (independent of upstream response order).
+        plate_rejected_by_batch = False
+        if resolution is not None:
+            if clean_plate and clean_plate in resolution.ambiguous_plates:
+                plate_rejected_by_batch = True
+            if clean_door in resolution.self_conflicting_doors:
+                plate_rejected_by_batch = True
+
+        if plate_rejected_by_batch or (
+            clean_plate and not is_plate_owner_valid_for_lookup(clean_plate, clean_door)
+        ):
             cur_ram = get_in_memory_plate_by_kapino(clean_door)
             cur_ram_cp = (
                 re.sub(r"[^A-Z0-9]", "", cur_ram.upper())
                 if isinstance(cur_ram, str) and cur_ram.strip()
                 else ""
             )
-            if not (cur_ram and cur_ram_cp and is_plate_owner_valid_for_lookup(cur_ram_cp, clean_door)):
+            if not (
+                cur_ram
+                and cur_ram_cp
+                and (resolution is None or cur_ram_cp not in resolution.ambiguous_plates)
+                and is_plate_owner_valid_for_lookup(cur_ram_cp, clean_door)
+            ):
                 cur_ram = None
                 cur_ram_cp = ""
-            # Drop suggestions that only matched an invalid/stale plate; retain direct door
-            # matches with their current authoritative plate or blank plate.
-            if clean_q and clean_q not in clean_door and (not cur_ram_cp or clean_q not in cur_ram_cp):
+            # Drop suggestions that only matched an invalid, ambiguous, or contradictory plate;
+            # retain direct door matches with their current authoritative plate or blank plate.
+            if (
+                clean_q
+                and clean_q not in clean_door
+                and (not cur_ram_cp or clean_q not in cur_ram_cp)
+            ):
                 return None
             plate_val = cur_ram or ""
+
         return {
             "doorNumber": door_val,
             "plate": plate_val,
@@ -403,7 +442,10 @@ async def suggest_arac_bus(
                     plate_ok, plate_val = _clean_suggest_scalar(item.get("plate"))
                     if not door_ok or not plate_ok:
                         continue
-                    has_door_id = bool(re.sub(r"[^A-Z0-9]", "", door_val.upper()))
+                    # Enforce shared navigable door grammar on non-empty door identifiers
+                    if door_val and not _is_navigable_door(door_val):
+                        continue
+                    has_door_id = bool(door_val and re.sub(r"[^A-Z0-9]", "", door_val.upper()))
                     has_plate_id = bool(re.sub(r"[^A-Z0-9]", "", plate_val.upper()))
                     if not (has_door_id or has_plate_id):
                         continue
@@ -418,18 +460,56 @@ async def suggest_arac_bus(
                             }
                         )
                     raw_suggestions.append((norm_door, norm_plate))
+
+                resolution: AracBatchResolution | None = None
                 if valid_items_for_cache:
-                    record_arac_vehicles_batch(
+                    resolution = record_arac_vehicles_batch(
                         valid_items_for_cache,
                         expected_plate_rev=pre_plate_rev,
                         expected_hist_rev=pre_hist_rev,
                     )
                 if not items:
                     return []
+
+                # Resolve all plate-only upstream rows with AT MOST ONE batched SQLite lookup
+                # (isolating recoverable SQLite read errors so valid upstream items still succeed).
+                missing_plates: list[str] = []
+                for norm_door, norm_plate in raw_suggestions:
+                    if not norm_door and norm_plate:
+                        cp = re.sub(r"[^A-Z0-9]", "", norm_plate.upper())
+                        if (
+                            cp
+                            and (resolution is None or cp not in resolution.ambiguous_plates)
+                            and get_in_memory_kapino_by_plate(cp) is None
+                        ):
+                            missing_plates.append(cp)
+
+                batched_plate_owners: dict[str, dict[str, Any]] = {}
+                if missing_plates:
+                    try:
+                        batched_plate_owners = await run_tracked_vehicle_read(
+                            vehicle_cache.get_vehicles_by_clean_plates,
+                            missing_plates,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Batched SQLite plate lookup failed during /v1/arac/suggest: %s",
+                            exc,
+                        )
+                        batched_plate_owners = {}
+
+                # Final purely synchronous ownership validation & deduplication AFTER all awaits
+                # so no intervening fleet update can slip stale ownership into the response.
                 validated_upstream: list[dict[str, str]] = []
                 seen_doors: set[str] = set()
                 for norm_door, norm_plate in raw_suggestions:
-                    entry = await _validate_suggestion(norm_door, norm_plate, "arac")
+                    entry = _validate_suggestion_sync(
+                        norm_door,
+                        norm_plate,
+                        "arac",
+                        resolution=resolution,
+                        batched_plate_owners=batched_plate_owners,
+                    )
                     if entry is not None:
                         dk = re.sub(r"[^A-Z0-9]", "", entry["doorNumber"].upper())
                         if dk and dk not in seen_doors:
@@ -445,7 +525,11 @@ async def suggest_arac_bus(
 
     # Fallback to validated local persistent cache when upstream fails or every record in a
     # nonempty upstream response was rejected (malformed, stale, or unnavigable).
-    cached_hits = await run_tracked_vehicle_read(vehicle_cache.search_vehicles, q, 20)
+    try:
+        cached_hits = await run_tracked_vehicle_read(vehicle_cache.search_vehicles, q, 20)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("SQLite fallback search failed during /v1/arac/suggest: %s", exc)
+        return []
     safe_cached: list[dict[str, str]] = []
     seen_cached: set[str] = set()
     for c in cached_hits:
@@ -453,7 +537,7 @@ async def suggest_arac_bus(
         plate_val = _as_str(c.get("plate")) or ""
         if not is_utf8_encodable(door_val) or not is_utf8_encodable(plate_val):
             continue
-        entry = await _validate_suggestion(door_val, plate_val, "cache")
+        entry = _validate_suggestion_sync(door_val, plate_val, "cache")
         if entry is not None:
             dk = re.sub(r"[^A-Z0-9]", "", entry["doorNumber"].upper())
             if dk and dk not in seen_cached:
@@ -466,7 +550,7 @@ async def suggest_arac_bus(
 @limiter.limit("10/minute")
 async def get_arac_bus_auto_detail(
     request: Request,
-    kapino: str = Path(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,39}$"),
+    kapino: str = Path(..., pattern=_VALID_DOOR_ID_PATTERN),
 ) -> dict[str, Any]:
     """Automatically fetch vehicle profile + missions by auto-solving the captcha."""
     key = f"arac:autodetail:{kapino.upper()}"
@@ -551,7 +635,7 @@ async def get_arac_bus_auto_detail(
 @limiter.limit("30/minute")
 async def get_arac_bus_detail(
     request: Request,
-    kapino: str = Path(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,39}$"),
+    kapino: str = Path(..., pattern=_VALID_DOOR_ID_PATTERN),
     x_arac_session_key: str | None = Header(default=None, alias="X-Arac-Session-Key"),
 ) -> dict[str, Any]:
     """Get vehicle profile + missions in a single call.
@@ -626,7 +710,7 @@ async def get_arac_bus_detail(
 @limiter.limit("60/minute")
 async def get_arac_bus(
     request: Request,
-    kapino: str = Path(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,39}$"),
+    kapino: str = Path(..., pattern=_VALID_DOOR_ID_PATTERN),
     x_arac_session_key: str | None = None,
 ) -> BusPosition:
     """Deprecated stub. Use /v1/arac/fleet/{kapino}/detail instead."""

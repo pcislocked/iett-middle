@@ -229,7 +229,9 @@ class TestV051R15Hardening:
 
         assert vehicle_cache.get_vehicle("34OLD99") is None
         row_a2 = vehicle_cache.get_vehicle("C-466")
-        assert row_a2 is not None and row_a2["plate"] is None and row_a2["hash_value"] == "hash-A-pend"
+        assert (
+            row_a2 is not None and row_a2["plate"] is None and row_a2["hash_value"] == "hash-A-pend"
+        )
         assert (vehicle_cache.get_vehicle("34NEW01") or {}).get("clean_kapino") == "C467"
         _assert_plate_invariants()
 
@@ -499,9 +501,7 @@ class TestV051R15Hardening:
         assert deps.record_plate_mapping("C-466", "34 ALT 03", observation_ts="10:03:00") is None
         # 2. Direct timestamp-less concurrent request started before displacement
         assert (
-            deps.record_plate_mapping(
-                "C-466", "34 ALT 03", expected_plate_rev=rev_before_disp
-            )
+            deps.record_plate_mapping("C-466", "34 ALT 03", expected_plate_rev=rev_before_disp)
             is None
         )
         # 3. Partial & full updates with older R @10:03
@@ -565,7 +565,10 @@ class TestV051R15Hardening:
         assert deps.record_plate_mapping("C-466", "34 PRV 00", observation_ts="10:02:00") is None
         assert deps.record_plate_mapping("C-466", "34 OTH 02", observation_ts="10:02:00") is None
         # Genuinely newer A -> R @10:06 IS accepted
-        assert deps.record_plate_mapping("C-466", "34 OTH 06", observation_ts="10:06:00") == "34 OTH 06"
+        assert (
+            deps.record_plate_mapping("C-466", "34 OTH 06", observation_ts="10:06:00")
+            == "34 OTH 06"
+        )
         await deps.flush_plate_writes(timeout=3.0)
         _assert_plate_invariants()
 
@@ -669,7 +672,12 @@ class TestV051R15Hardening:
         """M3: Malformed schedule cells, date-only announcements, and error text inside line-list fail strictly."""
         now = time.monotonic()
         stale_notes = {"KÖPRÜBAŞI KALKIŞ": {"H": {"06:10": "-1"}}}
-        cache_mod._store["official_notes:500T"] = (stale_notes, now - 10.0, now + 3600.0, now - 100.0)
+        cache_mod._store["official_notes:500T"] = (
+            stale_notes,
+            now - 10.0,
+            now + 3600.0,
+            now - 100.0,
+        )
 
         # 1. Invalid schedule cells (99:99 and "Service unavailable since 10:11") fail strictly & keep stale
         for bad_cell in ("99:99", "Service unavailable since 10:11", "24:00", "10:65"):
@@ -727,7 +735,12 @@ class TestV051R15Hardening:
             )
             == []
         )
-        assert parse_stop_arrivals_html('<div class="line-list">Yaklaşan araç bulunamadı</div>', strict=True) == []
+        assert (
+            parse_stop_arrivals_html(
+                '<div class="line-list">Yaklaşan araç bulunamadı</div>', strict=True
+            )
+            == []
+        )
         assert parse_routes_from_html('<div class="line-list"></div>', strict=True) == set()
 
         # Verify /v1/stops/{dcode}/arrivals and /announcements return 502 (not cached 200 []) on container error HTML

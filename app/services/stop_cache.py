@@ -213,7 +213,15 @@ def get_db_connection() -> sqlite3.Connection:
 
 def close_connection(*, disallow_reopen: bool = False) -> None:
     """Close and release all active SQLite connections across worker threads."""
-    global _primary_conn, _initialized, _is_memory, _active_path, _storage_kind, _is_fallback, _conn_gen, _closed
+    global \
+        _primary_conn, \
+        _initialized, \
+        _is_memory, \
+        _active_path, \
+        _storage_kind, \
+        _is_fallback, \
+        _conn_gen, \
+        _closed
     with _init_lock:
         _closed = disallow_reopen
         _conn_gen += 1
@@ -297,9 +305,7 @@ def get_cache_info() -> dict[str, Any]:
                         "count": 0,
                     }
                 with _write_lock:
-                    row = primary_conn.execute(
-                        "SELECT COUNT(*) AS cnt FROM stop_cache;"
-                    ).fetchone()
+                    row = primary_conn.execute("SELECT COUNT(*) AS cnt FROM stop_cache;").fetchone()
                 count = int(row["cnt"]) if row else 0
                 return {
                     "backend": "memory",
@@ -479,9 +485,9 @@ def upsert_stop(
         )
 
 
-def upsert_stops_batch(items: list[dict[str, Any]]) -> None:
+def upsert_stops_batch(items: list[dict[str, Any]]) -> bool:
     if not items:
-        return
+        return True
 
     now = time.time()
     rows = []
@@ -532,14 +538,16 @@ def upsert_stops_batch(items: list[dict[str, Any]]) -> None:
         )
 
     if not rows:
-        return
+        return True
 
     try:
         conn = get_db_connection()
         with _write_lock, conn:
             conn.executemany(_UPSERT_SQL, rows)
+        return True
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to upsert stop cache batch: %s", exc)
+        return False
 
 
 def get_stop(stop_code: str) -> dict[str, Any] | None:

@@ -350,9 +350,7 @@ class TestR17Hardening:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """MEDIUM 1: Arrival memo from SQLite must not resurrect a plate cleared during sibling lookup."""
-        vehicle_cache.upsert_vehicles_batch(
-            [{"door_number": "C-466", "plate": "34 MEM 01"}]
-        )
+        vehicle_cache.upsert_vehicles_batch([{"door_number": "C-466", "plate": "34 MEM 01"}])
         deps.clear_fleet_store()
         deps.reopen_plate_writes()
         _store.clear()
@@ -407,12 +405,16 @@ class TestR17Hardening:
         monkeypatch.setattr(ntcapi_client, "get_bus_location", _sibling_bus_loc)
 
         # First call (populates cache)
-        arrivals_1 = await stops_router.get_arrivals(_make_request(), "301341", via=None, force=False)
+        arrivals_1 = await stops_router.get_arrivals(
+            _make_request(), "301341", via=None, force=False
+        )
         a_466_1 = next(a for a in arrivals_1 if a.kapino == "C-466")
         assert a_466_1.plate is None
 
         # Second call (served from cache) must ALSO keep plate None without re-fetching upstream
-        arrivals_2 = await stops_router.get_arrivals(_make_request(), "301341", via=None, force=False)
+        arrivals_2 = await stops_router.get_arrivals(
+            _make_request(), "301341", via=None, force=False
+        )
         a_466_2 = next(a for a in arrivals_2 if a.kapino == "C-466")
         assert a_466_2.plate is None
         assert get_stop_arrivals_mock.await_count == 1
@@ -531,10 +533,7 @@ class TestR17Hardening:
         )
         assert await deps.get_plates_by_kapinos_async(["C-466"]) == {"C-466": "34 EXP 01"}
         assert await deps.get_plate_by_kapino_async("C-466") == "34 EXP 01"
-        assert (
-            deps.record_plate_mapping("C-466", "34 EXP 01", is_historical=True)
-            == "34 EXP 01"
-        )
+        assert deps.record_plate_mapping("C-466", "34 EXP 01", is_historical=True) == "34 EXP 01"
 
     def test_strict_html_error_markers_and_announcement_url_validation(self) -> None:
         """MEDIUM 4: Reject error+empty marker combos and malformed announcement hrefs."""

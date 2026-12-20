@@ -21,6 +21,7 @@ class PlateClearOp(NamedTuple):
     kapino: str = ""
     plate: str = ""
 
+
 logger = logging.getLogger(__name__)
 
 DB_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "vehicles.db"
@@ -203,7 +204,15 @@ def get_db_connection() -> sqlite3.Connection:
 
 def close_connection(*, disallow_reopen: bool = False) -> None:
     """Close and release all active SQLite connections across worker threads."""
-    global _primary_conn, _initialized, _is_memory, _active_path, _storage_kind, _is_fallback, _conn_gen, _closed
+    global \
+        _primary_conn, \
+        _initialized, \
+        _is_memory, \
+        _active_path, \
+        _storage_kind, \
+        _is_fallback, \
+        _conn_gen, \
+        _closed
     with _init_lock:
         _closed = disallow_reopen
         _conn_gen += 1
@@ -439,7 +448,9 @@ def upsert_vehicles_batch(
     now = time.time()
     # Coalesce multiple entries for the same vehicle within one batch while tracking
     # explicit plate assignment order independently from hash-only updates.
-    by_kapino: dict[str, tuple[str, str, str | None, str | None, str | None, float | None, float]] = {}
+    by_kapino: dict[
+        str, tuple[str, str, str | None, str | None, str | None, float | None, float]
+    ] = {}
     plate_seq_by_kapino: dict[str, int] = {}
     for seq_idx, item in enumerate(items):
         door = item.get("doorNumber") or item.get("door_number") or item.get("kapino")
@@ -742,6 +753,41 @@ def get_vehicles_by_clean_kapinos(clean_kapinos: list[str]) -> dict[str, dict[st
                         d["plate"] = None
                         d["clean_plate"] = None
         return out
+
+    if _is_memory:
+        with _write_lock:
+            return _query_batch()
+    return _query_batch()
+
+
+def get_vehicles_by_clean_plates(clean_plates: list[str]) -> dict[str, dict[str, Any]]:
+    """Fetch unambiguous vehicle rows by normalized clean_plate in a single batched SQLite lookup.
+
+    Plates owned by more than one row in SQLite (legacy duplicate aliases) are excluded.
+    """
+    cleaned = list(dict.fromkeys(_clean_str(p) for p in clean_plates if _clean_str(p)))
+    if not cleaned:
+        return {}
+
+    conn = get_db_connection()
+
+    def _query_batch() -> dict[str, dict[str, Any]]:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for i in range(0, len(cleaned), 500):
+            chunk = cleaned[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = (
+                "SELECT clean_kapino, door_number, plate, clean_plate, hash_value, "
+                "hash_updated_at, updated_at "
+                f"FROM vehicle_cache WHERE clean_plate IN ({placeholders});"
+            )
+            rows = conn.execute(sql, chunk).fetchall()
+            for row in rows:
+                d = dict(row)
+                cp = d.get("clean_plate")
+                if isinstance(cp, str) and cp:
+                    grouped.setdefault(cp, []).append(d)
+        return {cp: items[0] for cp, items in grouped.items() if len(items) == 1}
 
     if _is_memory:
         with _write_lock:

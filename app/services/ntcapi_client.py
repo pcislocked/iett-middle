@@ -90,9 +90,7 @@ async def _ensure_token(session: aiohttp.ClientSession) -> str:
                 access_token = data.get("access_token")
                 if not isinstance(access_token, str) or not access_token:
                     keys_summary = sorted(str(k)[:32] for k in data.keys())[:10]
-                    raise NtcApiError(
-                        f"Token response missing access_token (keys={keys_summary})"
-                    )
+                    raise NtcApiError(f"Token response missing access_token (keys={keys_summary})")
 
                 raw_expires_in = data.get("expires_in")
                 raw_expire_date = data.get("expire_date")
@@ -465,7 +463,9 @@ async def get_route_stops(
             dcode = str(raw_dcode)
         elif isinstance(raw_dcode, str):
             if not is_utf8_encodable(raw_dcode):
-                raise NtcApiError(f"ntcapi mainGetRoute returned invalid UTF-8 stop code for {hat_kodu}")
+                raise NtcApiError(
+                    f"ntcapi mainGetRoute returned invalid UTF-8 stop code for {hat_kodu}"
+                )
             dcode = raw_dcode.strip()
         else:
             continue
@@ -477,17 +477,23 @@ async def get_route_stops(
             rc = f"{hat_kodu}_{direction}_D0"
         elif isinstance(raw_rc, str):
             if not is_utf8_encodable(raw_rc):
-                raise NtcApiError(f"ntcapi mainGetRoute returned invalid UTF-8 route code for {hat_kodu}")
+                raise NtcApiError(
+                    f"ntcapi mainGetRoute returned invalid UTF-8 route code for {hat_kodu}"
+                )
             rc = raw_rc.strip() or f"{hat_kodu}_{direction}_D0"
         else:
-            raise NtcApiError(f"ntcapi mainGetRoute returned invalid route code type for {hat_kodu}")
+            raise NtcApiError(
+                f"ntcapi mainGetRoute returned invalid route code type for {hat_kodu}"
+            )
 
         raw_name = item.get("DURAK_ADI")
         if raw_name is None:
             stop_name = ""
         elif isinstance(raw_name, str):
             if not is_utf8_encodable(raw_name):
-                raise NtcApiError(f"ntcapi mainGetRoute returned invalid UTF-8 stop name for {hat_kodu}")
+                raise NtcApiError(
+                    f"ntcapi mainGetRoute returned invalid UTF-8 stop name for {hat_kodu}"
+                )
             stop_name = raw_name
         else:
             raise NtcApiError(f"ntcapi mainGetRoute returned invalid stop name type for {hat_kodu}")
@@ -497,7 +503,9 @@ async def get_route_stops(
             district: str | None = None
         elif isinstance(raw_district, str):
             if not is_utf8_encodable(raw_district):
-                raise NtcApiError(f"ntcapi mainGetRoute returned invalid UTF-8 district for {hat_kodu}")
+                raise NtcApiError(
+                    f"ntcapi mainGetRoute returned invalid UTF-8 district for {hat_kodu}"
+                )
             district = raw_district
         else:
             raise NtcApiError(f"ntcapi mainGetRoute returned invalid district type for {hat_kodu}")
@@ -505,9 +513,7 @@ async def get_route_stops(
         raw_seq = item.get("GUZERGAH_SEGMENT_SIRA")
         seq = _parse_strict_sequence(raw_seq)
         if seq is None:
-            raise NtcApiError(
-                f"ntcapi mainGetRoute returned invalid stop sequence for {hat_kodu}"
-            )
+            raise NtcApiError(f"ntcapi mainGetRoute returned invalid stop sequence for {hat_kodu}")
 
         geoloc = item.get("DURAK_GEOLOC")
         if isinstance(geoloc, dict):

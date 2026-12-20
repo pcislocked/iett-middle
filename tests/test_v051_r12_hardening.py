@@ -259,15 +259,28 @@ class TestV051R12Hardening:
                 )
                 for i in range(2000)
             ]
-            t0 = time.perf_counter()
-            deps.update_fleet(live_buses, is_full_snapshot=True)
-            elapsed = time.perf_counter() - t0
 
-            # O(N) path completes well under 0.5s (quadratic path took >2.5s)
-            assert elapsed < 1.0, f"Full fleet update took too long: {elapsed:.3f}s"
+            # Wrap _historical_plate_owners in a dict that forbids full-table iteration so
+            # we deterministically enforce O(1) per-plate lookup (not O(N * H) quadratic scans),
+            # independent of CPU load or coverage instrumentation overhead.
+            class _NoFullScanDict(dict):
+                def items(self):  # type: ignore[override]
+                    raise AssertionError(
+                        "Quadratic full scan of _historical_plate_owners forbidden"
+                    )
+
+                def __iter__(self):  # type: ignore[override]
+                    raise AssertionError(
+                        "Quadratic iteration over _historical_plate_owners forbidden"
+                    )
+
+            deps._historical_plate_owners = _NoFullScanDict(deps._historical_plate_owners)
+            deps.update_fleet(live_buses, is_full_snapshot=True)
+
             assert deps._live_plate_owner["34HS1000"] == "L0000"
             assert "34HS1000" not in deps._historical_plate_owners
         finally:
+            deps._historical_plate_owners = {}
             deps.reopen_plate_writes()
             deps.clear_fleet_store()
 
@@ -407,8 +420,12 @@ class TestV051R12Hardening:
     ) -> None:
         """M2: Equal timestamps return exact 0.0 for fractional elapsed times; frozen hourly polls recover."""
         # Part A: Fractional elapsed times on equal timestamps produce exact 0.0 (zero float drift)
-        assert deps._observation_time_diff_seconds("10:00:00", "10:00:00", elapsed_seconds=0.1) == 0.0
-        assert deps._observation_time_diff_seconds("10:00:00", "10:00:00", elapsed_seconds=0.3) == 0.0
+        assert (
+            deps._observation_time_diff_seconds("10:00:00", "10:00:00", elapsed_seconds=0.1) == 0.0
+        )
+        assert (
+            deps._observation_time_diff_seconds("10:00:00", "10:00:00", elapsed_seconds=0.3) == 0.0
+        )
         assert not deps._is_strictly_newer_observation("10:00:00", "10:00:00", elapsed_seconds=0.1)
         assert not deps._is_strictly_older_observation("10:00:00", "10:00:00", elapsed_seconds=0.3)
 
@@ -696,7 +713,9 @@ class TestV051R12Hardening:
         assert r2.json() == [{"doorNumber": "C-999", "plate": "34 FALL 99", "source": "cache"}]
 
         # 3. Escaped lone surrogate in returned plate -> rejected cleanly -> SQLite fallback 200
-        surrogate_json = b'{"isSuccess":true,"data":[{"doorNumber":"C-999","plate":"34 AB\\ud800"}]}'
+        surrogate_json = (
+            b'{"isSuccess":true,"data":[{"doorNumber":"C-999","plate":"34 AB\\ud800"}]}'
+        )
         fake_session.post = MagicMock(
             return_value=_FakeBinaryResponse(surrogate_json, content_type="application/json")
         )

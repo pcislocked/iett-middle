@@ -141,7 +141,10 @@ class TestRound18Hardening:
                 is_full_snapshot=True,
             )
             await deps.flush_plate_writes(timeout=3.0)
-            assert deps.PlateClearOp("door_not_plate", "C466", "34NEW02") in deps._deferred_plate_clears
+            assert (
+                deps.PlateClearOp("door_not_plate", "C466", "34NEW02")
+                in deps._deferred_plate_clears
+            )
             _assert_clear_index_invariants()
 
             # Restore SQLite and shut down WITHOUT another observation
@@ -455,9 +458,7 @@ class TestRound18Hardening:
 
         r_door_up = client.get("/v1/arac/suggest?q=C-466")
         assert r_door_up.status_code == 200
-        assert r_door_up.json() == [
-            {"doorNumber": "C-466", "plate": "34 NEW 02", "source": "arac"}
-        ]
+        assert r_door_up.json() == [{"doorNumber": "C-466", "plate": "34 NEW 02", "source": "arac"}]
 
         # 3. Invalidated vehicle (no authoritative plate): door match keeps blank plate, plate search drops it
         deps.update_fleet(
@@ -517,8 +518,13 @@ class TestRound18Hardening:
 
         # Malformed percent escapes outside final item ID are rejected too
         assert iett_scraper._validate_announcement_href("/tr/Announcement%ZZ/12345") == ("", "")
-        assert iett_scraper._validate_announcement_href("/tr/Announcement/12345?next=%2") == ("", "")
-        good_url, good_id = iett_scraper._validate_announcement_href("/tr/Announcement%20List/12345?a=%20")
+        assert iett_scraper._validate_announcement_href("/tr/Announcement/12345?next=%2") == (
+            "",
+            "",
+        )
+        good_url, good_id = iett_scraper._validate_announcement_href(
+            "/tr/Announcement%20List/12345?a=%20"
+        )
         assert good_url == "https://iett.istanbul/tr/Announcement%20List/12345?a=%20"
         assert good_id == "12345"
 
@@ -563,6 +569,7 @@ class TestRound18Hardening:
 
         parse_calls: list[str] = []
         orig_parse = iett_scraper._parse_official_announcements_html
+        loop = asyncio.get_running_loop()
         parse_done = asyncio.Event()
 
         def _spy_parse(html: str, page: int, *, strict: bool = False) -> dict[str, Any]:
@@ -570,13 +577,13 @@ class TestRound18Hardening:
             try:
                 return orig_parse(html, page, strict=strict)
             finally:
-                parse_done.set()
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(parse_done.set)
 
         monkeypatch.setattr(iett_scraper, "_parse_official_announcements_html", _spy_parse)
 
         error_html = (
-            b'<input id="totalItems" value="0">'
-            b"<div>503 Service Unavailable Duyuru bulunamadi</div>"
+            b'<input id="totalItems" value="0"><div>503 Service Unavailable Duyuru bulunamadi</div>'
         )
         valid_html = (
             b'<input id="totalItems" value="1">'

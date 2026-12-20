@@ -454,7 +454,9 @@ class TestV051R16Hardening:
         deps._queue_plate_clear("C466", "34SHD01")
         with caplog.at_level(logging.WARNING, logger="app.deps"):
             await deps.shutdown_plate_writes(timeout=0.12)
-        assert any("unresolved SQLite plate displacement clear" in rec.message for rec in caplog.records)
+        assert any(
+            "unresolved SQLite plate displacement clear" in rec.message for rec in caplog.records
+        )
 
     @pytest.mark.asyncio
     async def test_arac_sqlite_alias_revalidates_live_door_ownership(
@@ -495,7 +497,11 @@ class TestV051R16Hardening:
                 return_value={
                     "isSuccess": True,
                     "data": [
-                        {"doorNumber": "C-466", "plate": "34 OLD 11", "value": "hash-A-stale-wrong"},
+                        {
+                            "doorNumber": "C-466",
+                            "plate": "34 OLD 11",
+                            "value": "hash-A-stale-wrong",
+                        },
                     ],
                 }
             ),
@@ -536,7 +542,9 @@ class TestV051R16Hardening:
                 "500T",
                 strict=True,
             )
-        assert parse_route_stops_html('<div class="line-pass-list"></div>', "500T", strict=True) == []
+        assert (
+            parse_route_stops_html('<div class="line-pass-list"></div>', "500T", strict=True) == []
+        )
 
         # Verify route announcements endpoint does not cache false-empty on route-stop container error HTML
         monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())

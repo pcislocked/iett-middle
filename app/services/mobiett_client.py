@@ -217,5 +217,7 @@ class MobiettClient:
             try:
                 validated.append(validate_mobiett_announcement_item(item))
             except SoapPayloadError as exc:
-                raise IettApiError(f"Malformed Mobiett announcement entry for {key}: {exc}") from exc
+                raise IettApiError(
+                    f"Malformed Mobiett announcement entry for {key}: {exc}"
+                ) from exc
         return validated

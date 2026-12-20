@@ -308,9 +308,7 @@ def test_route_reconciliation_uses_normalized_identity() -> None:
                 last_seen="10:00:04",
             ),
         ]
-        reconciled = deps.reconcile_partial_fleet_buses(
-            dup_buses, gen_before, route_code="500T"
-        )
+        reconciled = deps.reconcile_partial_fleet_buses(dup_buses, gen_before, route_code="500T")
         assert len(reconciled) == 1
         assert reconciled[0].kapino == "C-466"
 
@@ -361,7 +359,7 @@ async def test_pending_stop_writes_merge_non_null_fields(tmp_path) -> None:
     real_upsert = stop_cache.upsert_stops_batch
     call_count = 0
 
-    def gated_upsert(stops: list[dict]) -> int:
+    def gated_upsert(stops: list[dict]) -> bool:
         nonlocal call_count
         call_count += 1
         if call_count == 1:
@@ -497,7 +495,9 @@ def test_unusable_arrivals_trigger_fallback_and_reject_error_html() -> None:
         ),
         patch(
             "app.services.iett_client.IettClient._get_text",
-            new=AsyncMock(return_value="<html><body><h1>503 Service Unavailable</h1></body></html>"),
+            new=AsyncMock(
+                return_value="<html><body><h1>503 Service Unavailable</h1></body></html>"
+            ),
         ),
     ):
         client = TestClient(app)
@@ -547,6 +547,7 @@ async def test_rejected_proxy_fragments_do_not_consume_traffic_retry_slots() -> 
     ):
         async with aiohttp.ClientSession() as session:
             with aioresponses() as m:
+
                 def _handler(url, **kwargs):
                     px = kwargs.get("proxy")
                     used_proxies.append(str(px) if px is not None else None)

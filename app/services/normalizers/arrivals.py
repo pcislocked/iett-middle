@@ -71,7 +71,9 @@ def from_ntcapi_ybs(item: dict[str, Any]) -> CanonicalArrival:
     lat, lon = _parse_son_konum(item.get("son_konum"))
     return CanonicalArrival(
         route_code=_safe_text(item.get("hatkodu")),
-        destination=clean_destination(_safe_text(item.get("hattip")) or _safe_text(item.get("hatadi"))),
+        destination=clean_destination(
+            _safe_text(item.get("hattip")) or _safe_text(item.get("hatadi"))
+        ),
         eta_minutes=_safe_int(item.get("dakika")),
         eta_raw=_safe_text(item.get("saat")),
         kapino=_normalize_kapino(item.get("kapino")),

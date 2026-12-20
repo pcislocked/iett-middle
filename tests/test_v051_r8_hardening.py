@@ -202,7 +202,7 @@ class TestAstraRound8Hardening:
             # SOAP payload with only KapiNo="---" must parse to zero valid buses
             xml_punct = (
                 '<GetFiloAracKonum_jsonResponse xmlns="http://tempuri.org/">'
-                '<GetFiloAracKonum_jsonResult>'
+                "<GetFiloAracKonum_jsonResult>"
                 '[{"KapiNo":"---","Enlem":"41.05","Boylam":"29.05","Saat":"10:01:00","Plaka":true}]'
                 "</GetFiloAracKonum_jsonResult>"
                 "</GetFiloAracKonum_jsonResponse>"
@@ -228,7 +228,7 @@ class TestAstraRound8Hardening:
             # Plaka=true must never become literal "TRUE"; case variants C-466 and c-466 deduplicate
             xml_bool_plate = (
                 '<GetFiloAracKonum_jsonResponse xmlns="http://tempuri.org/">'
-                '<GetFiloAracKonum_jsonResult>'
+                "<GetFiloAracKonum_jsonResult>"
                 '[{"KapiNo":"c-466","Enlem":"41.06","Boylam":"29.06","Saat":"10:02:00","Plaka":true}]'
                 "</GetFiloAracKonum_jsonResult>"
                 "</GetFiloAracKonum_jsonResponse>"
@@ -431,7 +431,9 @@ class TestAstraRound8Hardening:
         """M4: status=503.0 returns uncached 502 while control status=200 returns 200 [] with valid SOAP session."""
         monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
         monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
-        monkeypatch.setattr("app.routers.stops.get_routes_at_stop", AsyncMock(return_value=["500T"]))
+        monkeypatch.setattr(
+            "app.routers.stops.get_routes_at_stop", AsyncMock(return_value=["500T"])
+        )
         soap_mock = AsyncMock(return_value=[])
         monkeypatch.setattr(IettClient, "get_announcements", soap_mock)
 

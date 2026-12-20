@@ -68,7 +68,9 @@ _ERROR_VALUE_KEYS = frozenset(
     }
 )
 _ERROR_CODE_KEYS = frozenset({"errorcode", "error_code"})
-_STATUS_KEYS = frozenset({"status", "state", "result", "statuscode", "status_code", "httpstatus", "http_status"})
+_STATUS_KEYS = frozenset(
+    {"status", "state", "result", "statuscode", "status_code", "httpstatus", "http_status"}
+)
 _STATUS_ERROR_VALUES = frozenset({"error", "fail", "failed", "failure"})
 _SUCCESS_BOOL_KEYS = frozenset({"success", "issuccess", "is_success", "ok"})
 _MOBIETT_ANN_FIELDS = ("HAT", "BILGI", "GUNCELLEME_SAATI")
@@ -340,9 +342,7 @@ def parse_route_fleet_xml(xml_text: str) -> list[BusPosition]:
                 direction=r.get("yon") if isinstance(r.get("yon"), str) else None,
                 direction_letter=direction_letter,
                 nearest_stop=(
-                    r.get("yakinDurakKodu")
-                    if isinstance(r.get("yakinDurakKodu"), str)
-                    else None
+                    r.get("yakinDurakKodu") if isinstance(r.get("yakinDurakKodu"), str) else None
                 ),
             )
             if is_valid_bus_position(bus):
@@ -545,7 +545,9 @@ def parse_routes_from_html(html: str, *, strict: bool = False) -> set[str]:
     if soup.select_one("div.line-list") is not None:
         if _is_legitimate_empty_station_html(soup, allow_station_header=False):
             return set()
-        raise SoapPayloadError("Non-empty error or unrecognized content inside GetRouteByStation HTML")
+        raise SoapPayloadError(
+            "Non-empty error or unrecognized content inside GetRouteByStation HTML"
+        )
 
     # Any non-empty unrecognized markup (e.g., HTTP 200 service-unavailable / WAF / HTML error shell)
     raise SoapPayloadError("Unrecognized GetRouteByStation HTML payload (missing line-list markup)")
@@ -791,7 +793,9 @@ def parse_route_stops_html(
         raise SoapPayloadError(
             "Non-empty error or unrecognized content inside GetStationForRoute HTML"
         )
-    raise SoapPayloadError("Unrecognized GetStationForRoute HTML payload (missing route stop markup)")
+    raise SoapPayloadError(
+        "Unrecognized GetStationForRoute HTML payload (missing route stop markup)"
+    )
 
 
 # ---------------------------------------------------------------------------

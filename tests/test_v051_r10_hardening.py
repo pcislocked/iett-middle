@@ -60,9 +60,7 @@ async def test_live_poll_supersedes_concurrent_sqlite_fallback(tmp_path) -> None
             patch("app.services.iett_client.IettClient", return_value=mock_client),
         ):
             # Seed SQLite with historical plate 34 OLD 01
-            vehicle_cache.upsert_vehicles_batch(
-                [{"door_number": "C-466", "plate": "34 OLD 01"}]
-            )
+            vehicle_cache.upsert_vehicles_batch([{"door_number": "C-466", "plate": "34 OLD 01"}])
 
             # 1. Start full poll (captures plate_rev_before=0)
             poll_task = asyncio.create_task(refresh_fleet_once())
@@ -451,7 +449,9 @@ async def test_invalid_wire_encoding_and_false_success_are_uncached() -> None:
         ):
             client = TestClient(app)
             resp = client.get("/v1/stops/225652/announcements")
-        assert resp.status_code == 502, f"Expected 502 for success={bad_success!r}, got {resp.status_code}"
+        assert resp.status_code == 502, (
+            f"Expected 502 for success={bad_success!r}, got {resp.status_code}"
+        )
         assert cache._store.get("stops:announcements:225652") is None
 
     # Control: legitimate {"success": 1, "duyuru": []} returns HTTP 200 []

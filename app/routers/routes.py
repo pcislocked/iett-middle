@@ -61,6 +61,7 @@ logger = logging.getLogger(__name__)
 def _monotonic() -> float:
     return time.monotonic()
 
+
 router = APIRouter()
 
 ROUTE_CODE_PATTERN = r"^[A-Za-z0-9ÇĞİÖŞÜçğıöşü_ -]+$"
@@ -414,7 +415,9 @@ async def get_route_buses(
                 continue
             valid_plate = resolve_valid_plate_for_response(item.kapino, item.plate)
             revalidated.append(
-                item if valid_plate == item.plate else item.model_copy(update={"plate": valid_plate})
+                item
+                if valid_plate == item.plate
+                else item.model_copy(update={"plate": valid_plate})
             )
         elif isinstance(item, dict):
             kap = item.get("kapino")
@@ -426,9 +429,7 @@ async def get_route_buses(
                 kap_str,
                 cur_pl if isinstance(cur_pl, str) else None,
             )
-            revalidated.append(
-                item if valid_plate == cur_pl else {**item, "plate": valid_plate}
-            )
+            revalidated.append(item if valid_plate == cur_pl else {**item, "plate": valid_plate})
         else:
             revalidated.append(item)
     return revalidated
@@ -477,7 +478,9 @@ async def get_route_stops(hat_kodu: str, *, strict_expiry: bool = False) -> list
                 ntcapi_client.get_route_stops(hat_kodu, "D", session),
             )
             combined_raw = raw_g + raw_d
-            canonical = [normalizers.route_stops.from_ntcapi_route_processed(r) for r in combined_raw]
+            canonical = [
+                normalizers.route_stops.from_ntcapi_route_processed(r) for r in combined_raw
+            ]
             candidate_stops = [
                 RouteStop(
                     route_code=c.get("route_code") or hat_kodu,
@@ -766,7 +769,9 @@ async def _fetch_global_anns_shared(
                     try:
                         validate_utf8_text(val, field_name)
                     except SoapPayloadError as exc:
-                        raise IettApiError(f"Invalid Unicode in global announcement: {exc}") from exc
+                        raise IettApiError(
+                            f"Invalid Unicode in global announcement: {exc}"
+                        ) from exc
             raw_items.append(dumped)
         # Serialize positive cache write & negative-marker clear under _global_anns_lock
         # (strict lock order: _global_anns_lock -> cache._lock) so a concurrent /batch
@@ -927,7 +932,9 @@ async def get_route_announcements(
                     fetch_filtered_announcements(route_list, raise_on_error=True), timeout=3.0
                 )
             except Exception as exc:
-                logger.warning("Failed to fetch global announcements for route %s: %s", hat_kodu, exc)
+                logger.warning(
+                    "Failed to fetch global announcements for route %s: %s", hat_kodu, exc
+                )
                 global_anns = []
                 global_failed = True
 
@@ -971,7 +978,9 @@ async def get_route_announcements(
                         v_key = str(s.get("route_code") or "").strip().upper()
                         by_variant.setdefault(v_key, []).append(s)
 
-                    def _variant_rank(item: tuple[str, list[dict[str, Any]]]) -> tuple[int, int, str]:
+                    def _variant_rank(
+                        item: tuple[str, list[dict[str, Any]]],
+                    ) -> tuple[int, int, str]:
                         v_code, v_stops = item
                         is_d0 = 1 if v_code.endswith("_D0") else 0
                         unique_count = len(
@@ -1012,7 +1021,9 @@ async def get_route_announcements(
                 for code, res_list in zip(stops_to_check, results):
                     if isinstance(res_list, BaseException):
                         failed_stop_fetches += 1
-                        logger.warning("Failed to fetch stop announcements for %s: %s", code, res_list)
+                        logger.warning(
+                            "Failed to fetch stop announcements for %s: %s", code, res_list
+                        )
                         continue
                     if res_list is None:
                         continue

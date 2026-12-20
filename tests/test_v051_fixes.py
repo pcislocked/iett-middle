@@ -860,7 +860,6 @@ class TestNtcapiUserAgentAndTrafficResilience:
                     segment_id=1,
                     speed_kmh=48,
                     congestion=2,
-                    congestion_label="Open",
                     timestamp="2026-12-20T00:00:00",
                 )
             ]
@@ -888,9 +887,7 @@ class TestNtcapiUserAgentAndTrafficResilience:
 
                 # 2) Upstream fails during stale window -> stale data still served, background refresh fails safely
                 mock_tc.get_traffic_index = AsyncMock(side_effect=IettApiError("upstream down"))
-                mock_tc.get_traffic_segments = AsyncMock(
-                    side_effect=IettApiError("upstream down")
-                )
+                mock_tc.get_traffic_segments = AsyncMock(side_effect=IettApiError("upstream down"))
 
                 ri_stale = await ac.get("/v1/traffic/index")
                 rs_stale = await ac.get("/v1/traffic/segments")
@@ -1405,11 +1402,15 @@ class TestAstraRound3Hardening:
             return ("val", False)
 
         s_leader = asyncio.create_task(
-            cache_mod.cache_get_or_fetch_strict("both:strict", 60, slow_strict_fetcher, stale_ttl=60)
+            cache_mod.cache_get_or_fetch_strict(
+                "both:strict", 60, slow_strict_fetcher, stale_ttl=60
+            )
         )
         await strict_started.wait()
         s_follower = asyncio.create_task(
-            cache_mod.cache_get_or_fetch_strict("both:strict", 60, slow_strict_fetcher, stale_ttl=60)
+            cache_mod.cache_get_or_fetch_strict(
+                "both:strict", 60, slow_strict_fetcher, stale_ttl=60
+            )
         )
         await asyncio.sleep(0)
 
@@ -1426,7 +1427,12 @@ class TestAstraRound3Hardening:
     ) -> None:
         now = time.monotonic()
         stale_segments = [
-            {"segment_id": 1001, "speed_kmh": 55, "congestion": 2, "timestamp": "2026-12-20T00:00:00"}
+            {
+                "segment_id": 1001,
+                "speed_kmh": 55,
+                "congestion": 2,
+                "timestamp": "2026-12-20T00:00:00",
+            }
         ]
         _store["traffic:segments"] = (stale_segments, now - 5.0, now + 300.0, time.time() - 60.0)
 
@@ -1507,13 +1513,15 @@ class TestAstraRound3Hardening:
         connect_calls: list[str | None] = []
 
         def fake_post_connect_429(url, *, data=None, headers=None, timeout=None, proxy=None):
+            from multidict import CIMultiDict, CIMultiDictProxy
+
             connect_calls.append(proxy)
             raise aiohttp.ClientHttpProxyError(
                 request_info=MagicMock(),
                 history=(),
                 status=429,
                 message="Too Many Requests",
-                headers={"Retry-After": "90"},
+                headers=CIMultiDictProxy(CIMultiDict({"Retry-After": "90"})),
             )
 
         monkeypatch.setattr(session, "post", fake_post_connect_429)
@@ -1546,7 +1554,10 @@ class TestAstraRound3Hardening:
 
         with (
             patch("app.deps.get_session", return_value=MagicMock()),
-            patch("app.services.iett_client.IettClient._soap_post", AsyncMock(return_value=corrupt_fleet_xml)),
+            patch(
+                "app.services.iett_client.IettClient._soap_post",
+                AsyncMock(return_value=corrupt_fleet_xml),
+            ),
             patch("app.deps.update_fleet") as mock_update,
         ):
             await refresh_fleet_once()
@@ -1625,7 +1636,9 @@ class TestAstraRound4Hardening:
                 mock_mobiett_post,
             )
             r = client.get("/v1/stops/225652/announcements")
-            assert r.status_code == 502, f"Expected 502 for payload {payload!r}, got {r.status_code}"
+            assert r.status_code == 502, (
+                f"Expected 502 for payload {payload!r}, got {r.status_code}"
+            )
             assert "stops:announcements:225652" not in _store
 
     def test_invalid_unicode_never_enters_announcement_cache(
@@ -1701,7 +1714,7 @@ class TestAstraRound4Hardening:
         corrupt_id_xml = (
             "<soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'>"
             "<soap:Body><GetFiloAracKonum_jsonResponse xmlns='http://tempuri.org/'>"
-            '<GetFiloAracKonum_jsonResult>['
+            "<GetFiloAracKonum_jsonResult>["
             '{"KapiNo":true,"Enlem":41.05,"Boylam":29.01},'
             '{"KapiNo":{"bad":1},"Enlem":41.05,"Boylam":29.01},'
             '{"KapiNo":["A-1"],"Enlem":41.05,"Boylam":29.01}'
@@ -1712,9 +1725,24 @@ class TestAstraRound4Hardening:
 
         async def mock_ybs_call(session, alias, data):
             return [
-                {"K_ARAC_KAPINUMARASI": "C-466", "ENLEM": 0, "BOYLAM": 0, "SISTEMSAATI": "10:00:00"},
-                {"K_ARAC_KAPINUMARASI": True, "ENLEM": 41.05, "BOYLAM": 29.01, "SISTEMSAATI": "10:00:00"},
-                {"K_ARAC_KAPINUMARASI": "C-467", "ENLEM": 41.05, "BOYLAM": 29.01, "SISTEMSAATI": "10:00:05"},
+                {
+                    "K_ARAC_KAPINUMARASI": "C-466",
+                    "ENLEM": 0,
+                    "BOYLAM": 0,
+                    "SISTEMSAATI": "10:00:00",
+                },
+                {
+                    "K_ARAC_KAPINUMARASI": True,
+                    "ENLEM": 41.05,
+                    "BOYLAM": 29.01,
+                    "SISTEMSAATI": "10:00:00",
+                },
+                {
+                    "K_ARAC_KAPINUMARASI": "C-467",
+                    "ENLEM": 41.05,
+                    "BOYLAM": 29.01,
+                    "SISTEMSAATI": "10:00:05",
+                },
             ]
 
         monkeypatch.setattr(ntc_mod, "_call_service", mock_ybs_call)
@@ -1851,12 +1879,14 @@ class TestAstraRound4Hardening:
         monkeypatch.setattr(settings, "soap_proxy_min_interval", 0.0)
 
         def fail_connect_429(url, *, data=None, headers=None, timeout=None, proxy=None):
+            from multidict import CIMultiDict, CIMultiDictProxy
+
             raise aiohttp.ClientHttpProxyError(
                 request_info=MagicMock(),
                 history=(),
                 status=429,
                 message="Too Many Requests",
-                headers={"Retry-After": "120"},
+                headers=CIMultiDictProxy(CIMultiDict({"Retry-After": "120"})),
             )
 
         monkeypatch.setattr(session, "post", fail_connect_429)
@@ -2286,7 +2316,7 @@ class TestAstraRound5Hardening:
         surrogate_fleet_xml = (
             "<soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'>"
             "<soap:Body><GetFiloAracKonum_jsonResponse xmlns='http://tempuri.org/'>"
-            '<GetFiloAracKonum_jsonResult>['
+            "<GetFiloAracKonum_jsonResult>["
             '{"KapiNo":"A-\\ud800","Enlem":41.02,"Boylam":29.02,"Saat":"10:05:00"},'
             '{"KapiNo":"A-002","Operator":"OP\\ud800","Enlem":41.02,"Boylam":29.02,"Saat":"10:05:00"},'
             '{"KapiNo":"A-003","Enlem":41.02,"Boylam":29.02,"Saat":"10:\\ud800"}'
@@ -2764,7 +2794,9 @@ class TestAstraRound6Hardening:
         assert "225652" not in deps._stop_by_code
 
         # Defense in depth: record_stops_batch ignores surrogate stops
-        deps.record_stops_batch([{"stop_code": "225652", "stop_name": "BAD\ud800STOP"}], persist=False)
+        deps.record_stops_batch(
+            [{"stop_code": "225652", "stop_name": "BAD\ud800STOP"}], persist=False
+        )
         assert "225652" not in deps._stop_by_code
         deps.clear_stop_store()
 
@@ -2804,8 +2836,20 @@ class TestAstraRound6Hardening:
         # Seed fresh stops so Mobiett is queried
         _store["routes:stops:500T"] = (
             [
-                {"route_code": "500T_G_D0", "direction": "G", "sequence": 1, "stop_code": "1001", "stop_name": "A"},
-                {"route_code": "500T_G_D0", "direction": "G", "sequence": 2, "stop_code": "1002", "stop_name": "B"},
+                {
+                    "route_code": "500T_G_D0",
+                    "direction": "G",
+                    "sequence": 1,
+                    "stop_code": "1001",
+                    "stop_name": "A",
+                },
+                {
+                    "route_code": "500T_G_D0",
+                    "direction": "G",
+                    "sequence": 2,
+                    "stop_code": "1002",
+                    "stop_name": "B",
+                },
             ],
             500.0,
             600.0,
@@ -2895,7 +2939,9 @@ class TestAstraRound6Hardening:
         async def mock_mobiett(self, dcode: str):
             queried_stops.append(dcode)
             if dcode == "1002":
-                return [{"HAT": "500T", "BILGI": "Real notice at 1002", "GUNCELLEME_SAATI": "10:00"}]
+                return [
+                    {"HAT": "500T", "BILGI": "Real notice at 1002", "GUNCELLEME_SAATI": "10:00"}
+                ]
             return []
 
         monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
@@ -2912,11 +2958,11 @@ class TestAstraRound6Hardening:
         # Mobiett {"225652": {}} missing 'duyuru' must raise IettApiError (uncached 502)
         _store.clear()
         monkeypatch.setattr(MobiettClient, "get_stop_announcements", orig_get_stop_anns)
-        monkeypatch.setattr(
-            MobiettClient, "_post_service", AsyncMock(return_value={"225652": {}})
-        )
+        monkeypatch.setattr(MobiettClient, "_post_service", AsyncMock(return_value={"225652": {}}))
         monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
-        monkeypatch.setattr("app.routers.stops.get_routes_at_stop", AsyncMock(return_value=["500T"]))
+        monkeypatch.setattr(
+            "app.routers.stops.get_routes_at_stop", AsyncMock(return_value=["500T"])
+        )
         r_empty_obj = client.get("/v1/stops/225652/announcements")
         assert r_empty_obj.status_code == 502
         assert "stops:announcements:225652" not in _store

@@ -409,13 +409,17 @@ async def get_arrivals(
                 try:
                     c = normalizers.arrivals.from_ntcapi_ybs(r)
                 except Exception as norm_exc:  # noqa: BLE001
-                    logger.warning("Skipping malformed ntcapi arrival for stop %s: %s", dcode, norm_exc)
+                    logger.warning(
+                        "Skipping malformed ntcapi arrival for stop %s: %s", dcode, norm_exc
+                    )
                     continue
                 clean = _sanitize_canonical_arrival(c)
                 if clean is not None:
                     canonical.append(clean)
             if raw_items and not canonical:
-                raise NtcApiError(f"All ntcapi arrival records for stop {dcode} were invalid/unencodable")
+                raise NtcApiError(
+                    f"All ntcapi arrival records for stop {dcode} were invalid/unencodable"
+                )
 
             # Enrich empty or incomplete destinations via route search fallback
             # Resolve missing destinations per-route to avoid cache stampede
@@ -479,11 +483,7 @@ async def get_arrivals(
             fleet_gen_before = get_fleet_generation()
             plate_rev_before = get_plate_mapping_revision()
             unique_kapinos = list(
-                dict.fromkeys(
-                    k
-                    for a in canonical
-                    if (k := a.get("kapino")) and not a.get("plate")
-                )
+                dict.fromkeys(k for a in canonical if (k := a.get("kapino")) and not a.get("plate"))
             )
             to_batch_lookup = [k for k in unique_kapinos if k not in request_plate_memo]
             if to_batch_lookup:
@@ -512,7 +512,11 @@ async def get_arrivals(
                     if not clean_req or not clean_ret or clean_ret != clean_req:
                         return
                     loc_plate = loc.get("plate")
-                    if not isinstance(loc_plate, str) or not loc_plate or not is_utf8_encodable(loc_plate):
+                    if (
+                        not isinstance(loc_plate, str)
+                        or not loc_plate
+                        or not is_utf8_encodable(loc_plate)
+                    ):
                         return
                     accepted = record_plate_mapping(
                         k,
@@ -584,9 +588,13 @@ async def get_arrivals(
                 try:
                     raw_html_arrivals.append(normalizers.arrivals.from_iett_html(a.model_dump()))
                 except Exception as norm_exc:  # noqa: BLE001
-                    logger.warning("Skipping malformed HTML arrival for stop %s: %s", dcode, norm_exc)
+                    logger.warning(
+                        "Skipping malformed HTML arrival for stop %s: %s", dcode, norm_exc
+                    )
             arrivals_data = [
-                clean for c in raw_html_arrivals if (clean := _sanitize_canonical_arrival(c)) is not None
+                clean
+                for c in raw_html_arrivals
+                if (clean := _sanitize_canonical_arrival(c)) is not None
             ]
             if iett_arrivals and not arrivals_data:
                 raise HTTPException(502, detail="İETT durak varış servisi geçersiz veri döndürdü.")
@@ -652,7 +660,9 @@ async def get_arrivals(
         dict.fromkeys(
             kapino
             for a in arrivals_data
-            if not a.get("plate") and (kapino := a.get("kapino")) and kapino not in request_plate_memo
+            if not a.get("plate")
+            and (kapino := a.get("kapino"))
+            and kapino not in request_plate_memo
         )
     )
     if response_missing:
@@ -861,7 +871,9 @@ async def get_stop_announcements(
             if global_failed:
                 logger.warning("Global announcements failed for stop %s: %s", dcode, global_anns)
             if stop_failed:
-                logger.warning("Mobiett stop announcements failed for stop %s: %s", dcode, stop_anns)
+                logger.warning(
+                    "Mobiett stop announcements failed for stop %s: %s", dcode, stop_anns
+                )
 
             global_list: list[dict[str, Any]] = global_anns if isinstance(global_anns, list) else []
             stop_list: list[Any] = stop_anns if isinstance(stop_anns, list) else []

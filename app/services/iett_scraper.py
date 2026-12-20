@@ -104,7 +104,9 @@ def _validate_announcement_href(href: str) -> tuple[str, str]:
             return "", ""
         resolved_url = href
     elif scheme == "" and not parsed.netloc:
-        resolved_url = f"{IETT_BASE_URL}{href}" if href.startswith("/") else f"{IETT_BASE_URL}/{href}"
+        resolved_url = (
+            f"{IETT_BASE_URL}{href}" if href.startswith("/") else f"{IETT_BASE_URL}/{href}"
+        )
     else:
         return "", ""
 
@@ -145,7 +147,9 @@ def _extract_visible_text_lower(soup: BeautifulSoup) -> str:
     return " ".join(parts).lower()
 
 
-def _parse_footnotes_html(html: str, *, strict: bool = False) -> dict[str, dict[str, dict[str, str]]]:
+def _parse_footnotes_html(
+    html: str, *, strict: bool = False
+) -> dict[str, dict[str, dict[str, str]]]:
     from app.services.iett_client import IettApiError  # noqa: PLC0415
 
     soup = BeautifulSoup(html, "lxml")
@@ -261,7 +265,9 @@ async def get_official_footnotes(
         return await _fetch_official_footnotes(hat_kodu, session, raise_on_error=True)
 
     try:
-        result = await cache_get_or_fetch(key, _CACHE_TTL, _fetch, stale_ttl=_CACHE_TTL, jitter=True)
+        result = await cache_get_or_fetch(
+            key, _CACHE_TTL, _fetch, stale_ttl=_CACHE_TTL, jitter=True
+        )
     except IettApiError:
         return {}
     return result if isinstance(result, dict) else {}
@@ -387,15 +393,16 @@ def _parse_official_announcements_html(
         if rows and not items:
             raise IettApiError("Malformed IETT official announcements rows")
         if page == 0 and total_items > 0 and not items:
-            raise IettApiError("Contradictory IETT official announcements payload: totalItems > 0 with no rows")
+            raise IettApiError(
+                "Contradictory IETT official announcements payload: totalItems > 0 with no rows"
+            )
         if not items:
             visible_lower = _extract_visible_text_lower(soup)
             if _contains_html_error_marker(visible_lower):
                 raise IettApiError("Unrecognized IETT official announcements HTML payload")
             if total_el is None:
-                if (
-                    len(visible_lower) > 200
-                    or not any(m in visible_lower for m in _ANNOUNCEMENTS_EMPTY_MARKERS)
+                if len(visible_lower) > 200 or not any(
+                    m in visible_lower for m in _ANNOUNCEMENTS_EMPTY_MARKERS
                 ):
                     raise IettApiError("Unrecognized IETT official announcements HTML payload")
             elif visible_lower and (

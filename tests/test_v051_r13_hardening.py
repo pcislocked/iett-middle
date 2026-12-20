@@ -415,9 +415,7 @@ class TestR13Hardening:
                 ]
             ),
         )
-        monkeypatch.setattr(
-            ntcapi_client, "get_bus_location", AsyncMock(return_value=None)
-        )
+        monkeypatch.setattr(ntcapi_client, "get_bus_location", AsyncMock(return_value=None))
 
         client = TestClient(app)
         resp1 = client.get("/v1/stops/12345/arrivals")
@@ -426,18 +424,14 @@ class TestR13Hardening:
         assert "C466" not in deps._known_plate_is_historical
 
         # ARAC replaces C-466's plate to 34 NEW 02
-        await deps.persist_arac_vehicles_batch(
-            [{"doorNumber": "C-466", "plate": "34 NEW 02"}]
-        )
+        await deps.persist_arac_vehicles_batch([{"doorNumber": "C-466", "plate": "34 NEW 02"}])
         # Cached hit MUST return 34 NEW 02 (never stale cached 34 OLD 01)
         resp2 = client.get("/v1/stops/12345/arrivals")
         assert resp2.status_code == 200
         assert resp2.json()[0]["plate"] == "34 NEW 02"
 
         # Cross-vehicle ARAC reassignment: if ARAC assigns 34 NEW 02 to C-467, C-466 cached arrival strips it
-        await deps.persist_arac_vehicles_batch(
-            [{"doorNumber": "C-467", "plate": "34 NEW 02"}]
-        )
+        await deps.persist_arac_vehicles_batch([{"doorNumber": "C-467", "plate": "34 NEW 02"}])
         resp3 = client.get("/v1/stops/12345/arrivals")
         assert resp3.status_code == 200
         assert resp3.json()[0]["plate"] is None
@@ -542,9 +536,7 @@ class TestR13Hardening:
 
         # Strict direct fetches raise IettApiError specifically on unrecognized HTML structure
         with pytest.raises(IettApiError, match="Unrecognized IETT footnotes HTML payload"):
-            await iett_scraper._fetch_official_footnotes(
-                "500T", fake_session, raise_on_error=True
-            )
+            await iett_scraper._fetch_official_footnotes("500T", fake_session, raise_on_error=True)
         with pytest.raises(
             IettApiError, match="Unrecognized IETT official announcements HTML payload"
         ):
@@ -682,8 +674,7 @@ class TestR13Hardening:
             t0 = time.perf_counter()
             for tick in range(3):
                 tick_buses = [
-                    b.model_copy(update={"last_seen": f"10:00:0{tick + 1}"})
-                    for b in buses
+                    b.model_copy(update={"last_seen": f"10:00:0{tick + 1}"}) for b in buses
                 ]
                 deps.update_fleet(tick_buses, is_full_snapshot=True)
             return time.perf_counter() - t0

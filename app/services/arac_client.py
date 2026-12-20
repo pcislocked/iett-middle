@@ -276,8 +276,9 @@ class AracClient:
                 )
 
             # Populate / update persistent cache via coordinated ordered persister,
-            # rejecting stale plate claims observed before intervening ownership changes.
-            await persist_arac_vehicles_batch(
+            # rejecting stale plate claims observed before intervening ownership changes
+            # and returning shared pre-batch ambiguity/conflict decisions.
+            batch_resolution = await persist_arac_vehicles_batch(
                 items,
                 expected_plate_rev=pre_plate_rev,
                 expected_hist_rev=pre_hist_rev,
@@ -296,10 +297,17 @@ class AracClient:
                 if item_door == clean_target and item_val:
                     return item_val, True
 
+            # Pre-batch ambiguity rejection: if multiple distinct eligible doors claimed
+            # clean_target in this ARAC batch (regardless of warm historical RAM mappings or
+            # missing hashes on competing rows), reject the reverse plate lookup immediately.
+            if clean_target in batch_resolution.ambiguous_plates:
+                return None, len(items) > 0
+
             # 2. Second priority: exact direct plate match with doorNumber validated against
             # both current door-to-plate and plate-to-door ownership after persistence.
-            # Reject ambiguous responses where multiple distinct eligible doors (or conflicting
-            # hashes for the same door) claim clean_target.
+            # Track all distinct eligible claimant doors BEFORE filtering by hash availability so
+            # a competing eligible door with a missing hash still triggers ambiguity rejection.
+            eligible_plate_claimants: set[str] = set()
             eligible_plate_matches: dict[str, str] = {}
             ambiguous_same_door = False
             for item in items:
@@ -308,16 +316,24 @@ class AracClient:
                 item_plate = re.sub(r"[^A-Z0-9]", "", _item_str(item, "plate").upper())
                 item_door = re.sub(r"[^A-Z0-9]", "", _item_str(item, "doorNumber").upper())
                 item_val = _item_str(item, "value")
-                if item_door and item_plate == clean_target and item_val:
+                if item_door and item_plate == clean_target:
+                    if item_door in batch_resolution.self_conflicting_doors:
+                        continue
                     if not is_plate_owner_valid_for_lookup(clean_target, item_door):
                         continue
-                    prev_val = eligible_plate_matches.get(item_door)
-                    if prev_val is not None and prev_val != item_val:
-                        ambiguous_same_door = True
-                    else:
-                        eligible_plate_matches[item_door] = item_val
+                    eligible_plate_claimants.add(item_door)
+                    if item_val:
+                        prev_val = eligible_plate_matches.get(item_door)
+                        if prev_val is not None and prev_val != item_val:
+                            ambiguous_same_door = True
+                        else:
+                            eligible_plate_matches[item_door] = item_val
 
-            ambiguous_plate_candidates = ambiguous_same_door or len(eligible_plate_matches) > 1
+            ambiguous_plate_candidates = (
+                ambiguous_same_door
+                or len(eligible_plate_claimants) > 1
+                or len(eligible_plate_matches) > 1
+            )
             if not ambiguous_plate_candidates and len(eligible_plate_matches) == 1:
                 return next(iter(eligible_plate_matches.values())), True
 
@@ -329,13 +345,17 @@ class AracClient:
                 if isinstance(live_kapino, str) and live_kapino:
                     revalidated_target_door = re.sub(r"[^A-Z0-9]", "", live_kapino.upper()) or None
                 if not revalidated_target_door:
-                    fresh_veh = await run_tracked_vehicle_read(vehicle_cache.get_vehicle, clean_target)
+                    fresh_veh = await run_tracked_vehicle_read(
+                        vehicle_cache.get_vehicle, clean_target
+                    )
                     if fresh_veh:
                         ck = fresh_veh.get("clean_kapino")
                         if isinstance(ck, str) and ck:
                             # Apply bidirectional door-to-plate and plate-to-door validation to
                             # SQLite-derived plate aliases before selecting their hashes.
-                            if ck == clean_target or is_plate_owner_valid_for_lookup(clean_target, ck):
+                            if ck == clean_target or is_plate_owner_valid_for_lookup(
+                                clean_target, ck
+                            ):
                                 revalidated_target_door = ck
 
             if revalidated_target_door:

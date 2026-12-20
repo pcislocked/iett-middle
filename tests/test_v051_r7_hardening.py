@@ -292,7 +292,10 @@ class TestAstraRound7Hardening:
                 ]
             ),
         )
-        monkeypatch.setattr("app.routers.stops.get_plates_by_kapinos_async", AsyncMock(return_value={"C-466": "34 HO 1000"}))
+        monkeypatch.setattr(
+            "app.routers.stops.get_plates_by_kapinos_async",
+            AsyncMock(return_value={"C-466": "34 HO 1000"}),
+        )
         r2 = client.get("/v1/stops/225652/arrivals")
         assert r2.status_code == 200
         body = r2.json()
@@ -556,7 +559,9 @@ class TestAstraRound7Hardening:
         _store.clear()
         monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
         monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
-        monkeypatch.setattr("app.routers.stops.get_routes_at_stop", AsyncMock(return_value=["500T"]))
+        monkeypatch.setattr(
+            "app.routers.stops.get_routes_at_stop", AsyncMock(return_value=["500T"])
+        )
         monkeypatch.setattr(IettClient, "get_announcements", AsyncMock(return_value=[]))
         monkeypatch.setattr(MobiettClient, "_post_service", AsyncMock(return_value=payload))
 
