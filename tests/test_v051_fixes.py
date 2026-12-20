@@ -41,6 +41,7 @@ def reset_state() -> None:
     routes_mod._global_anns_fail_gen = 0
     routes_mod._global_anns_last_neg_gen = 0
     routes_mod._global_anns_inflight = None
+    routes_mod._global_anns_bg_task = None
     ntc_mod._token = None
     ntc_mod._token_expiry = 0.0
     reset_traffic_throttle()
@@ -917,6 +918,8 @@ class TestNtcapiUserAgentAndTrafficResilience:
             "<not-valid-xml",
             '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body/></soap:Envelope>',
             '<Envelope><Body><GetDuyurular_jsonResponse xmlns="http://tempuri.org/"><GetDuyurular_jsonResult>{bad json</GetDuyurular_jsonResult></GetDuyurular_jsonResponse></Body></Envelope>',
+            '<Envelope><Body><GetDuyurular_jsonResponse xmlns="http://tempuri.org/"><GetDuyurular_jsonResult>{"not":"a-list"}</GetDuyurular_jsonResult></GetDuyurular_jsonResponse></Body></Envelope>',
+            '<Envelope><Body><GetDuyurular_jsonResponse xmlns="http://tempuri.org/"><GetDuyurular_jsonResult>[1]</GetDuyurular_jsonResult></GetDuyurular_jsonResponse></Body></Envelope>',
         ):
             with aioresponses() as m:
                 m.post(ann_url, body=bad_body)
@@ -954,6 +957,13 @@ class TestNtcapiUserAgentAndTrafficResilience:
                 r_batch = await ac.get("/v1/routes/announcements/batch?routes=500T")
                 assert r_batch.status_code == 200
                 assert r_batch.json() == []
+                assert "routes:announcements:global" in _store
+
+                # Second batch hits negative cache with 0 additional SOAP requests
+                r_batch2 = await ac.get("/v1/routes/announcements/batch?routes=500T")
+                assert r_batch2.status_code == 200
+                assert r_batch2.json() == []
+                assert len(m.requests[("POST", aiohttp.client.URL(ann_url))]) == 2
 
     async def test_nested_expired_routes_and_stale_global_do_not_poison_announcement_cache(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1113,3 +1123,68 @@ class TestNtcapiUserAgentAndTrafficResilience:
                 await tc.get_traffic_index()
             calls = m.requests[("GET", aiohttp.client.URL(url))]
             assert len(calls) == 2
+
+    async def test_concurrent_strict_and_nonstrict_expired_routes_apply_independent_policies(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_failing_routes(dcode: str):
+            started.set()
+            await release.wait()
+            raise IettApiError("routes upstream down")
+
+        past = time.monotonic() - 10.0
+        _store["stops:routes:225652"] = ([], past - 60.0, past, time.time() - 70.0)
+
+        mock_client = MagicMock()
+        mock_client.get_routes_at_stop = AsyncMock(side_effect=slow_failing_routes)
+
+        async def mock_empty_mobiett(self, dcode: str):
+            return []
+
+        monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+            mock_empty_mobiett,
+        )
+        transport = httpx.ASGITransport(app=app)
+        with patch("app.routers.stops.IettClient", return_value=mock_client):
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                t_routes = asyncio.create_task(ac.get("/v1/stops/225652/routes"))
+                await started.wait()
+                t_anns = asyncio.create_task(ac.get("/v1/stops/225652/announcements"))
+                await asyncio.sleep(0.05)
+                release.set()
+                r_routes, r_anns = await asyncio.gather(t_routes, t_anns)
+
+        assert r_routes.status_code == 200
+        assert r_routes.json() == []
+        assert r_anns.status_code == 502
+        assert "stops:announcements:225652" not in _store
+        assert mock_client.get_routes_at_stop.await_count == 1
+
+    async def test_traffic_total_timeout_and_proxy_max_wait_budget(
+        self, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import app.services.traffic as traffic_mod
+
+        p1 = "http://10.147.20.49:8888"
+        monkeypatch.setattr(settings, "soap_proxy_min_interval", 5.0)
+        ep = soap_router_mod.soap_router.get_endpoint(p1)
+        ep.last_call = time.monotonic()
+        with pytest.raises(IettApiError, match="exceeds caller budget"):
+            await soap_router_mod.soap_router.acquire_proxy([p1], set(), max_wait=0.5)
+        assert len(ep.history) == 0
+
+        monkeypatch.setattr(traffic_mod, "_TRAFFIC_TOTAL_TIMEOUT_SEC", 0.05)
+        tc = TrafficClient(session)
+
+        async def hang_inner(path: str):
+            await asyncio.sleep(5.0)
+            return 0
+
+        monkeypatch.setattr(tc, "_get_json_inner", hang_inner)
+        with pytest.raises(IettApiError, match="timed out"):
+            await tc.get_traffic_index()

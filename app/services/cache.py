@@ -227,8 +227,6 @@ async def cache_get_or_fetch(
 
         # It's stale. We should return value immediately, but kick off background fetch
         async with _lock:
-            stale_entry = _store.get(key)
-            stale_created_at = stale_entry[3] if stale_entry is not None else None
             if key in _inflight:
                 # Already fetching in background
                 return value
@@ -254,10 +252,7 @@ async def cache_get_or_fetch(
                     e,
                 )
                 if not fut.done():
-                    if allow_expired_fallback:
-                        fut.set_result((value, stale_created_at))
-                    else:
-                        fut.set_exception(e)
+                    fut.set_exception(e)
             finally:
                 async with _lock:
                     if key in _inflight and _inflight[key] is fut:
@@ -294,10 +289,6 @@ async def _coalesced_fetch(
     """Shared stampede-coalesced fetch carrying (value, created_at) from leader to followers."""
     async with _lock:
         stored_entry = _store.get(key)
-        if not allow_expired_fallback and stored_entry is not None:
-            if time.monotonic() >= stored_entry[2]:
-                _store.pop(key, None)
-                stored_entry = None
         if key in _inflight:
             fut = _inflight[key]
             is_leader = False
@@ -306,6 +297,22 @@ async def _coalesced_fetch(
             fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
             _inflight[key] = fut
             is_leader = True
+
+    def _fallback_if_allowed(exc: Exception) -> tuple[bool, Any]:
+        if stored_entry is not None and (
+            allow_expired_fallback or time.monotonic() < stored_entry[2]
+        ):
+            value, _, _, created_at = stored_entry
+            logger.warning(
+                "%s for cache key '%s': %s. Serving cached fallback.",
+                error_log_prefix,
+                key,
+                exc,
+            )
+            if key.startswith(_DYNAMIC_PREFIXES):
+                _set_cache_hit_time(created_at)
+            return (True, value)
+        return (False, None)
 
     if not is_leader:
         try:
@@ -328,6 +335,11 @@ async def _coalesced_fetch(
                     error_log_prefix=error_log_prefix,
                 )
             raise
+        except Exception as e:
+            ok, fallback_val = _fallback_if_allowed(e)
+            if ok:
+                return fallback_val
+            raise
 
     try:
         val = await fetcher()
@@ -342,24 +354,11 @@ async def _coalesced_fetch(
             fut.set_result((e.value, None))
         return e.value
     except Exception as e:
-        can_serve_stored = stored_entry is not None and (
-            allow_expired_fallback or time.monotonic() < stored_entry[2]
-        )
-        if can_serve_stored and stored_entry is not None:
-            value, _, _, created_at = stored_entry
-            logger.warning(
-                "%s for cache key '%s': %s. Serving cached fallback.",
-                error_log_prefix,
-                key,
-                e,
-            )
-            if key.startswith(_DYNAMIC_PREFIXES):
-                _set_cache_hit_time(created_at)
-            if not fut.done():
-                fut.set_result((value, created_at))
-            return value
         if not fut.done():
             fut.set_exception(e)
+        ok, fallback_val = _fallback_if_allowed(e)
+        if ok:
+            return fallback_val
         if pop_on_error:
             async with _lock:
                 _store.pop(key, None)

@@ -588,14 +588,17 @@ async def _fetch_global_anns_shared(
         client = IettClient(get_session())
         announcements = await asyncio.wait_for(client.get_announcements(), timeout=3.0)
         raw_items = [a.model_dump() for a in announcements]
-        await cache_set(
-            key,
-            raw_items,
-            settings.cache_ttl_announcements,
-            stale_ttl=settings.cache_stale_ttl,
-            jitter=True,
-        )
+        # Serialize positive cache write & negative-marker clear under _global_anns_lock
+        # (strict lock order: _global_anns_lock -> cache._lock) so a concurrent /batch
+        # negative write cannot interleave and leave an unmarked negative entry in _store.
         async with _global_anns_lock:
+            await cache_set(
+                key,
+                raw_items,
+                settings.cache_ttl_announcements,
+                stale_ttl=settings.cache_stale_ttl,
+                jitter=True,
+            )
             _global_anns_negative_entry = None
         if not fut.done():
             fut.set_result((raw_items, None, 0))
@@ -640,25 +643,27 @@ async def fetch_filtered_announcements(
         return []
 
     key = "routes:announcements:global"
+    all_anns: list[dict[str, Any]] = []
 
-    cached = await cache_peek_unexpired(
-        key,
-        ignore_entry=_global_anns_negative_entry if raise_on_error else None,
-    )
-    if cached is not None:
-        all_anns, is_fresh, entry = cached
-        is_negative = (
-            _global_anns_negative_entry is not None and entry is _global_anns_negative_entry
+    async with _global_anns_lock:
+        cached = await cache_peek_unexpired(
+            key,
+            ignore_entry=_global_anns_negative_entry if raise_on_error else None,
         )
-        if not is_fresh and not is_negative:
-            mark_announcement_input_stale()
-            async with _global_anns_lock:
+        if cached is not None:
+            all_anns, is_fresh, entry = cached
+            is_negative = (
+                _global_anns_negative_entry is not None and entry is _global_anns_negative_entry
+            )
+            if not is_fresh and not is_negative:
+                mark_announcement_input_stale()
                 if _global_anns_inflight is None and (
                     _global_anns_bg_task is None or _global_anns_bg_task.done()
                 ):
                     _global_anns_bg_task = asyncio.create_task(_bg_refresh_global_anns())
                     track_background_task(_global_anns_bg_task)
-    else:
+
+    if cached is None:
         items, err, fail_gen = await _fetch_global_anns_shared()
         if err is not None:
             if raise_on_error:
