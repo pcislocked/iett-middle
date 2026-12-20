@@ -31,6 +31,7 @@ def _set_cache_hit_time(val: float) -> None:
 _store: dict[str, tuple[Any, float, float, float]] = {}
 _lock = LazyLock()
 _inflight: dict[str, asyncio.Future] = {}
+_strict_inflight: dict[str, asyncio.Future[tuple[Any, float | None, bool]]] = {}
 
 # Track hit/miss stats per namespace (first segment of key before ":")
 _hits: dict[str, int] = {}
@@ -84,6 +85,46 @@ async def cache_get_stale_ok(key: str) -> Any | None:
     if result is not None:
         return result[0]
     return None
+
+
+async def cache_peek_unexpired(
+    key: str,
+    *,
+    ignore_entry: object | None = None,
+) -> tuple[Any, bool, tuple[Any, float, float, float]] | None:
+    """Return (value, is_fresh, entry) if strictly unexpired and not ignored; evict expired."""
+    ns = _namespace(key)
+    async with _lock:
+        entry = _store.get(key)
+        if entry is not None:
+            value, fresh_exp, stale_exp, created_at = entry
+            now = time.monotonic()
+            if now >= stale_exp:
+                _store.pop(key, None)
+            elif ignore_entry is not None and entry is ignore_entry:
+                pass
+            else:
+                is_fresh = now < fresh_exp
+                if len(_hits) < MAX_STATS_SIZE or ns in _hits:
+                    _hits[ns] = _hits.get(ns, 0) + 1
+                if key.startswith(_DYNAMIC_PREFIXES):
+                    _set_cache_hit_time(created_at)
+                return (value, is_fresh, entry)
+        if len(_misses) < MAX_STATS_SIZE or ns in _misses:
+            _misses[ns] = _misses.get(ns, 0) + 1
+        return None
+
+
+async def cache_get_raw_entry(key: str) -> tuple[Any, float, float, float] | None:
+    """Return the current raw store entry tuple under lock (for identity tracking)."""
+    async with _lock:
+        return _store.get(key)
+
+
+def track_background_task(task: asyncio.Task[Any]) -> None:
+    """Register a background refresh task so shutdown cancels and awaits it."""
+    _bg_tasks.add(task)
+    task.add_done_callback(_bg_tasks.discard)
 
 
 async def cache_set(
@@ -310,6 +351,129 @@ async def _coalesced_fetch(
                 if not fut.done():
                     fut.cancel()
                 del _inflight[key]
+
+
+async def cache_get_or_fetch_strict(
+    key: str,
+    ttl: int,
+    fetcher: Callable[[], Awaitable[tuple[T, bool]]],
+    stale_ttl: int = 0,
+    jitter: bool = False,
+) -> tuple[T, bool]:
+    """Fetch with strict expiration (never serves expired fallback on error)
+    and shared degradation metadata `(value, is_degraded)` across concurrent callers.
+    """
+    effective_stale = stale_ttl if stale_ttl > 0 else settings.cache_stale_ttl
+
+    cached = await cache_peek_unexpired(key)
+    if cached is not None:
+        value, is_fresh, _entry = cached
+        if is_fresh:
+            return (value, False)
+
+        # Stale but still within stale_ttl: return stale immediately and refresh in background
+        async with _lock:
+            if key in _strict_inflight:
+                return (value, False)
+            fut: asyncio.Future[tuple[Any, float | None, bool]] = (
+                asyncio.get_running_loop().create_future()
+            )
+            fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            _strict_inflight[key] = fut
+
+        async def _bg_refresh() -> None:
+            try:
+                new_val, is_degraded = await fetcher()
+                if not is_degraded:
+                    await cache_set(key, new_val, ttl, effective_stale, jitter)
+                    entry = _store.get(key)
+                    created_at = entry[3] if entry is not None else None
+                    if not fut.done():
+                        fut.set_result((new_val, created_at, False))
+                else:
+                    if not fut.done():
+                        fut.set_result((new_val, None, True))
+            except Exception as exc:
+                logger.warning(
+                    "Strict background refresh failed for cache key '%s': %s.",
+                    key,
+                    exc,
+                )
+                if not fut.done():
+                    fut.set_exception(exc)
+            finally:
+                async with _lock:
+                    if key in _strict_inflight and _strict_inflight[key] is fut:
+                        if not fut.done():
+                            fut.cancel()
+                        del _strict_inflight[key]
+
+        track_background_task(asyncio.create_task(_bg_refresh()))
+        return (value, False)
+
+    return await _coalesced_strict_fetch(key, ttl, fetcher, effective_stale, jitter)
+
+
+async def _coalesced_strict_fetch(
+    key: str,
+    ttl: int,
+    fetcher: Callable[[], Awaitable[tuple[T, bool]]],
+    effective_stale: int,
+    jitter: bool,
+) -> tuple[T, bool]:
+    """Stampede-coalesced strict fetch that propagates (value, is_degraded) and never serves expired entries."""
+    async with _lock:
+        entry = _store.get(key)
+        if entry is not None:
+            value, _fresh_exp, stale_exp, created_at = entry
+            if time.monotonic() < stale_exp:
+                if key.startswith(_DYNAMIC_PREFIXES):
+                    _set_cache_hit_time(created_at)
+                return (value, False)
+            _store.pop(key, None)
+
+        if key in _strict_inflight:
+            fut = _strict_inflight[key]
+            is_leader = False
+        else:
+            fut = asyncio.get_running_loop().create_future()
+            fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            _strict_inflight[key] = fut
+            is_leader = True
+
+    if not is_leader:
+        try:
+            val, created_at, is_degraded = await asyncio.shield(fut)
+            if key.startswith(_DYNAMIC_PREFIXES) and created_at is not None:
+                _set_cache_hit_time(created_at)
+            return (val, is_degraded)
+        except asyncio.CancelledError:
+            if fut.cancelled():
+                return await _coalesced_strict_fetch(
+                    key, ttl, fetcher, effective_stale, jitter
+                )
+            raise
+
+    try:
+        val, is_degraded = await fetcher()
+        created_at_val: float | None = None
+        if not is_degraded:
+            await cache_set(key, val, ttl, effective_stale, jitter)
+            entry = _store.get(key)
+            created_at_val = entry[3] if entry is not None else None
+        if not fut.done():
+            fut.set_result((val, created_at_val, is_degraded))
+        return (val, is_degraded)
+    except Exception as exc:
+        if not fut.done():
+            fut.set_exception(exc)
+        raise
+    finally:
+        async with _lock:
+            if key in _strict_inflight and _strict_inflight[key] is fut:
+                if not fut.done():
+                    fut.cancel()
+                del _strict_inflight[key]
 
 
 async def cache_force_refresh(

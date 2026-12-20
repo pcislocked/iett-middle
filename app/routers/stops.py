@@ -28,7 +28,12 @@ from app.models.canonical import CanonicalArrival
 from app.models.route import Announcement
 from app.models.stop import NearbyStop, StopDetail, StopInfo, StopSearchResult
 from app.services import normalizers, ntcapi_client, stop_cache
-from app.services.cache import SkipCache, cache_force_refresh, cache_get_or_fetch
+from app.services.cache import (
+    SkipCache,
+    cache_force_refresh,
+    cache_get_or_fetch,
+    cache_get_or_fetch_strict,
+)
 from app.services.iett_client import IettApiError, IettClient
 from app.services.ntcapi_client import NtcApiError
 from app.utils.http import call_optional_async
@@ -631,37 +636,31 @@ async def get_stop_announcements(
       2) **Stop Traffic:** Stop-specific real-time traffic/congestion notices (e.g., "TRAFİK YOĞUNLUĞU").
     """
     key = f"stops:announcements:{dcode}"
-    partial_degraded = False
 
-    async def _fetch() -> list[dict[str, Any]]:
-        nonlocal partial_degraded
+    async def _fetch() -> tuple[list[dict[str, Any]], bool]:
         from app.routers.routes import fetch_filtered_announcements
-        from app.services.cache import SkipCache
         from app.services.mobiett_client import MobiettClient
 
         session = get_session()
         mobiett_client = MobiettClient(session)
 
         async def _fetch_global_anns() -> list[dict[str, Any]]:
-            routes_failed = False
             try:
                 route_codes = await asyncio.wait_for(get_routes_at_stop(dcode), timeout=2.5)
             except HTTPException as exc:
-                logger.warning(f"Failed to fetch routes for stop {dcode}: {exc.detail}")
-                route_codes = []
-                routes_failed = True
+                logger.warning("Failed to fetch routes for stop %s: %s", dcode, exc.detail)
+                raise IettApiError(f"Failed to resolve routes for stop {dcode}") from exc
             except Exception as exc:
-                logger.warning(f"Unexpected error fetching routes for stop {dcode}: {exc}")
-                route_codes = []
-                routes_failed = True
+                logger.warning("Unexpected error fetching routes for stop %s: %s", dcode, exc)
+                raise IettApiError(f"Failed to resolve routes for stop {dcode}") from exc
 
-            res = await asyncio.wait_for(
+            if not route_codes:
+                return []
+
+            return await asyncio.wait_for(
                 fetch_filtered_announcements(set(route_codes), raise_on_error=True),
                 timeout=2.5,
             )
-            if routes_failed and not res:
-                raise IettApiError(f"Failed to resolve routes for stop {dcode}")
-            return res
 
         # Fetch global announcements (routes + SOAP) concurrently with Mobiett stop-specific announcements
         global_anns, stop_anns = await asyncio.gather(
@@ -723,15 +722,14 @@ async def get_stop_announcements(
             )
 
         if global_failed or stop_failed:
-            partial_degraded = True
-            raise SkipCache(combined)
+            return (combined, True)
 
-        return combined
+        return (combined, False)
 
-    announcements_data = await cache_get_or_fetch(
+    announcements_data, is_degraded = await cache_get_or_fetch_strict(
         key, 300, _fetch, stale_ttl=settings.cache_stale_ttl, jitter=True
     )
-    if partial_degraded:
+    if is_degraded:
         response.headers["X-IETT-Announcements-Degraded"] = "partial"
     return [Announcement.model_validate(a) for a in announcements_data]
 

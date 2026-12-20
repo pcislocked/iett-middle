@@ -21,11 +21,20 @@ from app.models.route import (
 )
 from app.models.stop import RouteStop
 from app.services import normalizers, ntcapi_client
-from app.services.cache import SkipCache, cache_get_or_fetch, cache_set
+from app.services.cache import (
+    SkipCache,
+    cache_get_or_fetch,
+    cache_get_or_fetch_strict,
+    cache_get_raw_entry,
+    cache_peek_unexpired,
+    cache_set,
+    track_background_task,
+)
 from app.services.iett_client import IettApiError, IettClient
 from app.services.mobiett_client import MobiettClient
 from app.services.ntcapi_client import NtcApiError
 from app.utils.http import call_optional_async
+from app.utils.lock import LazyLock
 from app.utils.search_normalize import (
     compact_key,
     extract_search_keys,
@@ -522,7 +531,83 @@ def fix_encoding(text: str | None) -> str | None:
     return text
 
 
-_global_anns_negative_until: float = 0.0
+_global_anns_lock = LazyLock()
+_global_anns_inflight: asyncio.Future[tuple[list[dict[str, Any]] | None, Exception | None]] | None = None
+_global_anns_bg_task: asyncio.Task[None] | None = None
+_global_anns_negative_entry: tuple[Any, float, float, float] | None = None
+_global_anns_last_neg_err: Exception | None = None
+
+
+async def _fetch_global_anns_shared(
+    *, check_fresh: bool = True
+) -> tuple[list[dict[str, Any]] | None, Exception | None]:
+    """Coalesced upstream fetch for global announcements decoupled from caller error policy."""
+    global _global_anns_inflight, _global_anns_negative_entry
+    key = "routes:announcements:global"
+
+    async with _global_anns_lock:
+        if check_fresh:
+            cached = await cache_peek_unexpired(key, ignore_entry=_global_anns_negative_entry)
+            if cached is not None and cached[1]:
+                return (cached[0], None)
+
+        if _global_anns_inflight is not None:
+            fut = _global_anns_inflight
+            is_leader = False
+        else:
+            fut = asyncio.get_running_loop().create_future()
+            fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            _global_anns_inflight = fut
+            is_leader = True
+
+    if not is_leader:
+        try:
+            return await asyncio.shield(fut)
+        except asyncio.CancelledError:
+            if fut.cancelled():
+                return await _fetch_global_anns_shared(check_fresh=check_fresh)
+            raise
+
+    try:
+        client = IettClient(get_session())
+        announcements = await asyncio.wait_for(client.get_announcements(), timeout=3.0)
+        raw_items = [a.model_dump() for a in announcements]
+        await cache_set(
+            key,
+            raw_items,
+            settings.cache_ttl_announcements,
+            stale_ttl=settings.cache_stale_ttl,
+            jitter=True,
+        )
+        async with _global_anns_lock:
+            _global_anns_negative_entry = None
+        if not fut.done():
+            fut.set_result((raw_items, None))
+        return (raw_items, None)
+    except (IettApiError, asyncio.TimeoutError) as exc:
+        if not fut.done():
+            fut.set_result((None, exc))
+        return (None, exc)
+    except Exception as exc:
+        if not fut.done():
+            fut.set_exception(exc)
+        raise
+    finally:
+        async with _global_anns_lock:
+            if _global_anns_inflight is fut:
+                if not fut.done():
+                    fut.cancel()
+                _global_anns_inflight = None
+
+
+async def _bg_refresh_global_anns() -> None:
+    """Background stale-while-revalidate refresh for authoritative global announcements."""
+    _, err = await _fetch_global_anns_shared(check_fresh=False)
+    if err is not None:
+        logger.warning(
+            "Background refresh failed for global announcements: %s. Keeping unexpired stale cache.",
+            err,
+        )
 
 
 async def fetch_filtered_announcements(
@@ -530,41 +615,46 @@ async def fetch_filtered_announcements(
     *,
     raise_on_error: bool = False,
 ) -> list[dict]:
-    global _global_anns_negative_until
+    global _global_anns_bg_task, _global_anns_negative_entry, _global_anns_last_neg_err
     route_list = {_normalize_hat_kodu(r) for r in route_list if r.strip()}
     if not route_list:
         return []
 
     key = "routes:announcements:global"
 
-    if raise_on_error and time.monotonic() < _global_anns_negative_until:
-        raise IettApiError("Global announcements upstream recently failed")
-
-    async def _fetch() -> list[dict[str, Any]]:
-        global _global_anns_negative_until
-        client = IettClient(get_session())
-        try:
-            announcements = await asyncio.wait_for(client.get_announcements(), timeout=3.0)
-        except (IettApiError, asyncio.TimeoutError) as exc:
-            if raise_on_error:
-                raise IettApiError(f"Global announcements fetch failed: {exc}") from exc
-            logger.warning(
-                "IETT API failed for global announcements, applying 300s negative cache: %s",
-                exc,
-            )
-            _global_anns_negative_until = time.monotonic() + 300.0
-            await cache_set(key, [], 300)
-            raise SkipCache([])
-        _global_anns_negative_until = 0.0
-        return [a.model_dump() for a in announcements]
-
-    all_anns = await cache_get_or_fetch(
+    cached = await cache_peek_unexpired(
         key,
-        settings.cache_ttl_announcements,
-        _fetch,
-        stale_ttl=settings.cache_stale_ttl,
-        jitter=True,
+        ignore_entry=_global_anns_negative_entry if raise_on_error else None,
     )
+    if cached is not None:
+        all_anns, is_fresh, entry = cached
+        is_negative = (
+            _global_anns_negative_entry is not None and entry is _global_anns_negative_entry
+        )
+        if not is_fresh and not is_negative:
+            async with _global_anns_lock:
+                if _global_anns_inflight is None and (
+                    _global_anns_bg_task is None or _global_anns_bg_task.done()
+                ):
+                    _global_anns_bg_task = asyncio.create_task(_bg_refresh_global_anns())
+                    track_background_task(_global_anns_bg_task)
+    else:
+        items, err = await _fetch_global_anns_shared()
+        if err is not None:
+            if raise_on_error:
+                raise IettApiError(f"Global announcements fetch failed: {err}") from err
+            async with _global_anns_lock:
+                existing = await cache_peek_unexpired(key)
+                if existing is None and _global_anns_last_neg_err is not err:
+                    logger.warning(
+                        "IETT API failed for global announcements, applying 300s negative cache: %s",
+                        err,
+                    )
+                    await cache_set(key, [], 300)
+                    _global_anns_negative_entry = await cache_get_raw_entry(key)
+                    _global_anns_last_neg_err = err
+            return []
+        all_anns = items or []
 
     combined = []
     for ann in all_anns:
@@ -613,10 +703,8 @@ async def get_route_announcements(
     """
     hat_kodu = _normalize_hat_kodu(hat_kodu)
     key = f"routes:announcements:{hat_kodu}"
-    partial_degraded = False
 
-    async def _fetch():
-        nonlocal partial_degraded
+    async def _fetch() -> tuple[list[dict[str, Any]], bool]:
         route_list = {hat_kodu}
         global_failed = False
         stops_failed = False
@@ -652,8 +740,8 @@ async def get_route_announcements(
                 if len(stop_list) > 1:
                     stops_to_check.extend([s["stop_code"] for s in stop_list[1:4]])
 
-        # Deduplicate stops
-        stops_to_check = list(set(stops_to_check))
+        # Deduplicate stops preserving deterministic order
+        stops_to_check = list(dict.fromkeys(stops_to_check))
 
         # 3. Pull from mobiett ybs API concurrently
         stop_anns = []
@@ -690,7 +778,7 @@ async def get_route_announcements(
                                             "message": sub_msg,
                                         }
                                     )
-            if failed_stop_fetches == len(stops_to_check):
+            if failed_stop_fetches > 0:
                 stops_failed = True
 
         # 4. Merge and deduplicate
@@ -704,26 +792,25 @@ async def get_route_announcements(
                 seen_messages.add(msg)
                 final_anns.append(ann)
 
-        if global_failed and (stops_failed or not final_anns):
+        if (global_failed and stops_failed) or ((global_failed or stops_failed) and not final_anns):
             raise HTTPException(
                 status_code=502,
                 detail="Hat duyuruları alınırken geçici bir hata oluştu.",
             )
 
         if global_failed or stops_failed:
-            partial_degraded = True
-            raise SkipCache(final_anns)
+            return (final_anns, True)
 
-        return final_anns
+        return (final_anns, False)
 
-    data = await cache_get_or_fetch(
+    data, is_degraded = await cache_get_or_fetch_strict(
         key,
         settings.cache_ttl_announcements,
         _fetch,
         stale_ttl=settings.cache_stale_ttl,
         jitter=True,
     )
-    if partial_degraded:
+    if is_degraded:
         response.headers["X-IETT-Announcements-Degraded"] = "partial"
     return data
 

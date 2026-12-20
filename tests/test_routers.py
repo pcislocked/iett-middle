@@ -2229,10 +2229,10 @@ class TestStopAnnouncements:
 
         r = client.get("/v1/stops/260211/announcements")
         assert r.status_code == 200
+        assert r.headers.get("X-IETT-Announcements-Degraded") == "partial"
         data = r.json()
-        assert len(data) == 2
-        assert "Global Only" in [d["message"] for d in data]
-        assert "Local Only" in [d["message"] for d in data]
+        assert len(data) == 1
+        assert data[0]["message"] == "Local Only"
 
 
 class TestAracAutoDetailAndSuggest:

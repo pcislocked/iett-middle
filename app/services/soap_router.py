@@ -51,6 +51,11 @@ def _retry_delay(header: str | None) -> float:
     return 60.0
 
 
+def parse_retry_after(header: str | None) -> float:
+    """Public helper to parse Retry-After delay seconds or HTTP date."""
+    return _retry_delay(header)
+
+
 class ProxyEndpoint:
     """Tracks health, spacing, and sliding-window quota for an individual proxy gateway."""
 
@@ -160,6 +165,8 @@ class SoapRouteManager:
         self,
         candidate_urls: list[str],
         excluded_urls: set[str],
+        *,
+        max_wait: float | None = None,
     ) -> tuple[ProxyEndpoint, float]:
         """Select the least-recently-used available proxy with per-proxy quota enforcement."""
         async with self._lock:
@@ -211,12 +218,30 @@ class SoapRouteManager:
             best_ep, best_wait = min(
                 ready_candidates, key=lambda pair: (pair[1], pair[0].last_call)
             )
+            if max_wait is not None and best_wait > max_wait:
+                from app.services.iett_client import IettApiError
+
+                raise IettApiError(
+                    f"SOAP proxy spacing wait ({best_wait:.2f}s) exceeds caller budget ({max_wait:.2f}s)."
+                )
             # Reserve the rate-limit slot atomically under self._lock so concurrent
             # callers cannot observe stale last_call/history and stampede the same proxy.
             scheduled_at = time.monotonic() + best_wait
             best_ep.last_call = scheduled_at
             best_ep.history.append(scheduled_at)
             return best_ep, best_wait
+
+    async def acquire_proxy(
+        self,
+        candidate_urls: list[str],
+        excluded_urls: set[str],
+        *,
+        max_wait: float | None = None,
+    ) -> tuple[ProxyEndpoint, float]:
+        """Atomically reserve an available proxy endpoint respecting shared gateway quotas."""
+        return await self._select_available_proxy(
+            candidate_urls, excluded_urls, max_wait=max_wait
+        )
 
     def _check_throttle(self) -> None:
         if time.monotonic() < self._throttled_until:
