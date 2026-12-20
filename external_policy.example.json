@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "api_keys": [
+    {
+      "id": "example-app",
+      "secret": "replace-with-strong-random-secret",
+      "enabled": true,
+      "rpm": 30,
+      "distinct_routes_5m": 15,
+      "allowed_surfaces": [
+        "rest",
+        "mcp"
+      ],
+      "allow_foreign_mcp": true,
+      "allowed_routes": [
+        "14M",
+        "500T"
+      ],
+      "expires_at": null
+    }
+  ],
+  "legacy_grace_rules": [
+    {
+      "id": "example-legacy-client",
+      "enabled": true,
+      "deprecated_at": "2026-12-20T00:00:00Z",
+      "expires_at": "2027-01-20T00:00:00Z",
+      "user_agent_exact": "ExampleTransitWidget/1.0",
+      "allowed_cidrs": [
+        "198.51.100.0/24"
+      ],
+      "allowed_countries": [
+        "TR"
+      ],
+      "allowed_routes": [
+        "14M",
+        "500T"
+      ],
+      "rpm": 20,
+      "distinct_routes_5m": 5
+    }
+  ]
+}

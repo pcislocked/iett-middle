@@ -1,27 +1,60 @@
-PUBLIC USAGE POLICY — iett-middle / iett.pcislocked.net
-========================================================
+PUBLIC USAGE POLICY — iett-middle / iett.pcislocked.net / iettapi.pcislocked.net
+=================================================================================
 
 Effective Date: 2026-12-20
 Operator Contact: admin@pcislocked.net
 Repository: https://github.com/pcislocked/iett-middle
+AI & Developer Discovery Guide: https://iettapi.pcislocked.net/llms.txt
+Machine-Readable Policy: https://iettapi.pcislocked.net/v1/policy
 Upstream Proxy & Rate-Limit Notice: https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md
 
-1. CURRENT ACCESS STATUS (TEMPORARY LOCKDOWN)
----------------------------------------------
-Unauthenticated external API access (formerly exposed at iettapi.pcislocked.net)
-has been closed following severe automated scraping across all 811 Istanbul
-transit lines, which degraded service availability and triggered upstream IP
-restrictions.
+1. HOSTED ACCESS MODEL (v0.5.0.3 CONTROLLED EXTERNAL ACCESS)
+------------------------------------------------------------
+Following earlier automated scraping across all 811 Istanbul transit lines,
+hosted access under pcislocked.net is strictly partitioned into two surfaces:
 
-At this time, the hosted backend at https://iett.pcislocked.net serves only the
-official iett-pwa web application via same-origin requests. Automated clients,
-third-party websites, cron jobs, Cloudflare Workers, Google Apps Scripts, and
-database/server pollers (e.g. pg_net, curl, headless browsers) are blocked.
+  a) https://iett.pcislocked.net/v1/* (PWA-Only, Same-Origin):
+     Strictly reserved for the official iett-pwa web application via same-origin
+     browser requests. Automated clients, scripts, bots, and forged headers
+     targeting this origin are blocked (403/429).
 
-2. SELF-HOSTING FOR YOUR OWN PROJECTS
+  b) https://iettapi.pcislocked.net (Controlled External Gateway):
+     - Public Rate-Limited MCP (`POST /mcp`, Streamable HTTP 2025-06-18):
+       Available for AI assistants using 8 bounded read-only transit tools.
+       * Turkey (TR) keyless limits: 30 tool calls/min, 15 distinct routes/5m per IP.
+       * International (non-TR, M1 default) keyless limits: 20 tool calls/min,
+         10 distinct routes/5m per IP, sharing a 60 tool calls/min global pool.
+       * During abusive international spikes, non-TR `/mcp` may temporarily
+         require an `X-API-Key` (M2 emergency switch).
+     - Scoped REST API (`GET /v1/*` with `X-API-Key`):
+       Available for respectful, low-volume personal scripts, hobbyist widgets,
+       and small community tools with per-key rate and route quotas.
+     - Time-Limited Phase 1 Legacy Grace Migration:
+       Selected previously known low-volume community clients may receive a
+       strictly time-bounded migration grace window (signaled via RFC 9745
+       Deprecation and RFC 8594 Sunset headers) before transitioning to an
+       `X-API-Key` or self-hosting.
+     - Public Discovery Endpoints:
+       `GET /llms.txt`, `GET /v1/policy`, and `GET /` are publicly readable.
+
+External traffic shares a strictly bounded upstream dispatch budget so hosted
+`iett-pwa` commuters always retain priority.
+
+2. REQUESTING A SCOPED REST API KEY (`X-API-Key`)
+-------------------------------------------------
+If you run a respectful, low-volume personal or community transit tool, email
+admin@pcislocked.net privately with:
+  - Application/tool name and brief description
+  - Expected request rate (requests/minute)
+  - Target route codes or stop codes
+
+Do NOT post API keys, private IP addresses, or client credentials in public
+GitHub issues.
+
+3. SELF-HOSTING FOR YOUR OWN PROJECTS
 -------------------------------------
 iett-middle is open-source software. If you want to build your own dashboard,
-bot, Home Assistant integration, or transit app:
+continuous monitor, bot, Home Assistant integration, or high-volume transit app:
   - Deploy your own instance of iett-middle on your own infrastructure.
   - Respect Istanbul Metropolitan Municipality (IBB) / IETT upstream services:
     keep caching enabled, enforce outbound rate limits, and never sweep all
@@ -29,22 +62,21 @@ bot, Home Assistant integration, or transit app:
   - Follow the IBB Open Data CC BY 4.0 license attribution requirements:
     https://data.ibb.gov.tr/license
 
-3. PROHIBITED BEHAVIOR
+4. PROHIBITED BEHAVIOR
 ----------------------
 Against hosted instances operated under pcislocked.net:
   - Bulk route or stop enumeration (e.g. polling dozens/hundreds of routes
-    continuously).
-  - Forging browser/client headers to bypass same-origin access controls.
+    or sweeping all 811 lines).
+  - Running tight retry loops on HTTP 403 or 429 responses (always honor
+    Retry-After headers and back off immediately).
+  - Passing `?force=true` or probing blocked internal/bulk endpoints
+    (`/v1/fleet`, `/v1/fleet/refresh`, `/v1/arac/*`, `/v1/traffic/segments`,
+    `/v1/stops/*/arrivals/raw`, `/health`, `/docs`).
+  - Forging browser/client headers to bypass same-origin controls on
+    iett.pcislocked.net.
   - Using cloud/serverless workers, headless browsers, or rotated IPs to
     circumvent rate limits.
   - Republishing hosted endpoints as a public proxy backend for third-party apps.
-
-4. FUTURE CONTROLLED ACCESS / EXCEPTIONS
-----------------------------------------
-This lockdown is a defensive measure while automated abuse detection and scoped
-access controls are being built. Respectful, low-volume community/hobbyist
-projects (single-commuter scripts, small student/personal tools) may be eligible
-for scoped exception keys in a future release (v0.5.0.3+).
 
 5. UPSTREAM OPERATORS & CONTACT
 -------------------------------
@@ -57,3 +89,6 @@ regarding traffic bearing the iett-middle User-Agent, please contact:
 
 We respond promptly and can adjust outbound rate limits or pause upstream calls
 immediately upon request.
+
+Attribution: Contains public sector information licensed under CC BY 4.0
+(https://data.ibb.gov.tr/license).

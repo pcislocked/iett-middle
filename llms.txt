@@ -1,0 +1,78 @@
+# iett-middle / iettapi.pcislocked.net
+
+> Read-only Istanbul public bus transit (IETT) data gateway powered by `iett-middle`. Provides a public rate-limited Streamable HTTP MCP server for AI assistants and scoped `X-API-Key` REST access for low-volume personal and community tools.
+
+## Base URLs
+
+- **MCP Endpoint (Recommended for AI Assistants):** `https://iettapi.pcislocked.net/mcp`
+- **Scoped REST API (`X-API-Key` required):** `https://iettapi.pcislocked.net/v1/*`
+- **Machine-Readable Policy:** `https://iettapi.pcislocked.net/v1/policy`
+- **This Guide:** `https://iettapi.pcislocked.net/llms.txt`
+- **PWA-Only Origin (Do NOT call externally):** `https://iett.pcislocked.net/v1/*` — strictly reserved for same-origin `iett-pwa` browser traffic (`403` for automated clients).
+
+## Recommended Path for AI Assistants: Streamable HTTP MCP
+
+Connect using stateless Streamable HTTP (`POST https://iettapi.pcislocked.net/mcp`, MCP protocol revision `2025-06-18`).
+
+- **Required Headers:** `Content-Type: application/json`, `Accept: application/json, text/event-stream` (optional `MCP-Protocol-Version: 2025-06-18`, optional `X-API-Key` for keyed access).
+- **Body Limit:** `16 KiB` maximum JSON-RPC request payload; single JSON-RPC objects only (batch arrays are rejected).
+- **HTTP Semantics:** `200` for JSON-RPC responses, `202` for notifications (e.g., `notifications/initialized`), `405` for `GET`/`DELETE`, `429` with `Retry-After` for transport rate limits.
+
+### Available Read-Only MCP Tools (8)
+
+1. `search_stops` — Search Istanbul bus stops by name or stop code (`query`, optional `limit`).
+2. `get_nearby_stops` — Find nearby bus stops for a `(lat, lon)` coordinate (`lat`, `lon`, optional `radius_m`, `limit`).
+3. `get_stop_arrivals` — Get live estimated bus arrivals at a stop (`stop_code`, optional `via_stop_code`).
+4. `search_routes` — Search IETT bus routes by route code (e.g., `14M`, `500T`) or name (`query`, optional `limit`).
+5. `get_route_buses` — Get live bus GPS positions for a single route (`route_code`).
+6. `get_route_schedule` — Get planned departure timetable for a route (`route_code`, optional `day_type`, `direction`, `limit`).
+7. `get_announcements` — Get active service disruption announcements (`route_code` or `stop_code`, or omit both for global notices; optional `limit`).
+8. `get_traffic_index` — Get the current Istanbul citywide traffic congestion index (%).
+
+### Minimal JSON-RPC Example
+
+Initialize:
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"example-agent","version":"1.0"}}}
+```
+
+Call a tool:
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_stop_arrivals","arguments":{"stop_code":"301341"}}}
+```
+
+## Public MCP Rate Limits
+
+- **Turkey (TR) Public Keyless `/mcp`:** `30` tool calls/minute and `15` distinct routes per 5 minutes per IP.
+- **International (Non-TR, M1 Default) Public Keyless `/mcp`:** `20` tool calls/minute and `10` distinct routes per 5 minutes per IP, plus a shared `60` tool calls/minute global international pool.
+- **Control Requests (`initialize`, `tools/list`, `ping`):** `60` requests/minute per IP.
+- **M2 Emergency Switch Notice:** During sustained international abuse, anonymous non-TR `/mcp` access may temporarily switch to require an `X-API-Key` (`MCP_REQUIRE_API_KEY_FOR_FOREIGN=true`), while TR keyless `/mcp` and keyed international callers continue operating normally.
+
+## Scoped REST API Access (`X-API-Key`)
+
+Direct access to `https://iettapi.pcislocked.net/v1/*` requires an `X-API-Key` header (except `GET /v1/policy`, `GET /llms.txt`, and `GET /`).
+
+- **Who Qualifies:** Respectful, low-volume personal scripts, hobbyist widgets, and small community tools.
+- **How to Request a Key:** Email **`admin@pcislocked.net`** privately with:
+  1. Application / tool name and brief description
+  2. Expected request rate (requests/minute)
+  3. Target route codes or stop codes
+- **Privacy Rule:** Never post API keys, private IP addresses, or client credentials in public GitHub issues.
+
+## Backoff, Prohibited Behavior & Self-Hosting
+
+- **Respect `429` & `Retry-After`:** Back off immediately when receiving `429` or `403`. Never run tight retry loops on `403` or `429`.
+- **No Bulk Scraping:** Sweeping or polling all ~811 Istanbul routes is strictly prohibited.
+- **Blocked Endpoints & Parameters:** Do not send `?force=true` or request internal/bulk paths (`/v1/fleet`, `/v1/fleet/refresh`, `/v1/arac/*`, `/v1/traffic/segments`, `/v1/stops/*/arrivals/raw`, `/health`, `/docs`).
+- **Self-Host for Heavy Workloads:** For custom dashboards, continuous monitoring, or high-volume polling, deploy your own instance of `iett-middle`: https://github.com/pcislocked/iett-middle
+
+## License & Attribution
+
+Data is sourced from Istanbul Metropolitan Municipality (IBB) / IETT under the IBB Open Data License (CC BY 4.0): https://data.ibb.gov.tr/license
+> Contains public sector information licensed under CC BY 4.0.
+
+## Docs
+
+- [Public Usage Policy](https://github.com/pcislocked/iett-middle/blob/master/PUBLIC_USAGE_POLICY.txt)
+- [Upstream Proxy & Rate-Limit Notice](https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md)
+- [Repository](https://github.com/pcislocked/iett-middle)

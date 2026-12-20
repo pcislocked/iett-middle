@@ -10,6 +10,7 @@ expiry.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import math
@@ -17,8 +18,8 @@ import re
 import time
 from collections import deque
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any
+from contextlib import AsyncExitStack, asynccontextmanager
+from typing import TYPE_CHECKING, Any, Literal
 
 import aiohttp
 
@@ -55,12 +56,27 @@ _gov_sem_loop: asyncio.AbstractEventLoop | None = None
 _gov_sem: asyncio.Semaphore | None = None
 _gov_sem_limit: int = 0
 
+request_surface: contextvars.ContextVar[Literal["pwa", "external"]] = contextvars.ContextVar(
+    "request_surface", default="pwa"
+)
+_ext_history: deque[float] = deque()
+_ext_throttle_events: deque[float] = deque(maxlen=2000)
+_ext_sem_loop: asyncio.AbstractEventLoop | None = None
+_ext_sem: asyncio.Semaphore | None = None
+_ext_sem_limit: int = 0
+
 
 def reset_rate_governor() -> None:
     """Reset global outbound NTCAPI limiter & cooldown state (for tests)."""
     global _gov_last_call, _gov_blocked_until, _gov_consecutive_timeouts  # noqa: PLW0603
     global _gov_cooldown_reason, _gov_total_blocks  # noqa: PLW0603
     global _gov_sem, _gov_sem_loop, _gov_sem_limit  # noqa: PLW0603
+    global _ext_sem, _ext_sem_loop, _ext_sem_limit
+    _ext_history.clear()
+    _ext_throttle_events.clear()
+    _ext_sem = None
+    _ext_sem_loop = None
+    _ext_sem_limit = 0
     _gov_history.clear()
     _gov_throttle_events.clear()
     _gov_last_call = 0.0
@@ -88,7 +104,7 @@ def get_governor_status(
 
     rate_window = max(1.0, float(settings.ntcapi_window_seconds))
     rate_cutoff = now - rate_window
-    in_window_requests = sum(1 for ts in _gov_history if ts >= rate_cutoff)
+    in_window_requests = sum(1 for ts in _gov_history if ts > rate_cutoff)
 
     cooldown_remaining = max(0.0, _gov_blocked_until - now)
     cooldown_active = cooldown_remaining > 0.0
@@ -100,6 +116,9 @@ def get_governor_status(
         "throttle_window_seconds": int(throttle_window),
         "in_window_requests": in_window_requests,
         "max_per_window": max(1, int(settings.ntcapi_max_per_window)),
+        "external_in_window_requests": sum(ts > rate_cutoff for ts in _ext_history),
+        "external_max_per_window": max(1, int(settings.external_ntcapi_max_per_window)),
+        "external_recent_throttles": sum(ts >= throttle_cutoff for ts in _ext_throttle_events),
         "window_seconds": rate_window,
         "consecutive_timeouts": _gov_consecutive_timeouts,
         "total_blocks": _gov_total_blocks,
@@ -115,6 +134,17 @@ def _get_concurrency_semaphore() -> asyncio.Semaphore:
         _gov_sem_loop = loop
         _gov_sem_limit = limit
     return _gov_sem
+
+
+def _get_external_semaphore() -> asyncio.Semaphore:
+    global _ext_sem, _ext_sem_loop, _ext_sem_limit
+    loop = asyncio.get_running_loop()
+    limit = max(1, int(settings.external_ntcapi_max_concurrency))
+    if _ext_sem is None or _ext_sem_loop is not loop or _ext_sem_limit != limit:
+        _ext_sem = asyncio.Semaphore(limit)
+        _ext_sem_loop = loop
+        _ext_sem_limit = limit
+    return _ext_sem
 
 
 def _parse_retry_after(raw: str | None) -> float | None:
@@ -205,98 +235,82 @@ def _ntcapi_base_headers() -> dict[str, str]:
     return headers
 
 
+def _check_dispatch_budget(now: float, window: float, is_external: bool) -> None:
+    """Check under _gov_lock, both before queuing and immediately before dispatch."""
+    while _ext_history and now - _ext_history[0] >= window:
+        _ext_history.popleft()
+    if now < _gov_blocked_until:
+        remaining = max(1.0, _gov_blocked_until - now)
+        raise NtcApiError(
+            f"ntcapi outbound calls paused during upstream cooldown ({remaining:.0f}s remaining)"
+        )
+    if is_external and len(_ext_history) >= max(1, int(settings.external_ntcapi_max_per_window)):
+        _ext_throttle_events.append(now)
+        raise ExternalNtcApiBudgetError("ntcapi external rate limit budget exhausted")
+
+
 @asynccontextmanager
 async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
-    """Enforce single-deadline concurrency cap, then atomically commit cooldown/quota/spacing right before dispatch."""
-    global _gov_last_call  # noqa: PLW0603
-
+    """Share one queue deadline and charge both windows only on dispatch."""
+    global _gov_last_call
+    is_external = request_surface.get() == "external"
     max_queue_wait = max(0.0, float(settings.ntcapi_max_queue_wait))
-    start_now = time.monotonic()
-    deadline = (start_now + max_queue_wait) if max_queue_wait > 0 else None
+    deadline = time.monotonic() + max_queue_wait if max_queue_wait else None
+    window = max(1.0, float(settings.ntcapi_window_seconds))
+    max_per_window = max(1, int(settings.ntcapi_max_per_window))
+    min_interval = max(0.0, float(settings.ntcapi_min_interval))
 
-    # Fast pre-check so callers fail immediately during active cooldown without queuing
     async with _gov_lock:
-        now = time.monotonic()
-        if now < _gov_blocked_until:
-            remaining = max(1.0, _gov_blocked_until - now)
-            raise NtcApiError(
-                f"ntcapi outbound calls paused during upstream cooldown ({remaining:.0f}s remaining)"
-            )
+        _check_dispatch_budget(time.monotonic(), window, is_external)
 
-    # Acquire concurrency semaphore first within the single queue deadline
-    sem = _get_concurrency_semaphore()
-    if deadline is not None:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            _record_throttle_event()
-            raise NtcApiError(
-                f"ntcapi outbound queue congested (exceeded {max_queue_wait:.1f}s cap)"
-            )
-        try:
-            await asyncio.wait_for(sem.acquire(), timeout=rem)
-        except TimeoutError as exc:
-            _record_throttle_event()
-            raise NtcApiError(
-                f"ntcapi outbound concurrency queue congested (exceeded {max_queue_wait:.1f}s cap)"
-            ) from exc
-    else:
-        await sem.acquire()
+    # The stack releases every acquired slot, including on cancellation between queues.
+    async with AsyncExitStack() as slots:
+        for external_queue in (True, False) if is_external else (False,):
+            sem = _get_external_semaphore() if external_queue else _get_concurrency_semaphore()
+            remaining = deadline - time.monotonic() if deadline is not None else None
+            try:
+                if remaining is not None and remaining <= 0:
+                    raise TimeoutError
+                async with asyncio.timeout(remaining):
+                    await slots.enter_async_context(sem)
+            except TimeoutError as exc:
+                if external_queue:
+                    _ext_throttle_events.append(time.monotonic())
+                    raise ExternalNtcApiBudgetError(
+                        "ntcapi external concurrency queue congested"
+                    ) from exc
+                _record_throttle_event()
+                raise NtcApiError(
+                    f"ntcapi outbound concurrency queue congested (exceeded {max_queue_wait:.1f}s cap)"
+                ) from exc
 
-    try:
-        # Atomically recheck cooldown, sliding-window quota, and spacing immediately before dispatch.
-        # Quota is NEVER reserved before sleeping, so cancellation never burns budget.
         while True:
-            wait_sec = 0.0
             async with _gov_lock:
                 now = time.monotonic()
-                if now < _gov_blocked_until:
-                    remaining = max(1.0, _gov_blocked_until - now)
-                    raise NtcApiError(
-                        f"ntcapi outbound calls paused during upstream cooldown ({remaining:.0f}s remaining)"
-                    )
-
-                window = max(1.0, float(settings.ntcapi_window_seconds))
-                max_per_window = max(1, int(settings.ntcapi_max_per_window))
-                min_interval = max(0.0, float(settings.ntcapi_min_interval))
-
-                while _gov_history and (now - _gov_history[0]) >= window:
+                while _gov_history and now - _gov_history[0] >= window:
                     _gov_history.popleft()
-
+                _check_dispatch_budget(now, window, is_external)
                 if len(_gov_history) >= max_per_window:
                     _record_throttle_event(now)
-                    logger.warning(
-                        "ntcapi: outbound rate limit budget exhausted (%d req / %.0fs); failing fast to fallbacks",
-                        max_per_window,
-                        window,
-                    )
                     raise NtcApiError(
                         f"ntcapi outbound rate limit budget exhausted ({max_per_window} req / {window:.0f}s)"
                     )
 
-                wait_sec = (
-                    max(0.0, (_gov_last_call + min_interval) - now) if min_interval > 0 else 0.0
-                )
+                wait_sec = _gov_last_call + min_interval - now if min_interval else 0.0
+                if deadline is not None and now + max(0.0, wait_sec) > deadline:
+                    _record_throttle_event(now)
+                    raise NtcApiError(
+                        f"ntcapi outbound pacing queue congested (exceeded {max_queue_wait:.1f}s cap)"
+                    )
                 if wait_sec <= 0.0:
                     _gov_last_call = now
                     _gov_history.append(now)
+                    if is_external:
+                        _ext_history.append(now)
                     break
-
-                if deadline is not None and (now + wait_sec) > deadline:
-                    _record_throttle_event(now)
-                    logger.warning(
-                        "ntcapi: outbound pacing queue wait %.2fs exceeds cap %.2fs; failing fast",
-                        wait_sec,
-                        max_queue_wait,
-                    )
-                    raise NtcApiError(
-                        f"ntcapi outbound pacing queue congested ({wait_sec:.1f}s > {max_queue_wait:.1f}s)"
-                    )
-
             await asyncio.sleep(wait_sec)
 
         yield
-    finally:
-        sem.release()
 
 
 def _normalize_kapino(raw: Any) -> str:
@@ -458,6 +472,10 @@ async def _call_service(
 
 class NtcApiError(Exception):
     """Raised when an ntcapi call fails."""
+
+
+class ExternalNtcApiBudgetError(NtcApiError):
+    """External-only dispatch capacity exhausted."""
 
 
 async def get_stop_arrivals(

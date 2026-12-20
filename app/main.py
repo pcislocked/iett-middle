@@ -8,24 +8,89 @@ import logging
 import sys
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import aiohttp
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
 from app.config import settings
 from app.deps import cancel_fleet_refresh_task, close_session, limiter, set_session
-from app.routers import announcements, arac, fleet, garages, routes, stops, traffic
+from app.routers import announcements, arac, fleet, garages, mcp, routes, stops, traffic
 
 logger = logging.getLogger(__name__)
 _outgoing = logging.getLogger("iett.outgoing")
 _outgoing.setLevel(logging.INFO)
+
+_LLMS_TXT_PATH = Path(__file__).resolve().parent.parent / "llms.txt"
+_LLMS_TXT_FALLBACK = (
+    "# iett-middle\n\n"
+    "Read-only Istanbul IETT transit gateway.\n"
+    "MCP: https://iettapi.pcislocked.net/mcp (Streamable HTTP 2025-06-18)\n"
+    "Policy: https://iettapi.pcislocked.net/v1/policy\n"
+    "Contact: admin@pcislocked.net\n"
+)
+
+
+def _load_llms_txt() -> str:
+    try:
+        return _LLMS_TXT_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return _LLMS_TXT_FALLBACK
+
+
+_LLMS_TXT_CONTENT = _load_llms_txt()
+
+_rate_limit_warn_last: float = 0.0
+_rate_limit_warn_suppressed: int = 0
+
+
+def _log_throttled_rate_limit(method: str, path: str, client_key: str, detail: str) -> None:
+    """Emit throttled 429 summary logs so high-volume bursts do not flood container stdout."""
+    global _rate_limit_warn_last, _rate_limit_warn_suppressed  # noqa: PLW0603
+    now = time.monotonic()
+    interval = max(0.0, float(settings.rate_limit_log_interval_seconds))
+    if interval > 0 and (now - _rate_limit_warn_last) < interval:
+        _rate_limit_warn_suppressed += 1
+        return
+    suppressed = _rate_limit_warn_suppressed
+    _rate_limit_warn_suppressed = 0
+    _rate_limit_warn_last = now
+    suffix = f" (+{suppressed} suppressed)" if suppressed else ""
+    logger.warning(
+        "\033[33m[RateLimit]\033[0m 429 Too Many Requests: %s %s from %s (%s)%s",
+        method,
+        path,
+        client_key,
+        detail,
+        suffix,
+    )
+
+
+class _SuppressHighVolumeStatusFilter(logging.Filter):
+    """Drop repetitive 403/429 uvicorn access log lines in production to protect log quotas."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if settings.environment.lower() != "production":
+            return True
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5 and args[4] in (403, 429):
+            return False
+        return True
+
+
+def _configure_high_volume_log_suppression() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _SuppressHighVolumeStatusFilter) for f in access_logger.filters):
+        access_logger.addFilter(_SuppressHighVolumeStatusFilter())
+    logging.getLogger("slowapi").setLevel(logging.ERROR)
+
 
 # ---------------------------------------------------------------------------
 # aiohttp trace hooks — prints every outgoing IETT request in the terminal
@@ -107,6 +172,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
 
     from app.services.betterstack_ips import betterstack_ip_refresh_loop  # noqa: PLC0415
     from app.services.cache import sweep_forever  # noqa: PLC0415
+    from app.services.external_policy import init_external_policy  # noqa: PLC0415
     from app.services.fleet_poller import refresh_fleet_forever  # noqa: PLC0415
     from app.services.notice_poller import notice_poll_loop  # noqa: PLC0415
     from app.services.stop_indexer import index_stops_forever  # noqa: PLC0415
@@ -117,6 +183,8 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     )
 
     app.state.start_time = time.time()
+    _configure_high_volume_log_suppression()
+    init_external_policy()
 
     connector = aiohttp.TCPConnector(
         resolver=aiohttp.ThreadedResolver() if sys.platform == "win32" else None,
@@ -222,16 +290,10 @@ app = FastAPI(
 
 
 def _rate_limit_handler(request: Request, exc: RateLimitExceeded):
-    from app.deps import get_real_ip  # noqa: PLC0415
+    from app.deps import get_rate_limit_key  # noqa: PLC0415
 
-    client_ip = get_real_ip(request)
-    logger.warning(
-        "\033[33m[RateLimit]\033[0m 429 Too Many Requests: %s %s from %s (%s)",
-        request.method,
-        request.url.path,
-        client_ip,
-        exc.detail,
-    )
+    client_key = get_rate_limit_key(request)
+    _log_throttled_rate_limit(request.method, request.url.path, client_key, str(exc.detail))
     return _rate_limit_exceeded_handler(request, exc)
 
 
@@ -269,6 +331,7 @@ async def add_cache_timestamp_header(request: Request, call_next):
 
 _HEALTH_PATHS = frozenset({"/health", "/healthz", "/v1/health"})
 _DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
+_PUBLIC_DISCOVERY_PATHS = frozenset({"/", "/llms.txt", "/v1/policy"})
 
 
 def _has_same_origin_browser_signal(request: Request) -> bool:
@@ -300,9 +363,19 @@ def _has_same_origin_browser_signal(request: Request) -> bool:
 
 
 def _is_authorized_pwa_api_request(request: Request) -> bool:
-    """Centralized PWA/internal API access check (extensible for scoped consumers in v0.5.0.3)."""
+    """Verify privileged PWA/internal API access (requires trusted proxy peer when token is set)."""
+    from app.deps import is_trusted_pwa_proxy_peer  # noqa: PLC0415
+
+    # Requests explicitly presenting X-API-Key on an external-enabled deployment must always
+    # be evaluated by the external policy engine rather than silently inheriting PWA priority.
+    if settings.enable_external_api_surface and "x-api-key" in request.headers:
+        return False
+
     expected_token = (settings.internal_api_token or "").strip()
     if expected_token:
+        peer_host = request.client.host if request.client else None
+        if not is_trusted_pwa_proxy_peer(peer_host):
+            return False
         supplied_token = request.headers.get("X-IETT-Internal-Token", "")
         if not hmac.compare_digest(supplied_token, expected_token):
             return False
@@ -323,34 +396,100 @@ def _is_authorized_pwa_api_request(request: Request) -> bool:
 
 
 @app.middleware("http")
-async def enforce_internal_api_access(request: Request, call_next):
-    """Restrict /v1/* to iett-pwa clients, hide docs in prod, and guard /health* via Better Stack + internal IPs."""
-    from app.deps import get_real_ip  # noqa: PLC0415
+async def enforce_internal_api_access(request: Request, call_next):  # noqa: C901, PLR0911
+    """Partition PWA vs external API/MCP surfaces, hide prod docs, and guard /health*."""
+    from app.deps import get_real_ip, get_trusted_client_country  # noqa: PLC0415
+    from app.services import external_policy  # noqa: PLC0415
     from app.services.betterstack_ips import is_health_client_allowed  # noqa: PLC0415
+    from app.services.ntcapi_client import request_surface  # noqa: PLC0415
 
     path = request.url.path
+    surface_token = request_surface.set("pwa")
+    try:
+        # 0. Hide OpenAPI / Swagger endpoints in production unless explicitly enabled
+        if (
+            path in _DOCS_PATHS
+            and settings.environment.lower() == "production"
+            and not settings.enable_docs
+        ):
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
 
-    # 0. Hide OpenAPI / Swagger endpoints in production unless explicitly enabled
-    if (
-        path in _DOCS_PATHS
-        and settings.environment.lower() == "production"
-        and not settings.enable_docs
-    ):
-        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        # 1. Health endpoints: continuously refreshed Better Stack probe IPs + private/internal IPs only
+        if path in _HEALTH_PATHS:
+            client_ip = get_real_ip(request)
+            if not is_health_client_allowed(client_ip):
+                return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+            return await call_next(request)
 
-    # 1. Health endpoints: continuously refreshed Better Stack probe IPs + private/internal IPs only
-    if path in _HEALTH_PATHS:
-        client_ip = get_real_ip(request)
-        if not is_health_client_allowed(client_ip):
-            return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+        # 2. Public zero-upstream discovery endpoints
+        if path in _PUBLIC_DISCOVERY_PATHS and request.method in {"GET", "HEAD"}:
+            return await call_next(request)
+
+        # 3. Streamable HTTP MCP surface (handled directly by app.routers.mcp)
+        if path == "/mcp":
+            request_surface.set("external")
+            request.state.surface = "external"
+            return await call_next(request)
+
+        # 4. API endpoints (/v1/* and /time): PWA priority surface vs controlled external surface
+        if path.startswith("/v1/") or path == "/time":
+            if _is_authorized_pwa_api_request(request):
+                request.state.surface = "pwa"
+                request.state.rate_limit_key = get_real_ip(request)
+                return await call_next(request)
+
+            if not settings.enable_external_api_surface:
+                return external_policy.build_generic_403_response()
+
+            request_surface.set("external")
+            request.state.surface = "external"
+            client_ip = get_real_ip(request)
+            country = get_trusted_client_country(request)
+
+            principal, deny_status = external_policy.resolve_external_auth(
+                request,
+                client_ip=client_ip,
+                country=country,
+                transport="rest",
+            )
+            if deny_status == 429:
+                return external_policy.build_rate_limit_429_response(
+                    retry_after=60,
+                    message="Too many failed authentication attempts. Wait 60 seconds before retrying.",
+                )
+            if deny_status is not None or principal is None:
+                return external_policy.build_generic_403_response()
+
+            if not external_policy.is_external_rest_path_allowed(
+                request.method, path, request.query_params
+            ):
+                return external_policy.build_generic_403_response()
+
+            canonical_routes = external_policy.extract_canonical_routes_from_path(
+                path, request.query_params
+            )
+            if not external_policy.is_path_allowed_for_principal(principal, path, canonical_routes):
+                return external_policy.build_generic_403_response()
+
+            if not external_policy.check_principal_rpm(principal.principal_id, principal.rpm):
+                _log_throttled_rate_limit(
+                    request.method, path, principal.principal_id, f"{principal.rpm}/minute"
+                )
+                return external_policy.build_rate_limit_429_response(
+                    retry_after=60,
+                    message="External API rate limit exceeded. Wait 60 seconds before retrying.",
+                )
+
+            request.state.external_principal = principal
+            request.state.rate_limit_key = principal.principal_id
+            response = await call_next(request)
+            if principal.auth_mode == "legacy_grace":
+                external_policy.apply_legacy_deprecation_headers(response.headers, principal)
+            return response
+
         return await call_next(request)
-
-    # 2. API endpoints (/v1/* and /time): require optional shared internal token + iett-pwa client signals
-    if path.startswith("/v1/") or path == "/time":
-        if not _is_authorized_pwa_api_request(request):
-            return JSONResponse(status_code=403, content={"detail": "Forbidden"})
-
-    return await call_next(request)
+    finally:
+        request_surface.reset(surface_token)
 
 
 # Register CORSMiddleware last so it executes outermost and attaches CORS headers even on 429s.
@@ -377,6 +516,64 @@ app.include_router(arac.router, prefix="/v1/arac", tags=["arac"])
 app.include_router(garages.router, prefix="/v1/garages", tags=["garages"])
 app.include_router(traffic.router, prefix="/v1/traffic", tags=["traffic"])
 app.include_router(announcements.router, prefix="/v1/announcements", tags=["announcements"])
+app.include_router(mcp.router, tags=["mcp"])
+
+
+@app.get("/llms.txt", include_in_schema=False)
+@limiter.limit("60/minute")
+async def get_llms_txt(request: Request) -> PlainTextResponse:
+    """Serve canonical LLM/agent discovery and usage guide (zero upstream calls)."""
+    base = settings.external_public_base_url.rstrip("/")
+    return PlainTextResponse(
+        content=_LLMS_TXT_CONTENT,
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "Link": f'<{base}/llms.txt>; rel="canonical"',
+        },
+    )
+
+
+@app.get("/v1/policy", tags=["system"])
+@limiter.limit("60/minute")
+async def get_usage_policy(request: Request) -> JSONResponse:
+    """Return static machine-readable external access and MCP usage policy."""
+    base = settings.external_public_base_url.rstrip("/")
+    contact = (settings.contact_email or "admin@pcislocked.net").strip()
+    return JSONResponse(
+        {
+            "service": "iett-middle",
+            "version": app.version,
+            "llms_txt": f"{base}/llms.txt",
+            "usage_policy_url": settings.usage_policy_url,
+            "proxy_notice_url": settings.proxy_notice_url,
+            "contact": contact,
+            "rest_access": {
+                "auth_header": "X-API-Key",
+                "key_required": True,
+                "how_to_request": f"Email {contact} with app name, expected req/min, and target routes/stops.",
+            },
+            "mcp": {
+                "enabled": bool(settings.enable_mcp),
+                "endpoint": f"{base}/mcp",
+                "transport": "streamable-http-stateless",
+                "protocol_version": mcp.MCP_PROTOCOL_VERSION,
+                "public_limits": {
+                    "tr_rpm": settings.mcp_public_rpm_tr,
+                    "tr_distinct_routes_5m": settings.mcp_public_distinct_routes_tr,
+                    "foreign_rpm": settings.mcp_public_rpm_foreign,
+                    "foreign_distinct_routes_5m": settings.mcp_public_distinct_routes_foreign,
+                    "foreign_global_pool_rpm": settings.mcp_public_global_foreign_rpm,
+                    "foreign_api_key_required": bool(settings.mcp_require_api_key_for_foreign),
+                },
+            },
+            "attribution": "Contains public sector information licensed under IBB Open Data CC BY 4.0.",
+        },
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "Link": f'<{base}/llms.txt>; rel="describedby"',
+        },
+    )
 
 
 @app.get("/v1/time", tags=["system"])
@@ -458,10 +655,25 @@ async def health(request: Request):
         "background_tasks": tasks_status,
         "cache": get_cache_stats(),
         "watchdog": watchdog_status,
+        "mcp": mcp.get_mcp_stats(),
     }
 
 
 @app.get("/", include_in_schema=False)
 @limiter.limit("60/minute")
 async def root(request: Request):
-    return {"service": "iett-middle", "docs": "/docs"}
+    base = settings.external_public_base_url.rstrip("/")
+    return JSONResponse(
+        {
+            "service": "iett-middle",
+            "version": app.version,
+            "docs": "/docs" if settings.enable_docs else "/llms.txt",
+            "llms_txt": "/llms.txt",
+            "policy": "/v1/policy",
+            "mcp": "/mcp" if settings.enable_mcp else None,
+        },
+        headers={
+            "Cache-Control": "public, max-age=3600",
+            "Link": f'<{base}/llms.txt>; rel="describedby"',
+        },
+    )
