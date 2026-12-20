@@ -6,8 +6,8 @@ import hashlib
 import hmac
 import ipaddress
 import logging
+import os
 import re
-import secrets
 import time
 from collections import OrderedDict, deque
 from collections.abc import Mapping
@@ -213,7 +213,7 @@ def load_external_policy_file(path: str) -> ExternalPolicy:
 
 _EMPTY = ExternalPolicy(False, True, (), ())
 _policy = _EMPTY
-_ephemeral_key = secrets.token_bytes(32)
+_ephemeral_salt = os.urandom(32)
 
 
 def init_external_policy() -> ExternalPolicy:
@@ -299,25 +299,25 @@ def resolve_external_auth(
     if keys:
         if len(keys) == 1 and policy.loaded_ok:
             supplied = keys[0].encode()
-            for key in policy.api_keys:
-                if not hmac.compare_digest(supplied, key.secret.encode()):
+            for rule in policy.api_keys:
+                if not hmac.compare_digest(supplied, rule.secret.encode()):
                     continue
                 if (
-                    key.enabled
-                    and (key.expires_at is None or now < key.expires_at)
-                    and (key.allow_rest if transport == "rest" else key.allow_mcp)
+                    rule.enabled
+                    and (rule.expires_at is None or now < rule.expires_at)
+                    and (rule.allow_rest if transport == "rest" else rule.allow_mcp)
                 ):
                     return ExternalPrincipal(
-                        f"key:{key.id}",
+                        f"key:{rule.id}",
                         "api_key",
-                        key.id,
-                        key.rpm,
-                        key.distinct_routes_5m,
-                        key.allowed_routes,
-                        key.allowed_paths,
-                        key.allow_rest,
-                        key.allow_mcp,
-                        key.allow_foreign_mcp,
+                        rule.id,
+                        rule.rpm,
+                        rule.distinct_routes_5m,
+                        rule.allowed_routes,
+                        rule.allowed_paths,
+                        rule.allow_rest,
+                        rule.allow_mcp,
+                        rule.allow_foreign_mcp,
                     ), None
                 break
         return None, 403 if check_auth_failure_allowed(client_ip) else 429
@@ -481,6 +481,6 @@ def apply_legacy_deprecation_headers(headers: MutableHeaders, principal: Externa
 
 
 def pseudonymize_ip(client_ip: str) -> str:
-    pepper = (settings.external_log_pseudonym_pepper or "").encode("utf-8") or _ephemeral_key
-    key = hashlib.sha256(pepper).digest()[:32]
-    return hashlib.blake2b(client_ip.encode("utf-8"), key=key, digest_size=6).hexdigest()
+    raw_salt = (settings.external_log_pseudonym_salt or "").encode("utf-8") or _ephemeral_salt
+    digest_salt = hashlib.sha256(raw_salt).digest()[:16]
+    return hashlib.blake2b(client_ip.encode("utf-8"), salt=digest_salt, digest_size=6).hexdigest()

@@ -44,7 +44,7 @@ Call a tool:
 ## Public MCP Rate Limits
 
 - **Turkey (TR) Public Keyless `/mcp`:** `30` tool calls/minute and `15` distinct routes per 5 minutes per IP.
-- **International (Non-TR, M1 Default) Public Keyless `/mcp`:** `20` tool calls/minute and `10` distinct routes per 5 minutes per IP, plus a shared `60` tool calls/minute global international pool.
+- **International (Non-TR, M1 Default) Public Keyless `/mcp`:** `30` tool calls/minute and `15` distinct routes per 5 minutes per IP, plus a shared `180` tool calls/minute global international pool.
 - **Control Requests (`initialize`, `tools/list`, `ping`):** `60` requests/minute per IP.
 - **M2 Emergency Switch Notice:** During sustained international abuse, anonymous non-TR `/mcp` access may temporarily switch to require an `X-API-Key` (`MCP_REQUIRE_API_KEY_FOR_FOREIGN=true`), while TR keyless `/mcp` and keyed international callers continue operating normally.
 

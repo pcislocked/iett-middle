@@ -22,8 +22,8 @@ hosted access under pcislocked.net is strictly partitioned into two surfaces:
      - Public Rate-Limited MCP (`POST /mcp`, Streamable HTTP 2025-06-18):
        Available for AI assistants using 8 bounded read-only transit tools.
        * Turkey (TR) keyless limits: 30 tool calls/min, 15 distinct routes/5m per IP.
-       * International (non-TR, M1 default) keyless limits: 20 tool calls/min,
-         10 distinct routes/5m per IP, sharing a 60 tool calls/min global pool.
+       * International (non-TR, M1 default) keyless limits: 30 tool calls/min,
+         15 distinct routes/5m per IP, sharing a 180 tool calls/min global pool.
        * During abusive international spikes, non-TR `/mcp` may temporarily
          require an `X-API-Key` (M2 emergency switch).
      - Scoped REST API (`GET /v1/*` with `X-API-Key`):
