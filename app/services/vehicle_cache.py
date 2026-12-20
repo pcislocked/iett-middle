@@ -419,15 +419,20 @@ def upsert_vehicle(
         )
 
 
-def upsert_vehicles_batch(items: list[dict[str, Any]]) -> None:
-    if not items:
+def upsert_vehicles_batch(
+    items: list[dict[str, Any]],
+    *,
+    plate_clears: list[tuple[str, str]] | None = None,
+) -> None:
+    if not items and not plate_clears:
         return
 
     now = time.time()
-    # Coalesce multiple entries for the same vehicle within one batch in FIFO order
-    # so only the final accepted plate for each vehicle claims ownership.
+    # Coalesce multiple entries for the same vehicle within one batch while tracking
+    # explicit plate assignment order independently from hash-only updates.
     by_kapino: dict[str, tuple[str, str, str | None, str | None, str | None, float | None, float]] = {}
-    for item in items:
+    plate_seq_by_kapino: dict[str, int] = {}
+    for seq_idx, item in enumerate(items):
         door = item.get("doorNumber") or item.get("door_number") or item.get("kapino")
         if not door:
             continue
@@ -439,7 +444,7 @@ def upsert_vehicles_batch(items: list[dict[str, Any]]) -> None:
         h_val = item.get("value") or item.get("hash_value")
         h_ts = now if h_val else None
 
-        prev = by_kapino.pop(clean_k, None)
+        prev = by_kapino.get(clean_k)
         merged_plate = str(plate).strip() if plate else (prev[2] if prev else None)
         merged_clean_p = clean_p if clean_p else (prev[3] if prev else None)
         merged_hash = str(h_val) if h_val else (prev[4] if prev else None)
@@ -453,15 +458,19 @@ def upsert_vehicles_batch(items: list[dict[str, Any]]) -> None:
             merged_h_ts,
             now,
         )
+        if clean_p:
+            plate_seq_by_kapino[clean_k] = seq_idx
 
-    if not by_kapino:
-        return
-
-    # Track the latest claimant per clean_plate across final coalesced rows (FIFO order)
+    # Track the latest explicit plate claimant per clean_plate using plate_seq_by_kapino
+    # so a subsequent hash-only update for an earlier claimant never steals plate ownership.
     latest_plate_owner: dict[str, str] = {}
+    latest_plate_seq: dict[str, int] = {}
     for clean_k, _, _, clean_p, _, _, _ in by_kapino.values():
         if clean_p:
-            latest_plate_owner[clean_p] = clean_k
+            p_seq = plate_seq_by_kapino.get(clean_k, -1)
+            if p_seq >= latest_plate_seq.get(clean_p, -1):
+                latest_plate_seq[clean_p] = p_seq
+                latest_plate_owner[clean_p] = clean_k
 
     # Strip displaced plates from superseded rows within the same batch before committing
     rows = [
@@ -478,8 +487,42 @@ def upsert_vehicles_batch(items: list[dict[str, Any]]) -> None:
     ]
     displace_params = [(now, clean_p, owner_k) for clean_p, owner_k in latest_plate_owner.items()]
 
+    targeted_clears: list[tuple[float, str, str]] = []
+    wildcard_clears: list[tuple[float, str]] = []
+    if plate_clears:
+        for target_k, expected_p in plate_clears:
+            clean_target_p = _clean_str(expected_p) if expected_p else ""
+            if not clean_target_p:
+                continue
+            clean_target_k = _clean_str(target_k) if target_k else ""
+            if clean_target_k:
+                targeted_clears.append((now, clean_target_k, clean_target_p))
+            else:
+                wildcard_clears.append((now, clean_target_p))
+
+    if not rows and not targeted_clears and not wildcard_clears:
+        return
+
     conn = get_db_connection()
     with _write_lock, conn:
+        if targeted_clears:
+            conn.executemany(
+                """
+                UPDATE vehicle_cache
+                SET plate = NULL, clean_plate = NULL, updated_at = ?
+                WHERE clean_kapino = ? AND clean_plate = ?;
+                """,
+                targeted_clears,
+            )
+        if wildcard_clears:
+            conn.executemany(
+                """
+                UPDATE vehicle_cache
+                SET plate = NULL, clean_plate = NULL, updated_at = ?
+                WHERE clean_plate = ?;
+                """,
+                wildcard_clears,
+            )
         if displace_params:
             conn.executemany(
                 """
@@ -489,22 +532,23 @@ def upsert_vehicles_batch(items: list[dict[str, Any]]) -> None:
                 """,
                 displace_params,
             )
-        conn.executemany(
-            """
-            INSERT INTO vehicle_cache (
-                clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
+        if rows:
+            conn.executemany(
+                """
+                INSERT INTO vehicle_cache (
+                    clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(clean_kapino) DO UPDATE SET
+                    door_number = COALESCE(excluded.door_number, vehicle_cache.door_number),
+                    plate = COALESCE(excluded.plate, vehicle_cache.plate),
+                    clean_plate = COALESCE(excluded.clean_plate, vehicle_cache.clean_plate),
+                    hash_value = COALESCE(excluded.hash_value, vehicle_cache.hash_value),
+                    hash_updated_at = COALESCE(excluded.hash_updated_at, vehicle_cache.hash_updated_at),
+                    updated_at = excluded.updated_at;
+                """,
+                rows,
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(clean_kapino) DO UPDATE SET
-                door_number = COALESCE(excluded.door_number, vehicle_cache.door_number),
-                plate = COALESCE(excluded.plate, vehicle_cache.plate),
-                clean_plate = COALESCE(excluded.clean_plate, vehicle_cache.clean_plate),
-                hash_value = COALESCE(excluded.hash_value, vehicle_cache.hash_value),
-                hash_updated_at = COALESCE(excluded.hash_updated_at, vehicle_cache.hash_updated_at),
-                updated_at = excluded.updated_at;
-            """,
-            rows,
-        )
 
 
 def get_vehicle(query: str) -> dict[str, Any] | None:

@@ -307,9 +307,13 @@ async def suggest_arac_bus(
                     "search": q,
                 },
             )
-            if isinstance(payload, dict) and payload.get("isSuccess"):
-                items = payload.get("data", [])
-                if isinstance(items, list):
+            if (
+                isinstance(payload, dict)
+                and payload.get("isSuccess") is True
+                and isinstance(payload.get("data"), list)
+            ):
+                items = payload["data"]
+                if True:
                     from app.deps import record_arac_vehicles_batch
                     from app.services.iett_parser import is_utf8_encodable  # noqa: PLC0415
 

@@ -2597,7 +2597,7 @@ class TestAstraRound6Hardening:
         call_plates: list[str] = []
         fail_next = [False]
 
-        def controlled_upsert_batch(items: list[dict]) -> None:
+        def controlled_upsert_batch(items: list[dict], **kwargs) -> None:
             for item in items:
                 if item.get("plate"):
                     call_plates.append(str(item["plate"]))
@@ -2607,7 +2607,7 @@ class TestAstraRound6Hardening:
             if fail_next[0]:
                 fail_next[0] = False
                 raise RuntimeError("transient sqlite busy")
-            orig_upsert_batch(items)
+            orig_upsert_batch(items, **kwargs)
 
         monkeypatch.setattr(vehicle_cache, "upsert_vehicles_batch", controlled_upsert_batch)
 

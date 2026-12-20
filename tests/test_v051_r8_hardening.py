@@ -330,10 +330,10 @@ class TestAstraRound8Hardening:
         release_worker = threading.Event()
         orig_upsert = vehicle_cache.upsert_vehicles_batch
 
-        def blocking_upsert(items: list[dict]) -> None:
+        def blocking_upsert(items: list[dict], **kwargs) -> None:
             worker_entered.set()
             release_worker.wait(timeout=3.0)
-            orig_upsert(items)
+            orig_upsert(items, **kwargs)
 
         monkeypatch.setattr(vehicle_cache, "upsert_vehicles_batch", blocking_upsert)
 

@@ -40,18 +40,40 @@ _ANNOUNCEMENTS_EMPTY_MARKERS = (
 )
 
 
+_NON_VISIBLE_TAGS = frozenset({"script", "style", "noscript", "template"})
+
+
+def _extract_visible_text_lower(soup: BeautifulSoup) -> str:
+    """Return lowercased visible text excluding script/style/noscript/template elements."""
+    from bs4 import Comment, NavigableString  # noqa: PLC0415
+
+    parts: list[str] = []
+    for node in soup.descendants:
+        if isinstance(node, Comment):
+            continue
+        if isinstance(node, NavigableString):
+            parent = node.parent
+            hidden = False
+            while parent is not None:
+                if getattr(parent, "name", None) in _NON_VISIBLE_TAGS:
+                    hidden = True
+                    break
+                parent = parent.parent
+            if not hidden:
+                txt = str(node).strip()
+                if txt:
+                    parts.append(txt)
+    return " ".join(parts).lower()
+
+
 def _parse_footnotes_html(html: str, *, strict: bool = False) -> dict[str, dict[str, dict[str, str]]]:
     from app.services.iett_client import IettApiError  # noqa: PLC0415
 
     soup = BeautifulSoup(html, "lxml")
     tables = soup.select("table.line-table")
 
-    if strict and not tables:
-        lower = html.lower()
-        if not any(m in lower for m in _FOOTNOTES_EMPTY_MARKERS):
-            raise IettApiError("Unrecognized IETT footnotes HTML payload")
-
     mapping: dict[str, dict[str, dict[str, str]]] = defaultdict(lambda: defaultdict(dict))
+    has_valid_schedule_table = False
 
     for table in tables:
         th = table.select_one("th.routedetailstartend")
@@ -81,10 +103,16 @@ def _parse_footnotes_html(html: str, *, strict: bool = False) -> dict[str, dict[
                 # Parse "06:10 (-1)" or "06:10"
                 match = re.search(r"(\d{2}:\d{2})(?:\s*\((-\d+)\))?", text)
                 if match:
+                    has_valid_schedule_table = True
                     time_str = match.group(1)
                     note_id = match.group(2)
                     if note_id:
                         mapping[direction_name][day_type][time_str] = note_id
+
+    if strict and not has_valid_schedule_table:
+        visible_lower = _extract_visible_text_lower(soup)
+        if not any(m in visible_lower for m in _FOOTNOTES_EMPTY_MARKERS):
+            raise IettApiError("Unrecognized IETT footnotes HTML payload")
 
     return {k: {d: dict(t) for d, t in v.items()} for k, v in mapping.items()}
 
@@ -232,17 +260,24 @@ def _parse_official_announcements_html(
     # Check total items input if present
     total_items = 0
     total_el = soup.select_one("input#totalItems")
-    if total_el and total_el.get("value"):
-        try:
-            total_items = int(str(total_el["value"]))
-        except ValueError:
-            total_items = 0
+    if total_el is not None:
+        raw_total = str(total_el.get("value") or "").strip()
+        if raw_total:
+            try:
+                parsed_total = int(raw_total)
+            except ValueError as exc:
+                if strict:
+                    raise IettApiError("Invalid totalItems in IETT announcements HTML") from exc
+                parsed_total = 0
+            if parsed_total < 0:
+                if strict:
+                    raise IettApiError("Negative totalItems in IETT announcements HTML")
+                parsed_total = 0
+            total_items = parsed_total
+        elif strict:
+            raise IettApiError("Empty totalItems in IETT announcements HTML")
 
     rows = soup.select("a.mini-news-row")
-    if strict and total_el is None and not rows:
-        lower = html.lower()
-        if not any(m in lower for m in _ANNOUNCEMENTS_EMPTY_MARKERS):
-            raise IettApiError("Unrecognized IETT official announcements HTML payload")
 
     items: list[dict[str, str]] = []
     for a in rows:
@@ -272,6 +307,16 @@ def _parse_official_announcements_html(
                     "url": url,
                 }
             )
+
+    if strict:
+        if rows and not items:
+            raise IettApiError("Malformed IETT official announcements rows")
+        if page == 0 and total_items > 0 and not items:
+            raise IettApiError("Contradictory IETT official announcements payload: totalItems > 0 with no rows")
+        if total_el is None and not items:
+            visible_lower = _extract_visible_text_lower(soup)
+            if not any(m in visible_lower for m in _ANNOUNCEMENTS_EMPTY_MARKERS):
+                raise IettApiError("Unrecognized IETT official announcements HTML payload")
 
     if total_items == 0 and items:
         total_items = len(items)

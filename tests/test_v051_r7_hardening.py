@@ -370,12 +370,12 @@ class TestAstraRound7Hardening:
         writes_executed: list[list[dict]] = []
         orig_upsert = vehicle_cache.upsert_vehicles_batch
 
-        def blocking_upsert(items: list[dict]) -> None:
+        def blocking_upsert(items: list[dict], **kwargs) -> None:
             writes_executed.append(items)
             if len(writes_executed) == 1:
                 first_started.set()
                 release_first.wait(timeout=3.0)
-            orig_upsert(items)
+            orig_upsert(items, **kwargs)
 
         monkeypatch.setattr(vehicle_cache, "upsert_vehicles_batch", blocking_upsert)
 

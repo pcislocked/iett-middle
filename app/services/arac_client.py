@@ -233,11 +233,7 @@ class AracClient:
         if not clean_target:
             raise AracApiError(f"Invalid kapino/plate: {kapino}", status_code=400)
 
-        # Check if persistent cache knows canonical vehicle door number for plate/alias inputs
         from app.deps import run_tracked_vehicle_read  # noqa: PLC0415
-
-        known_veh = await run_tracked_vehicle_read(vehicle_cache.get_vehicle, clean_target)
-        target_door = known_veh.get("clean_kapino") if known_veh else None
 
         async def _query_and_match(query_str: str) -> tuple[str | None, bool]:
             payload = await self._post_json(
@@ -248,40 +244,76 @@ class AracClient:
                     "search": query_str,
                 },
             )
-            if not isinstance(payload, dict) or not payload.get("isSuccess"):
+            if not isinstance(payload, dict) or payload.get("isSuccess") is not True:
                 msg = f"GetAllVehicleSelectList failed for {query_str}"
                 status_code = 502
                 if isinstance(payload, dict):
-                    msg = payload.get("message") or msg
+                    raw_msg = payload.get("message")
+                    if isinstance(raw_msg, str) and raw_msg.strip():
+                        msg = raw_msg
                     if "çok fazla" in msg.lower():
                         status_code = 429
                 raise AracApiError(msg, status_code=status_code, payload=payload)
 
-            items = payload.get("data", [])
+            items = payload.get("data")
             if not isinstance(items, list):
                 return None, False
 
             # Populate / update persistent cache via coordinated ordered persister
             # (preserves authoritative active fleet plates while still updating ARAC hashes).
-            from app.deps import persist_arac_vehicles_batch  # noqa: PLC0415
+            from app.deps import (  # noqa: PLC0415
+                find_bus_in_fleet_async,
+                has_conflicting_live_plate_owner,
+                persist_arac_vehicles_batch,
+            )
 
             await persist_arac_vehicles_batch(items)
 
-            # 1. First priority: match on clean doorNumber (e.g. M-2001 or M2001)
-            for item in items:
-                if isinstance(item, dict):
-                    item_door = re.sub(r"[^A-Z0-9]", "", str(item.get("doorNumber") or "").upper())
-                    if (
-                        item_door == clean_target or (target_door and item_door == target_door)
-                    ) and item.get("value"):
-                        return str(item["value"]), True
+            def _item_str(rec: dict[str, Any], key: str) -> str:
+                raw = rec.get(key)
+                return raw.strip() if isinstance(raw, str) else ""
 
-            # 2. Second priority: match on clean plate (e.g. 34 TP 2001 or 34TP2001)
+            # 1. First priority: exact direct doorNumber match
             for item in items:
-                if isinstance(item, dict):
-                    item_plate = re.sub(r"[^A-Z0-9]", "", str(item.get("plate") or "").upper())
-                    if item_plate == clean_target and item.get("value"):
-                        return str(item["value"]), True
+                if not isinstance(item, dict):
+                    continue
+                item_door = re.sub(r"[^A-Z0-9]", "", _item_str(item, "doorNumber").upper())
+                item_val = _item_str(item, "value")
+                if item_door == clean_target and item_val:
+                    return item_val, True
+
+            # 2. Second priority: exact direct plate match (respecting authoritative live owner)
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                item_plate = re.sub(r"[^A-Z0-9]", "", _item_str(item, "plate").upper())
+                item_door = re.sub(r"[^A-Z0-9]", "", _item_str(item, "doorNumber").upper())
+                item_val = _item_str(item, "value")
+                if item_plate == clean_target and item_val:
+                    if item_door and has_conflicting_live_plate_owner(clean_target, item_door):
+                        continue
+                    return item_val, True
+
+            # 3. Third priority: post-persistence revalidated alias fallback (live RAM first, then SQLite)
+            revalidated_target_door: str | None = None
+            _, live_kapino = await find_bus_in_fleet_async(clean_target)
+            if isinstance(live_kapino, str) and live_kapino:
+                revalidated_target_door = re.sub(r"[^A-Z0-9]", "", live_kapino.upper()) or None
+            if not revalidated_target_door:
+                fresh_veh = await run_tracked_vehicle_read(vehicle_cache.get_vehicle, clean_target)
+                if fresh_veh:
+                    ck = fresh_veh.get("clean_kapino")
+                    if isinstance(ck, str) and ck:
+                        revalidated_target_door = ck
+
+            if revalidated_target_door:
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    item_door = re.sub(r"[^A-Z0-9]", "", _item_str(item, "doorNumber").upper())
+                    item_val = _item_str(item, "value")
+                    if item_door == revalidated_target_door and item_val:
+                        return item_val, True
 
             return None, len(items) > 0
 
@@ -325,7 +357,7 @@ class AracClient:
         self._session.cookie_jar automatically by aiohttp.
         """
         payload = await self._post_json("/Home/Captcha")
-        if not isinstance(payload, dict) or not payload.get("isSuccess"):
+        if not isinstance(payload, dict) or payload.get("isSuccess") is not True:
             raise AracApiError("Captcha fetch failed", payload=payload)
 
         captcha_image = payload.get("captchaImage", "")
@@ -359,7 +391,7 @@ class AracClient:
                 "CaptchaText": captcha_text,
             },
         )
-        if isinstance(payload, dict) and payload.get("isSuccess"):
+        if isinstance(payload, dict) and payload.get("isSuccess") is True:
             return True
         return False
 
@@ -376,7 +408,7 @@ class AracClient:
                 "DoorNumber": vehicle_hash,
             },
         )
-        if not isinstance(payload, dict) or not payload.get("isSuccess"):
+        if not isinstance(payload, dict) or payload.get("isSuccess") is not True:
             msg = "GetDetail failed"
             if isinstance(payload, dict):
                 msg = payload.get("message", msg)
