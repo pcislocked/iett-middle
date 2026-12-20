@@ -23,6 +23,7 @@ import asyncio
 import logging
 import time
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 
@@ -31,6 +32,21 @@ from app.utils.http import read_bounded_text
 from app.utils.lock import LazyLock
 
 logger = logging.getLogger(__name__)
+
+
+def _redact_proxy_url(url: str) -> str:
+    """Redact embedded userinfo credentials from proxy URLs before logging."""
+    try:
+        parts = urlsplit(url)
+        if parts.username is None and parts.password is None:
+            return url
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parts.port}" if parts.port is not None else ""
+        return urlunsplit((parts.scheme, f"***@{host}{port}", parts.path, parts.query, parts.fragment))
+    except Exception:
+        return "<redacted-proxy>"
 
 
 class _UpstreamThrottled(aiohttp.ClientError):
@@ -348,11 +364,19 @@ class SoapRouteManager:
                 last_proxy_exc = select_exc
                 break
 
+            excluded_urls.add(ep.url)
+            safe_proxy = _redact_proxy_url(ep.url)
+
             if wait_sec > 0:
-                logger.debug("Spacing requests for proxy %s by %.2fs", ep.url, wait_sec)
+                logger.debug("Spacing requests for proxy %s by %.2fs", safe_proxy, wait_sec)
                 await asyncio.sleep(wait_sec)
 
             self._check_throttle()
+            # Recheck cooldown right before dispatch in case another request degraded this proxy during sleep.
+            if not ep.is_available():
+                logger.debug("SOAP proxy %s entered cooldown during spacing wait; skipping.", safe_proxy)
+                continue
+
             proxy_headers = dict(headers)
             proxy_headers["User-Agent"] = settings.user_agent(via_proxy=True)
 
@@ -370,23 +394,29 @@ class SoapRouteManager:
             except _UpstreamThrottled:
                 raise
             except aiohttp.ClientHttpProxyError as proxy_exc:
+                if proxy_exc.status == 429:
+                    delay = _retry_delay(
+                        proxy_exc.headers.get("Retry-After") if proxy_exc.headers else None
+                    )
+                    self._throttled_until = max(self._throttled_until, time.monotonic() + delay)
+                    raise _UpstreamThrottled(
+                        f"SOAP proxy CONNECT rate limit exceeded (Retry-After={delay:.0f}s)"
+                    ) from proxy_exc
                 cooldown = ep.mark_failure()
-                excluded_urls.add(ep.url)
                 last_proxy_exc = proxy_exc
                 logger.warning(
                     "SOAP proxy %s tunnel failed (%s). Marked degraded for %.0fs; trying next proxy in pool.",
-                    ep.url,
-                    proxy_exc,
+                    safe_proxy,
+                    proxy_exc.status,
                     cooldown,
                 )
             except aiohttp.ClientResponseError as resp_exc:
                 if resp_exc.status == 403:
                     cooldown = ep.mark_failure()
-                    excluded_urls.add(ep.url)
                     last_proxy_exc = resp_exc
                     logger.warning(
                         "SOAP proxy %s rate-limited/blocked by upstream (HTTP %s). Marked degraded for %.0fs; trying next proxy in pool.",
-                        ep.url,
+                        safe_proxy,
                         resp_exc.status,
                         cooldown,
                     )
@@ -395,17 +425,16 @@ class SoapRouteManager:
                     logger.warning(
                         "SOAP upstream returned HTTP %s via proxy %s; not retrying pool.",
                         resp_exc.status,
-                        ep.url,
+                        safe_proxy,
                     )
                     raise
             except Exception as proxy_exc:
                 cooldown = ep.mark_failure()
-                excluded_urls.add(ep.url)
                 last_proxy_exc = proxy_exc
                 logger.warning(
                     "SOAP proxy %s failed (%s). Marked degraded for %.0fs; trying next proxy in pool.",
-                    ep.url,
-                    proxy_exc,
+                    safe_proxy,
+                    type(proxy_exc).__name__,
                     cooldown,
                 )
 

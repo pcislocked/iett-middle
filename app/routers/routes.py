@@ -29,6 +29,7 @@ from app.services.cache import (
     cache_get_raw_entry,
     cache_peek_unexpired,
     cache_set,
+    should_retry_cancelled_future,
     track_background_task,
 )
 from app.services.iett_client import IettApiError, IettClient
@@ -291,11 +292,11 @@ async def get_route_buses(
             if hat_id is not None:
                 buses = await ntcapi_client.get_route_buses_ybs(hat_id, hat_kodu, session)
                 if buses:
-                    from app.deps import get_plate_by_kapino, update_fleet
+                    from app.deps import get_plate_by_kapino_async, update_fleet
 
                     for i, b in enumerate(buses):
                         if not b.plate and b.kapino:
-                            pl = get_plate_by_kapino(b.kapino)
+                            pl = await get_plate_by_kapino_async(b.kapino)
                             if pl:
                                 buses[i] = b.model_copy(update={"plate": pl})
                     update_fleet(buses, is_full_snapshot=False)
@@ -580,7 +581,7 @@ async def _fetch_global_anns_shared(
         try:
             return await asyncio.shield(fut)
         except asyncio.CancelledError:
-            if fut.cancelled():
+            if should_retry_cancelled_future(fut):
                 return await _fetch_global_anns_shared(check_fresh=check_fresh)
             raise
 
@@ -615,11 +616,10 @@ async def _fetch_global_anns_shared(
             fut.set_exception(exc)
         raise
     finally:
-        async with _global_anns_lock:
-            if _global_anns_inflight is fut:
-                if not fut.done():
-                    fut.cancel()
-                _global_anns_inflight = None
+        if not fut.done():
+            fut.cancel()
+        if _global_anns_inflight is fut:
+            _global_anns_inflight = None
 
 
 async def _bg_refresh_global_anns() -> None:
@@ -750,13 +750,9 @@ async def get_route_announcements(
             # 2. Get stops for the route to pull stop-specific announcements
             stops = []
             try:
-                try:
-                    stops = await asyncio.wait_for(
-                        get_route_stops(hat_kodu, strict_expiry=True), timeout=3.0
-                    )
-                except TypeError:
-                    # Compatibility with tests monkeypatching get_route_stops without strict_expiry kwarg
-                    stops = await asyncio.wait_for(get_route_stops(hat_kodu), timeout=3.0)
+                stops = await asyncio.wait_for(
+                    get_route_stops(hat_kodu, strict_expiry=True), timeout=3.0
+                )
             except Exception as exc:
                 logger.warning("Failed to get route stops for announcements enrichment: %s", exc)
                 stops_failed = True
@@ -795,36 +791,74 @@ async def get_route_announcements(
                         failed_stop_fetches += 1
                         logger.warning("Failed to fetch stop announcements for %s: %s", code, res_list)
                         continue
+                    if res_list is None:
+                        continue
+                    if not isinstance(res_list, list):
+                        failed_stop_fetches += 1
+                        logger.warning(
+                            "Malformed stop announcements list type for %s: %s",
+                            code,
+                            type(res_list).__name__,
+                        )
+                        continue
+                    stop_malformed = False
+                    parsed_for_stop: list[dict[str, Any]] = []
                     for item in res_list:
-                        if item.get("HAT") == hat_kodu:
-                            msg = fix_encoding(item.get("BILGI", ""))
+                        if not isinstance(item, dict):
+                            stop_malformed = True
+                            break
+                        hat_raw = item.get("HAT")
+                        bilgi_raw = item.get("BILGI")
+                        upd_raw = item.get("GUNCELLEME_SAATI")
+                        if (
+                            (hat_raw is not None and not isinstance(hat_raw, str))
+                            or (bilgi_raw is not None and not isinstance(bilgi_raw, str))
+                            or (upd_raw is not None and not isinstance(upd_raw, str))
+                        ):
+                            stop_malformed = True
+                            break
+                        if hat_raw and _normalize_hat_kodu(hat_raw) == hat_kodu:
+                            msg = fix_encoding(bilgi_raw or "")
                             if msg:
                                 # Split combined messages by ' | ' if present
                                 for sub_msg in msg.split(" | "):
                                     sub_msg = sub_msg.strip()
                                     if sub_msg:
-                                        stop_anns.append(
+                                        parsed_for_stop.append(
                                             {
                                                 "route_code": hat_kodu,
                                                 "route_name": "",
                                                 "type": "Güzergah Duyurusu",
-                                                "updated_at": item.get("GUNCELLEME_SAATI", ""),
+                                                "updated_at": upd_raw or "",
                                                 "message": sub_msg,
                                             }
                                         )
+                    if stop_malformed:
+                        failed_stop_fetches += 1
+                        logger.warning("Malformed stop announcements entry for %s", code)
+                        continue
+                    stop_anns.extend(parsed_for_stop)
                 if failed_stop_fetches > 0:
                     stops_failed = True
 
-            # 4. Merge and deduplicate
-            seen_messages = set()
-            final_anns = []
+            # 4. Merge, validate, and deduplicate BEFORE caching
+            seen_messages: set[str] = set()
+            final_anns: list[dict[str, Any]] = []
 
             for ann in global_anns + stop_anns:
-                msg = ann.get("message", "").strip()
-                # Fuzzy deduplication could be added here later
-                if msg not in seen_messages:
+                if not isinstance(ann, dict):
+                    continue
+                normalized = {
+                    "route_code": str(ann.get("route_code") or ""),
+                    "route_name": str(ann.get("route_name") or ""),
+                    "type": str(ann.get("type") or ""),
+                    "updated_at": str(ann.get("updated_at") or ""),
+                    "message": str(ann.get("message") or ""),
+                }
+                msg = normalized["message"].strip()
+                if msg and msg not in seen_messages:
                     seen_messages.add(msg)
-                    final_anns.append(ann)
+                    final_anns.append(Announcement.model_validate(normalized).model_dump())
 
             # Only fail with 502 when upstream error leaves zero usable announcements;
             # preserve usable notices from surviving sources with degraded header & SkipCache.

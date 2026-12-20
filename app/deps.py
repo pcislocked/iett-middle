@@ -169,6 +169,57 @@ def find_bus_in_fleet(
     return None, None
 
 
+async def find_bus_in_fleet_async(
+    query: str, snapshot: list[dict[str, Any]] | None = None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Non-blocking variant of find_bus_in_fleet that offloads SQLite cache misses via asyncio.to_thread."""
+    clean_q = re.sub(r"[^A-Z0-9]", "", query.upper())
+    if not clean_q:
+        return None, None
+
+    if snapshot is not None:
+        for b in snapshot:
+            k = str(b.get("kapino") or "")
+            pl = str(b.get("plate") or "")
+            if re.sub(r"[^A-Z0-9]", "", k.upper()) == clean_q or (
+                pl and re.sub(r"[^A-Z0-9]", "", pl.upper()) == clean_q
+            ):
+                return b, b.get("kapino")
+        try:
+            from app.services import vehicle_cache
+
+            veh = await asyncio.to_thread(vehicle_cache.get_vehicle, clean_q)
+            if veh:
+                canonical_clean = veh.get("clean_kapino")
+                if canonical_clean:
+                    for b in snapshot:
+                        k = str(b.get("kapino") or "")
+                        if re.sub(r"[^A-Z0-9]", "", k.upper()) == canonical_clean:
+                            return b, b.get("kapino")
+        except Exception:
+            pass
+        return None, None
+
+    bus = _clean_fleet.get(clean_q) or _plate_fleet.get(clean_q)
+    if bus:
+        return bus, bus.get("kapino")
+
+    try:
+        from app.services import vehicle_cache
+
+        veh = await asyncio.to_thread(vehicle_cache.get_vehicle, clean_q)
+        if veh:
+            canonical_clean = veh.get("clean_kapino")
+            if canonical_clean:
+                bus = _clean_fleet.get(canonical_clean)
+                if bus:
+                    return bus, bus.get("kapino")
+    except Exception:
+        pass
+
+    return None, None
+
+
 def get_trail(kapino: str) -> list[dict[str, Any]]:
     return list(_trail.get(kapino, deque()))
 
@@ -260,6 +311,32 @@ def get_plate_by_kapino(kapino: str) -> str | None:
         from app.services import vehicle_cache  # noqa: PLC0415
 
         veh = vehicle_cache.get_vehicle(clean_k)
+        if veh and veh.get("plate"):
+            return veh["plate"]
+
+    return None
+
+
+async def get_plate_by_kapino_async(kapino: str) -> str | None:
+    """Non-blocking variant of get_plate_by_kapino that offloads SQLite cache misses via asyncio.to_thread."""
+    if not kapino:
+        return None
+    p = _fleet.get(kapino, {}).get("plate")
+    if p:
+        return p
+
+    clean_k = re.sub(r"[^A-Z0-9]", "", kapino.upper())
+    if clean_k:
+        bus = _clean_fleet.get(clean_k)
+        if bus and bus.get("plate"):
+            return bus["plate"]
+
+        if clean_k in _known_plate_mappings:
+            return _known_plate_mappings[clean_k]
+
+        from app.services import vehicle_cache  # noqa: PLC0415
+
+        veh = await asyncio.to_thread(vehicle_cache.get_vehicle, clean_k)
         if veh and veh.get("plate"):
             return veh["plate"]
 

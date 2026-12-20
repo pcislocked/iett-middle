@@ -35,6 +35,16 @@ def _clean_str(val: str | None) -> str:
     return re.sub(r"[^A-Z0-9]", "", str(val).upper())
 
 
+def _resolve_actual_db_file(conn: sqlite3.Connection, fallback: str) -> str:
+    try:
+        row = conn.execute("PRAGMA database_list;").fetchone()
+        if row is not None and row["file"]:
+            return str(row["file"])
+    except Exception:
+        pass
+    return fallback
+
+
 def _open_vehicle_conn(target: str, *, uri: bool) -> sqlite3.Connection:
     conn = sqlite3.connect(
         target,
@@ -119,7 +129,7 @@ def get_db_connection() -> sqlite3.Connection:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 new_conn = _open_vehicle_conn(str(p), uri=False)
                 _init_vehicle_schema(new_conn, is_memory=False)
-                _active_path = str(p)
+                _active_path = _resolve_actual_db_file(new_conn, str(p))
                 _storage_kind = "configured"
                 _is_fallback = False
                 _initialized = True
@@ -135,7 +145,7 @@ def get_db_connection() -> sqlite3.Connection:
                     p_tmp = Path("/tmp/vehicles.db")
                     new_conn = _open_vehicle_conn(str(p_tmp), uri=False)
                     _init_vehicle_schema(new_conn, is_memory=False)
-                    _active_path = str(p_tmp)
+                    _active_path = _resolve_actual_db_file(new_conn, str(p_tmp))
                     _storage_kind = "tmp_fallback"
                     _is_fallback = True
                     _initialized = True
@@ -201,24 +211,96 @@ def close_connection() -> None:
         _is_fallback = False
 
 
-def get_cache_info() -> dict[str, Any]:
-    """Return sanitized read-only diagnostics for the persistent vehicle SQLite cache."""
+def _count_rows_readonly(db_file: Path, table_name: str) -> tuple[bool, int]:
+    """Open an existing SQLite file strictly read-only without creating files or running DDL."""
+    uri = f"{db_file.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
     try:
-        conn = get_db_connection()
+        conn.row_factory = sqlite3.Row
+        table_row = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?;",
+            (table_name,),
+        ).fetchone()
+        if table_row is None:
+            return (False, 0)
+        row = conn.execute(f"SELECT COUNT(*) AS cnt FROM {table_name};").fetchone()
+        return (True, int(row["cnt"]) if row else 0)
+    finally:
+        conn.close()
+
+
+def get_cache_info() -> dict[str, Any]:
+    """Return sanitized, strictly read-only diagnostics for the persistent vehicle SQLite cache.
+
+    Never initializes the database, creates directories/files, executes DDL, or pins fallbacks.
+    """
+    try:
         with _init_lock:
+            initialized = _initialized
             is_mem = _is_memory
+            active_path = _active_path
             storage = _storage_kind
             is_fallback = _is_fallback
-        if is_mem:
-            with _write_lock:
-                row = conn.execute("SELECT COUNT(*) AS cnt FROM vehicle_cache;").fetchone()
-        else:
-            row = conn.execute("SELECT COUNT(*) AS cnt FROM vehicle_cache;").fetchone()
-        count = int(row["cnt"]) if row else 0
+            primary_conn = _primary_conn
+
+        if initialized:
+            if is_mem:
+                if primary_conn is None:
+                    return {
+                        "backend": "memory",
+                        "storage": storage,
+                        "is_fallback": is_fallback,
+                        "count": 0,
+                    }
+                with _write_lock:
+                    row = primary_conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM vehicle_cache;"
+                    ).fetchone()
+                count = int(row["cnt"]) if row else 0
+                return {
+                    "backend": "memory",
+                    "storage": storage,
+                    "is_fallback": is_fallback,
+                    "count": count,
+                }
+            if active_path:
+                _, count = _count_rows_readonly(Path(active_path), "vehicle_cache")
+                return {
+                    "backend": "sqlite",
+                    "storage": storage,
+                    "is_fallback": is_fallback,
+                    "count": count,
+                }
+            return {
+                "backend": "sqlite",
+                "storage": storage,
+                "is_fallback": is_fallback,
+                "count": 0,
+            }
+
+        db_target = settings.vehicle_cache_path
+        if db_target == ":memory:":
+            return {
+                "backend": "memory",
+                "storage": "uninitialized",
+                "is_fallback": False,
+                "count": 0,
+            }
+        p = Path(db_target)
+        if not p.is_absolute():
+            p = Path(__file__).resolve().parent.parent.parent / p
+        if not p.exists():
+            return {
+                "backend": "sqlite",
+                "storage": "uninitialized",
+                "is_fallback": False,
+                "count": 0,
+            }
+        has_table, count = _count_rows_readonly(p, "vehicle_cache")
         return {
-            "backend": "memory" if is_mem else "sqlite",
-            "storage": storage,
-            "is_fallback": is_fallback,
+            "backend": "sqlite",
+            "storage": "configured" if has_table else "uninitialized",
+            "is_fallback": False,
             "count": count,
         }
     except Exception as exc:

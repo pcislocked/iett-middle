@@ -121,6 +121,24 @@ async def cache_get_raw_entry(key: str) -> tuple[Any, float, float, float] | Non
         return _store.get(key)
 
 
+def _release_inflight(
+    inflight_map: dict[str, asyncio.Future[Any]],
+    key: str,
+    fut: asyncio.Future[Any],
+) -> None:
+    """Atomically cancel an unfinished inflight future and remove it if still registered."""
+    if not fut.done():
+        fut.cancel()
+    if inflight_map.get(key) is fut:
+        del inflight_map[key]
+
+
+def should_retry_cancelled_future(fut: asyncio.Future[Any]) -> bool:
+    """Return True only when the shared future was cancelled by its leader and the caller was not cancelled."""
+    cur_task = asyncio.current_task()
+    return fut.cancelled() and (cur_task is None or cur_task.cancelling() == 0)
+
+
 def track_background_task(task: asyncio.Task[Any]) -> None:
     """Register a background refresh task so shutdown cancels and awaits it."""
     _bg_tasks.add(task)
@@ -254,13 +272,15 @@ async def cache_get_or_fetch(
                 if not fut.done():
                     fut.set_exception(e)
             finally:
-                async with _lock:
-                    if key in _inflight and _inflight[key] is fut:
-                        if not fut.done():
-                            fut.cancel()
-                        del _inflight[key]
+                _release_inflight(_inflight, key, fut)
 
-        track_background_task(asyncio.create_task(background_fetch()))
+        try:
+            task = asyncio.create_task(background_fetch())
+        except BaseException:
+            _release_inflight(_inflight, key, fut)
+            raise
+        task.add_done_callback(lambda _t: _release_inflight(_inflight, key, fut))
+        track_background_task(task)
         return value
 
     return await _coalesced_fetch(
@@ -322,8 +342,8 @@ async def _coalesced_fetch(
                 _set_cache_hit_time(created_at)
             return val
         except asyncio.CancelledError:
-            # If the leader cancelled it (e.g. client disconnect), retry cleanly.
-            if fut.cancelled():
+            # Retry only if the leader cancelled the shared future while this follower itself was not cancelled.
+            if should_retry_cancelled_future(fut):
                 return await _coalesced_fetch(
                     key,
                     ttl,
@@ -364,11 +384,7 @@ async def _coalesced_fetch(
                 _store.pop(key, None)
         raise
     finally:
-        async with _lock:
-            if key in _inflight and _inflight[key] is fut:
-                if not fut.done():
-                    fut.cancel()
-                del _inflight[key]
+        _release_inflight(_inflight, key, fut)
 
 
 async def cache_get_or_fetch_strict(
@@ -423,13 +439,15 @@ async def cache_get_or_fetch_strict(
                 if not fut.done():
                     fut.set_exception(exc)
             finally:
-                async with _lock:
-                    if key in _strict_inflight and _strict_inflight[key] is fut:
-                        if not fut.done():
-                            fut.cancel()
-                        del _strict_inflight[key]
+                _release_inflight(_strict_inflight, key, fut)
 
-        track_background_task(asyncio.create_task(_bg_refresh()))
+        try:
+            task = asyncio.create_task(_bg_refresh())
+        except BaseException:
+            _release_inflight(_strict_inflight, key, fut)
+            raise
+        task.add_done_callback(lambda _t: _release_inflight(_strict_inflight, key, fut))
+        track_background_task(task)
         return (value, False)
 
     return await _coalesced_strict_fetch(key, ttl, fetcher, effective_stale, jitter)
@@ -469,7 +487,7 @@ async def _coalesced_strict_fetch(
                 _set_cache_hit_time(created_at)
             return (val, is_degraded)
         except asyncio.CancelledError:
-            if fut.cancelled():
+            if should_retry_cancelled_future(fut):
                 return await _coalesced_strict_fetch(
                     key, ttl, fetcher, effective_stale, jitter
                 )
@@ -494,11 +512,7 @@ async def _coalesced_strict_fetch(
             fut.set_exception(exc)
         raise
     finally:
-        async with _lock:
-            if key in _strict_inflight and _strict_inflight[key] is fut:
-                if not fut.done():
-                    fut.cancel()
-                del _strict_inflight[key]
+        _release_inflight(_strict_inflight, key, fut)
 
 
 async def cache_force_refresh(

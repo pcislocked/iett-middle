@@ -161,6 +161,8 @@ class MobiettClient:
 
     async def get_stop_announcements(self, dcode: str) -> list[dict[str, Any]]:
         """Get stop-status traffic announcements from ybs."""
+        from app.services.iett_client import IettApiError
+
         res = await self._post_service(
             "ybs",
             {
@@ -173,11 +175,37 @@ class MobiettClient:
             },
         )
 
-        if not res or not isinstance(res, dict):
+        if not isinstance(res, dict):
+            raise IettApiError(f"Malformed Mobiett stop-status response type: {type(res).__name__}")
+        if not res:
             return []
+        key = str(dcode)
+        if key not in res:
+            raise IettApiError(f"Mobiett stop-status payload missing stop key {key}")
 
-        data = res.get(str(dcode))
-        if not isinstance(data, dict):
+        data = res.get(key)
+        if data is None:
             return []
+        if not isinstance(data, dict):
+            raise IettApiError(f"Malformed Mobiett stop-status entry for {key}")
+        if "error" in data and "duyuru" not in data:
+            raise IettApiError(f"Mobiett stop-status returned error envelope for {key}")
+
         duyuru = data.get("duyuru")
-        return duyuru if isinstance(duyuru, list) else []
+        if duyuru is None:
+            return []
+        if not isinstance(duyuru, list):
+            raise IettApiError(f"Malformed Mobiett duyuru field for {key}")
+
+        validated: list[dict[str, Any]] = []
+        for item in duyuru:
+            if not isinstance(item, dict):
+                raise IettApiError(f"Malformed Mobiett announcement entry for {key}")
+            for field in ("HAT", "BILGI", "GUNCELLEME_SAATI"):
+                val = item.get(field)
+                if val is not None and not isinstance(val, str):
+                    raise IettApiError(
+                        f"Malformed Mobiett announcement field {field} for {key}"
+                    )
+            validated.append(item)
+        return validated

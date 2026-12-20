@@ -66,7 +66,7 @@ def _extract_soap_json_strict(xml_text: str, result_tag: str) -> list[dict[str, 
         raise SoapPayloadError(f"Empty SOAP payload inside {result_tag}")
     try:
         data: Any = json.loads(el.text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise SoapPayloadError(f"Invalid embedded JSON inside {result_tag}: {exc}") from exc
     if not isinstance(data, list):
         raise SoapPayloadError(f"Expected JSON list inside {result_tag}, got {type(data).__name__}")
@@ -83,29 +83,62 @@ def parse_all_fleet_xml(xml_text: str) -> list[BusPosition]:
 
     Keys are CAPITALISED in this endpoint.
     """
+    import math
+
     records = _extract_soap_json(xml_text, "GetFiloAracKonum_jsonResult")
     result: list[BusPosition] = []
     for r in records:
+        if not isinstance(r, dict):
+            continue
         try:
+            kapino = _normalize_kapino(r.get("KapiNo"))
+            lat_raw = r.get("Enlem")
+            lon_raw = r.get("Boylam")
+            if (
+                not kapino
+                or lat_raw is None
+                or lon_raw is None
+                or isinstance(lat_raw, bool)
+                or isinstance(lon_raw, bool)
+            ):
+                continue
+            latitude = float(lat_raw)
+            longitude = float(lon_raw)
+            if (
+                not (math.isfinite(latitude) and math.isfinite(longitude))
+                or (latitude == 0.0 and longitude == 0.0)
+                or not (-90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0)
+            ):
+                continue
             # IETT API uses Turkish dotless-ı: key may be "Hız", "HIZ", or "Hiz"
             speed_raw = next(
                 (r[k] for k in ("Hiz", "H\u0131z", "HIZ", "hiz", "h\u0131z") if k in r),
                 None,
             )
-            speed = int(float(speed_raw)) if speed_raw is not None else None
+            speed = (
+                int(float(speed_raw))
+                if speed_raw is not None and not isinstance(speed_raw, bool)
+                else None
+            )
+            last_seen_raw = r.get("Saat", "")
+            last_seen = last_seen_raw if isinstance(last_seen_raw, str) else ""
+            operator_raw = r.get("Operator")
+            operator = operator_raw if isinstance(operator_raw, str) else None
+            route_raw = r.get("HatKodu") or r.get("HATKODU") or r.get("hatkodu") or None
+            route_code = route_raw if isinstance(route_raw, str) else None
             result.append(
                 BusPosition(
-                    kapino=_normalize_kapino(r.get("KapiNo")),
+                    kapino=kapino,
                     plate=normalize_plate(r.get("Plaka")),
-                    latitude=float(r.get("Enlem", 0)),
-                    longitude=float(r.get("Boylam", 0)),
+                    latitude=latitude,
+                    longitude=longitude,
                     speed=speed,
-                    operator=r.get("Operator"),
-                    last_seen=r.get("Saat", ""),
-                    route_code=(r.get("HatKodu") or r.get("HATKODU") or r.get("hatkodu") or None),
+                    operator=operator,
+                    last_seen=last_seen,
+                    route_code=route_code,
                 )
             )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     return result
 
@@ -115,11 +148,35 @@ def parse_route_fleet_xml(xml_text: str) -> list[BusPosition]:
 
     Keys are lowercase in this endpoint (different from all-fleet!).
     """
+    import math
+
     records = _extract_soap_json(xml_text, "GetHatOtoKonum_jsonResult")
     result: list[BusPosition] = []
     for r in records:
+        if not isinstance(r, dict):
+            continue
         try:
-            guzergah = r.get("guzergahkodu") or ""
+            kapino = _normalize_kapino(r.get("kapino"))
+            lat_raw = r.get("enlem")
+            lon_raw = r.get("boylam")
+            if (
+                not kapino
+                or lat_raw is None
+                or lon_raw is None
+                or isinstance(lat_raw, bool)
+                or isinstance(lon_raw, bool)
+            ):
+                continue
+            latitude = float(lat_raw)
+            longitude = float(lon_raw)
+            if (
+                not (math.isfinite(latitude) and math.isfinite(longitude))
+                or (latitude == 0.0 and longitude == 0.0)
+                or not (-90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0)
+            ):
+                continue
+            guzergah_raw = r.get("guzergahkodu")
+            guzergah = guzergah_raw if isinstance(guzergah_raw, str) else ""
             # Extract G/D from e.g. "14M_G_D0" or "14M_D_D0"
             direction_letter: str | None = None
             parts = guzergah.split("_")
@@ -127,20 +184,26 @@ def parse_route_fleet_xml(xml_text: str) -> list[BusPosition]:
                 if p in ("G", "D"):
                     direction_letter = p
                     break
+            last_seen_raw = r.get("son_konum_zamani", "")
+            last_seen = last_seen_raw if isinstance(last_seen_raw, str) else ""
             result.append(
                 BusPosition(
-                    kapino=_normalize_kapino(r.get("kapino")),
-                    latitude=float(r.get("enlem", 0)),
-                    longitude=float(r.get("boylam", 0)),
-                    last_seen=r.get("son_konum_zamani", ""),
-                    route_code=r.get("hatkodu"),
-                    route_name=r.get("hatad"),
-                    direction=r.get("yon"),
+                    kapino=kapino,
+                    latitude=latitude,
+                    longitude=longitude,
+                    last_seen=last_seen,
+                    route_code=r.get("hatkodu") if isinstance(r.get("hatkodu"), str) else None,
+                    route_name=r.get("hatad") if isinstance(r.get("hatad"), str) else None,
+                    direction=r.get("yon") if isinstance(r.get("yon"), str) else None,
                     direction_letter=direction_letter,
-                    nearest_stop=r.get("yakinDurakKodu"),
+                    nearest_stop=(
+                        r.get("yakinDurakKodu")
+                        if isinstance(r.get("yakinDurakKodu"), str)
+                        else None
+                    ),
                 )
             )
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     return result
 
@@ -241,13 +304,45 @@ def parse_announcements_xml(xml_text: str, *, strict: bool = False) -> list[Anno
             if strict:
                 raise SoapPayloadError("Announcement entry in SOAP JSON is not an object")
             continue
+        if strict:
+            raw_hatkodu = r.get("HATKODU")
+            raw_mesaj = r.get("MESAJ")
+            if not isinstance(raw_hatkodu, str) or not isinstance(raw_mesaj, str):
+                raise SoapPayloadError(
+                    "Announcement record missing required string fields HATKODU/MESAJ"
+                )
+            raw_hat = r.get("HAT")
+            raw_tip = r.get("TIP")
+            raw_upd = r.get("GUNCELLEME_SAATI")
+            for field_name, field_val in (
+                ("HAT", raw_hat),
+                ("TIP", raw_tip),
+                ("GUNCELLEME_SAATI", raw_upd),
+            ):
+                if field_val is not None and not isinstance(field_val, str):
+                    raise SoapPayloadError(
+                        f"Announcement record field {field_name} must be string or null"
+                    )
+            try:
+                result.append(
+                    Announcement(
+                        route_code=raw_hatkodu,
+                        route_name=raw_hat or "",
+                        type=raw_tip or "",
+                        updated_at=raw_upd or "",
+                        message=raw_mesaj,
+                    )
+                )
+            except (TypeError, ValueError) as exc:
+                raise SoapPayloadError(f"Malformed announcement record: {exc}") from exc
+            continue
         try:
             result.append(
                 Announcement(
                     route_code=r.get("HATKODU", ""),
-                    route_name=r.get("HAT", ""),
-                    type=r.get("TIP", ""),
-                    updated_at=r.get("GUNCELLEME_SAATI", ""),
+                    route_name=r.get("HAT") or "",
+                    type=r.get("TIP") or "",
+                    updated_at=r.get("GUNCELLEME_SAATI") or "",
                     message=r.get("MESAJ", ""),
                 )
             )

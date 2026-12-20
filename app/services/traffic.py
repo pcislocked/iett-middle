@@ -232,20 +232,38 @@ class TrafficClient:
         """Per-road segment speeds and congestion levels."""
         data = await self._get_json("SegmentData")
         if not isinstance(data, list):
-            return []
-        return await asyncio.to_thread(self._parse_segments, data)
+            raise IettApiError(
+                f"Traffic API returned invalid segments payload ({type(data).__name__})"
+            )
+        segments = await asyncio.to_thread(self._parse_segments, data)
+        if data and not segments:
+            raise IettApiError("Traffic API returned nonempty segments list with no usable records")
+        return segments
 
     @staticmethod
     def _parse_segments(data: list) -> list[TrafficSegment]:
         result: list[TrafficSegment] = []
         for r in data:
+            if not isinstance(r, dict):
+                continue
             try:
+                seg_raw = r["S"]
+                spd_raw = r.get("V", 0)
+                cong_raw = r.get("C", 6)
+                if (
+                    isinstance(seg_raw, bool)
+                    or isinstance(spd_raw, bool)
+                    or isinstance(cong_raw, bool)
+                ):
+                    continue
+                ts_raw = r.get("D", "")
+                ts = ts_raw if isinstance(ts_raw, str) else ""
                 result.append(
                     TrafficSegment(
-                        segment_id=int(r["S"]),
-                        speed_kmh=int(r.get("V", 0)),
-                        congestion=int(r.get("C", 6)),
-                        timestamp=r.get("D", ""),
+                        segment_id=int(seg_raw),
+                        speed_kmh=int(spd_raw),
+                        congestion=int(cong_raw),
+                        timestamp=ts,
                     )
                 )
             except (KeyError, TypeError, ValueError, OverflowError):

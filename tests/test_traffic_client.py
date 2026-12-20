@@ -96,14 +96,26 @@ class TestTrafficClient:
         assert result[0].congestion == 3
         assert result[1].segment_id == 1002
 
-    async def test_get_traffic_segments_returns_empty_on_non_list(self, tc: TrafficClient) -> None:
+    async def test_get_traffic_segments_raises_on_non_list_and_allows_empty_list(
+        self, tc: TrafficClient
+    ) -> None:
         from app.config import settings
 
         url = f"{settings.trafik_base}/SegmentData"
         with aioresponses() as m:
             m.get(url, payload={"error": "unavailable"})
+            with pytest.raises(IettApiError):
+                await tc.get_traffic_segments()
+
+        with aioresponses() as m:
+            m.get(url, payload=[])
             result = await tc.get_traffic_segments()
         assert result == []
+
+        with aioresponses() as m:
+            m.get(url, payload=[{"S": "bad"}, {"foo": "bar"}])
+            with pytest.raises(IettApiError):
+                await tc.get_traffic_segments()
 
     async def test_get_traffic_segments_skips_malformed_entry(self, tc: TrafficClient) -> None:
         from app.config import settings

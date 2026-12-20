@@ -489,12 +489,14 @@ class TestPersistentCacheDiagnosticsAndSuggestSource:
             for key in ("vehicles", "stops"):
                 info = body["persistent_caches"][key]
                 assert info["backend"] == "memory"
-                assert info["storage"] == "memory"
+                assert info["storage"] == "uninitialized"
                 assert info["is_fallback"] is False
                 assert isinstance(info["count"], int)
-                assert info["count"] >= 0
+                assert info["count"] == 0
                 assert "configured_path" not in info
                 assert "active_path" not in info
+            assert vehicle_cache._initialized is False
+            assert stop_cache._initialized is False
         finally:
             vehicle_cache.close_connection()
             stop_cache.close_connection()
@@ -1188,3 +1190,395 @@ class TestNtcapiUserAgentAndTrafficResilience:
         monkeypatch.setattr(tc, "_get_json_inner", hang_inner)
         with pytest.raises(IettApiError, match="timed out"):
             await tc.get_traffic_index()
+
+
+class TestAstraRound3Hardening:
+    def test_malformed_announcement_records_do_not_cache_empty(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.services.iett_parser import SoapPayloadError, parse_announcements_xml
+
+        corrupt_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">'
+            '<soap:Body><GetDuyurular_jsonResponse xmlns="http://tempuri.org/">'
+            '<GetDuyurular_jsonResult>[{"HATKODU":"500T","MESAJ":null}]</GetDuyurular_jsonResult>'
+            "</GetDuyurular_jsonResponse></soap:Body></soap:Envelope>"
+        )
+        with pytest.raises(SoapPayloadError):
+            parse_announcements_xml(corrupt_xml, strict=True)
+
+        async def mock_soap_post(*args, **kwargs):
+            return corrupt_xml
+
+        async def mock_get_routes(*args, **kwargs):
+            return ["500T"]
+
+        async def mock_mobiett_post_error(self, service: str, params: dict):
+            return {"error": "unavailable"}
+
+        monkeypatch.setattr("app.services.iett_client.IettClient._soap_post", mock_soap_post)
+        monkeypatch.setattr("app.routers.stops.get_routes_at_stop", mock_get_routes)
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient._post_service",
+            mock_mobiett_post_error,
+        )
+        monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
+        monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
+
+        r = client.get("/v1/stops/225652/announcements")
+        assert r.status_code == 502
+        assert "stops:announcements:225652" not in _store
+        assert "routes:announcements:global" not in _store
+
+        # Malformed Mobiett entry (non-string BILGI) must fail cleanly (502, never 500)
+        # while null GUNCELLEME_SAATI on an otherwise valid entry is normalized safely to "".
+        valid_soap_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">'
+            '<soap:Body><GetDuyurular_jsonResponse xmlns="http://tempuri.org/">'
+            "<GetDuyurular_jsonResult>[]</GetDuyurular_jsonResult>"
+            "</GetDuyurular_jsonResponse></soap:Body></soap:Envelope>"
+        )
+
+        async def mock_valid_empty_soap(*args, **kwargs):
+            return valid_soap_xml
+
+        async def mock_route_stops(*args, **kwargs):
+            return [
+                {"direction": "G", "stop_code": "1001"},
+                {"direction": "G", "stop_code": "1002"},
+            ]
+
+        async def mock_null_ts_mobiett(self, dcode: str):
+            return [{"HAT": "500T", "BILGI": "Yol çalışması", "GUNCELLEME_SAATI": None}]
+
+        monkeypatch.setattr("app.services.iett_client.IettClient._soap_post", mock_valid_empty_soap)
+        monkeypatch.setattr("app.routers.routes.get_route_stops", mock_route_stops)
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+            mock_null_ts_mobiett,
+        )
+        r_ok = client.get("/v1/routes/500T/announcements")
+        assert r_ok.status_code == 200
+        assert r_ok.json()[0]["updated_at"] == ""
+
+        _store.clear()
+
+        async def mock_bad_entry_mobiett(self, dcode: str):
+            return [{"HAT": "500T", "BILGI": 12345}]
+
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+            mock_bad_entry_mobiett,
+        )
+        r_bad = client.get("/v1/routes/500T/announcements")
+        assert r_bad.status_code == 502
+        assert "routes:announcements:500T" not in _store
+
+    def test_strict_follower_typeerror_cannot_retry_with_expired_fallback(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        past = time.monotonic() - 10.0
+        _store["routes:stops:500T"] = (
+            [{"direction": "G", "stop_code": "1001"}, {"direction": "G", "stop_code": "1002"}],
+            past - 60.0,
+            past,
+            time.time() - 70.0,
+        )
+
+        seen_strict_flags: list[bool] = []
+
+        async def failing_route_stops(hat_kodu: str, *, strict_expiry: bool = False):
+            seen_strict_flags.append(strict_expiry)
+            raise TypeError("'<' not supported between instances of 'str' and 'int'")
+
+        async def mock_empty_global(*args, **kwargs):
+            return []
+
+        monkeypatch.setattr("app.routers.routes.get_route_stops", failing_route_stops)
+        monkeypatch.setattr("app.routers.routes.fetch_filtered_announcements", mock_empty_global)
+
+        r = client.get("/v1/routes/500T/announcements")
+        assert r.status_code == 502
+        assert seen_strict_flags == [True]
+        assert "routes:announcements:500T" not in _store
+
+    async def test_cancel_before_refresh_start_releases_inflight_key(self) -> None:
+        import app.services.cache as cache_mod
+
+        # 1. Ordinary cache_get_or_fetch stale background task cancelled before execution
+        now = time.monotonic()
+        _store["cancel:ordinary"] = ("stale-val", now - 5.0, now + 60.0, time.time() - 10.0)
+        calls = 0
+
+        async def fetcher() -> str:
+            nonlocal calls
+            calls += 1
+            return f"fresh-{calls}"
+
+        val = await cache_mod.cache_get_or_fetch("cancel:ordinary", 60, fetcher, stale_ttl=60)
+        assert val == "stale-val"
+        assert "cancel:ordinary" in cache_mod._inflight
+        # Cancel all background tasks immediately before yielding so coroutine body never runs
+        await cache_mod.cancel_background_tasks()
+        assert "cancel:ordinary" not in cache_mod._inflight
+
+        # Expire entry and ensure subsequent read completes without hanging
+        past = time.monotonic() - 1.0
+        _store["cancel:ordinary"] = ("stale-val", past - 5.0, past, time.time() - 10.0)
+        fresh = await asyncio.wait_for(
+            cache_mod.cache_get_or_fetch("cancel:ordinary", 60, fetcher, stale_ttl=60),
+            timeout=1.0,
+        )
+        assert fresh == "fresh-1"
+
+        # 2. Strict cache_get_or_fetch_strict stale background task cancelled before execution
+        now = time.monotonic()
+        _store["cancel:strict"] = ("stale-strict", now - 5.0, now + 60.0, time.time() - 10.0)
+        strict_calls = 0
+
+        async def strict_fetcher() -> tuple[str, bool]:
+            nonlocal strict_calls
+            strict_calls += 1
+            return (f"strict-{strict_calls}", False)
+
+        sval, degraded = await cache_mod.cache_get_or_fetch_strict(
+            "cancel:strict", 60, strict_fetcher, stale_ttl=60
+        )
+        assert (sval, degraded) == ("stale-strict", False)
+        assert "cancel:strict" in cache_mod._strict_inflight
+        await cache_mod.cancel_background_tasks()
+        assert "cancel:strict" not in cache_mod._strict_inflight
+
+        past = time.monotonic() - 1.0
+        _store["cancel:strict"] = ("stale-strict", past - 5.0, past, time.time() - 10.0)
+        sfresh, sdeg = await asyncio.wait_for(
+            cache_mod.cache_get_or_fetch_strict("cancel:strict", 60, strict_fetcher, stale_ttl=60),
+            timeout=1.0,
+        )
+        assert (sfresh, sdeg) == ("strict-1", False)
+
+    async def test_cancelled_follower_does_not_restart_cancelled_leader(self) -> None:
+        import app.services.cache as cache_mod
+
+        started = asyncio.Event()
+        gate = asyncio.Event()
+        ordinary_calls = 0
+
+        async def slow_fetcher() -> str:
+            nonlocal ordinary_calls
+            ordinary_calls += 1
+            started.set()
+            await gate.wait()
+            return "val"
+
+        leader = asyncio.create_task(
+            cache_mod.cache_get_or_fetch("both:cancel", 60, slow_fetcher, stale_ttl=60)
+        )
+        await started.wait()
+        follower = asyncio.create_task(
+            cache_mod.cache_get_or_fetch("both:cancel", 60, slow_fetcher, stale_ttl=60)
+        )
+        await asyncio.sleep(0)
+
+        leader.cancel()
+        follower.cancel()
+        res = await asyncio.gather(leader, follower, return_exceptions=True)
+        assert isinstance(res[0], asyncio.CancelledError)
+        assert isinstance(res[1], asyncio.CancelledError)
+        assert ordinary_calls == 1
+        assert "both:cancel" not in _store
+
+        # Same check for strict coalescer
+        strict_started = asyncio.Event()
+        strict_calls = 0
+
+        async def slow_strict_fetcher() -> tuple[str, bool]:
+            nonlocal strict_calls
+            strict_calls += 1
+            strict_started.set()
+            await gate.wait()
+            return ("val", False)
+
+        s_leader = asyncio.create_task(
+            cache_mod.cache_get_or_fetch_strict("both:strict", 60, slow_strict_fetcher, stale_ttl=60)
+        )
+        await strict_started.wait()
+        s_follower = asyncio.create_task(
+            cache_mod.cache_get_or_fetch_strict("both:strict", 60, slow_strict_fetcher, stale_ttl=60)
+        )
+        await asyncio.sleep(0)
+
+        s_leader.cancel()
+        s_follower.cancel()
+        s_res = await asyncio.gather(s_leader, s_follower, return_exceptions=True)
+        assert isinstance(s_res[0], asyncio.CancelledError)
+        assert isinstance(s_res[1], asyncio.CancelledError)
+        assert strict_calls == 1
+        assert "both:strict" not in _store
+
+    async def test_segment_error_envelope_preserves_stale_snapshot(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        now = time.monotonic()
+        stale_segments = [
+            {"segment_id": 1001, "speed_kmh": 55, "congestion": 2, "timestamp": "2026-12-20T00:00:00"}
+        ]
+        _store["traffic:segments"] = (stale_segments, now - 5.0, now + 300.0, time.time() - 60.0)
+
+        async def mock_err_get_json(self, path: str):
+            return {"error": "unavailable"}
+
+        monkeypatch.setattr(TrafficClient, "_get_json", mock_err_get_json)
+        monkeypatch.setattr("app.routers.traffic.get_session", lambda: MagicMock())
+
+        r1 = client.get("/v1/traffic/segments")
+        assert r1.status_code == 200
+        assert r1.json() == stale_segments
+        # Wait briefly for background refresh task to finish and fail cleanly
+        await asyncio.sleep(0.05)
+        # Stale snapshot must NOT have been overwritten with []
+        assert _store["traffic:segments"][0] == stale_segments
+
+    async def test_soap_rechecks_cooldown_and_honors_connect_retry_after(
+        self, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        p1 = "http://user:secretpass@10.147.20.49:8888"
+        p2 = "http://10.147.20.50:8888"
+        monkeypatch.setattr(settings, "soap_proxy_urls", f"{p1},{p2}")
+        monkeypatch.setattr(settings, "soap_proxy_min_interval", 0.05)
+
+        router = soap_router_mod.SoapRouteManager()
+        router._direct_healthy = False
+        router._last_direct_failure = time.monotonic()
+
+        ep1 = router.get_endpoint(p1)
+        ep1.last_call = time.monotonic()  # forces small spacing sleep on ep1
+        ep2 = router.get_endpoint(p2)
+        ep2.mark_failure()  # only p1 is initially selectable
+
+        post_calls: list[str | None] = []
+
+        async def fake_sleep(sec: float) -> None:
+            # While caller sleeps for ep1, another request marks ep1 degraded and ep2 recovers
+            ep1.mark_failure()
+            ep2.mark_success()
+
+        class _FakeRespCM:
+            async def __aenter__(self):
+                resp = MagicMock()
+                resp.status = 200
+                resp.reason = "OK"
+                resp.headers = {}
+                resp.raise_for_status = MagicMock()
+                resp.text = AsyncMock(return_value="<ok/>")
+                return resp
+
+            async def __aexit__(self, *a):
+                return False
+
+        def fake_post(url, *, data=None, headers=None, timeout=None, proxy=None):
+            post_calls.append(proxy)
+            return _FakeRespCM()
+
+        monkeypatch.setattr(soap_router_mod.asyncio, "sleep", fake_sleep)
+        monkeypatch.setattr(session, "post", fake_post)
+
+        result = await router.post(
+            session,
+            "https://api.ibb.gov.tr/test",
+            b"<req/>",
+            {},
+            aiohttp.ClientTimeout(total=5.0),
+        )
+        assert result == "<ok/>"
+        # p1 MUST have been skipped after entering cooldown during sleep; p2 used instead
+        assert post_calls == [p2]
+        assert ep1.is_healthy is False
+
+        # CONNECT HTTP 429 must honor Retry-After immediately without rotating to second proxy
+        router2 = soap_router_mod.SoapRouteManager()
+        router2._direct_healthy = False
+        router2._last_direct_failure = time.monotonic()
+        connect_calls: list[str | None] = []
+
+        def fake_post_connect_429(url, *, data=None, headers=None, timeout=None, proxy=None):
+            connect_calls.append(proxy)
+            raise aiohttp.ClientHttpProxyError(
+                request_info=MagicMock(),
+                history=(),
+                status=429,
+                message="Too Many Requests",
+                headers={"Retry-After": "90"},
+            )
+
+        monkeypatch.setattr(session, "post", fake_post_connect_429)
+        with pytest.raises(soap_router_mod._UpstreamThrottled):
+            await router2.post(
+                session,
+                "https://api.ibb.gov.tr/test",
+                b"<req/>",
+                {},
+                aiohttp.ClientTimeout(total=5.0),
+            )
+        assert len(connect_calls) == 1
+        assert router2._throttled_until > time.monotonic() + 60.0
+
+        # Credential redaction helper strips embedded userinfo
+        assert "secretpass" not in soap_router_mod._redact_proxy_url(p1)
+        assert "***@10.147.20.49:8888" in soap_router_mod._redact_proxy_url(p1)
+
+    async def test_malformed_fleet_records_do_not_replace_valid_snapshot(self) -> None:
+        from app.services.fleet_poller import refresh_fleet_once
+        from app.services.iett_parser import parse_all_fleet_xml
+
+        corrupt_fleet_xml = (
+            "<soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'>"
+            "<soap:Body><GetFiloAracKonum_jsonResponse xmlns='http://tempuri.org/'>"
+            '<GetFiloAracKonum_jsonResult>[{"error":"unavailable"},{"KapiNo":"","Enlem":0,"Boylam":0}]</GetFiloAracKonum_jsonResult>'
+            "</GetFiloAracKonum_jsonResponse></soap:Body></soap:Envelope>"
+        )
+        assert parse_all_fleet_xml(corrupt_fleet_xml) == []
+
+        with (
+            patch("app.deps.get_session", return_value=MagicMock()),
+            patch("app.services.iett_client.IettClient._soap_post", AsyncMock(return_value=corrupt_fleet_xml)),
+            patch("app.deps.update_fleet") as mock_update,
+        ):
+            await refresh_fleet_once()
+        mock_update.assert_not_called()
+
+    def test_cold_health_diagnostics_are_strictly_read_only(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        nested_v = tmp_path / "never_created_v" / "vehicles.db"
+        nested_s = tmp_path / "never_created_s" / "stops.db"
+        vehicle_cache.close_connection()
+        stop_cache.close_connection()
+        monkeypatch.setattr(settings, "vehicle_cache_path", str(nested_v))
+        monkeypatch.setattr(settings, "stop_cache_path", str(nested_s))
+        try:
+            v_info = vehicle_cache.get_cache_info()
+            s_info = stop_cache.get_cache_info()
+            assert v_info == {
+                "backend": "sqlite",
+                "storage": "uninitialized",
+                "is_fallback": False,
+                "count": 0,
+            }
+            assert s_info == {
+                "backend": "sqlite",
+                "storage": "uninitialized",
+                "is_fallback": False,
+                "count": 0,
+            }
+            assert not nested_v.parent.exists()
+            assert not nested_s.parent.exists()
+            assert vehicle_cache._initialized is False
+            assert stop_cache._initialized is False
+            assert vehicle_cache._storage_kind == "uninitialized"
+            assert stop_cache._storage_kind == "uninitialized"
+        finally:
+            vehicle_cache.close_connection()
+            stop_cache.close_connection()

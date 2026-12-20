@@ -20,7 +20,7 @@ from fastapi import APIRouter, HTTPException, Path, Request, Response
 from app.deps import (
     _clean_fleet,
     ensure_fleet_fresh,
-    find_bus_in_fleet,
+    find_bus_in_fleet_async,
     get_fleet_snapshot,
     get_fleet_updated_at,
     get_last_route_by_kapino,
@@ -137,10 +137,10 @@ async def get_bus_detail(
     """
 
     await ensure_fleet_fresh()
-    match, matched_kapino = find_bus_in_fleet(kapino)
+    match, matched_kapino = await find_bus_in_fleet_async(kapino)
     if match is None and not _clean_fleet:
         snapshot = get_fleet_snapshot()
-        match, matched_kapino = find_bus_in_fleet(kapino, snapshot=snapshot)
+        match, matched_kapino = await find_bus_in_fleet_async(kapino, snapshot=snapshot)
     if match is None or not matched_kapino:
         raise HTTPException(404, detail=f"Bus {kapino!r} not found in active fleet")
 
@@ -182,10 +182,10 @@ async def get_bus(
     """
 
     await ensure_fleet_fresh()
-    match, matched_kapino = find_bus_in_fleet(kapino)
+    match, matched_kapino = await find_bus_in_fleet_async(kapino)
     if match is None and not _clean_fleet:
         snapshot = get_fleet_snapshot()
-        match, matched_kapino = find_bus_in_fleet(kapino, snapshot=snapshot)
+        match, matched_kapino = await find_bus_in_fleet_async(kapino, snapshot=snapshot)
     if match is None or not matched_kapino:
         raise HTTPException(404, detail=f"Bus {kapino!r} not found in active fleet")
     return {**match, "trail": get_trail(matched_kapino)}

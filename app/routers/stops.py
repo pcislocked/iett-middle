@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from app.config import settings
 from app.deps import (
     get_plate_by_kapino,
+    get_plate_by_kapino_async,
     get_session,
     get_stop_info_by_code,
     has_stop_search_index,
@@ -23,6 +24,7 @@ from app.deps import (
     record_stops_batch,
     search_stops_in_memory,
 )
+from app.deps import get_plate_by_kapino as _deps_get_plate_by_kapino
 from app.models.bus import Arrival
 from app.models.canonical import CanonicalArrival
 from app.models.route import Announcement
@@ -50,6 +52,13 @@ _MAX_FORCE_TRACKED = 5000
 def _reset_arrivals_force_cooldown() -> None:
     """Clear per-stop force-refresh cooldown map (for tests)."""
     _arrivals_force_last.clear()
+
+
+async def _lookup_plate_async(kapino: str) -> str | None:
+    """Resolve plate off the event loop while remaining compatible with test patches on get_plate_by_kapino."""
+    if get_plate_by_kapino is not _deps_get_plate_by_kapino:
+        return get_plate_by_kapino(kapino)
+    return await get_plate_by_kapino_async(kapino)
 
 
 def _haversine_m(user_lat: float, user_lon: float, stop_lat: float, stop_lon: float) -> float:
@@ -393,11 +402,11 @@ async def get_arrivals(
                     a["destination"] = re.sub(r"^[\s-]+|[\s-]+$", "", d).strip()
 
             # Enrich missing plates via in-memory fleet/cache or NTCAPI bus location
-            missing_plates = [
-                k
-                for a in canonical
-                if (k := a.get("kapino")) and not a.get("plate") and not get_plate_by_kapino(k)
-            ]
+            missing_plates: list[str] = []
+            for a in canonical:
+                k = a.get("kapino")
+                if k and not a.get("plate") and not await _lookup_plate_async(k):
+                    missing_plates.append(k)
 
             async def _resolve_plate(k: str) -> None:
                 try:
@@ -418,7 +427,7 @@ async def get_arrivals(
             for a in canonical:
                 k = a.get("kapino")
                 if not a.get("plate") and k:
-                    pl = get_plate_by_kapino(k)
+                    pl = await _lookup_plate_async(k)
                     if pl:
                         a["plate"] = pl
 
@@ -506,7 +515,7 @@ async def get_arrivals(
     result = []
     for a in arrivals_data:
         kapino = a.get("kapino")
-        plate = a.get("plate") or (get_plate_by_kapino(kapino) if kapino else None)
+        plate = a.get("plate") or (await _lookup_plate_async(kapino) if kapino else None)
         result.append(Arrival.model_validate({**a, "plate": plate}))
     return result
 
@@ -656,15 +665,9 @@ async def get_stop_announcements(
 
             async def _fetch_global_anns() -> list[dict[str, Any]]:
                 try:
-                    try:
-                        route_codes = await asyncio.wait_for(
-                            get_routes_at_stop(dcode, strict_expiry=True), timeout=2.5
-                        )
-                    except TypeError:
-                        # Compatibility with tests monkeypatching get_routes_at_stop without strict_expiry kwarg
-                        route_codes = await asyncio.wait_for(
-                            get_routes_at_stop(dcode), timeout=2.5
-                        )
+                    route_codes = await asyncio.wait_for(
+                        get_routes_at_stop(dcode, strict_expiry=True), timeout=2.5
+                    )
                 except HTTPException as exc:
                     logger.warning("Failed to fetch routes for stop %s: %s", dcode, exc.detail)
                     raise IettApiError(f"Failed to resolve routes for stop {dcode}") from exc
@@ -688,7 +691,9 @@ async def get_stop_announcements(
             )
 
             global_failed = isinstance(global_anns, BaseException)
-            stop_failed = isinstance(stop_anns, BaseException)
+            stop_failed = isinstance(stop_anns, BaseException) or (
+                stop_anns is not None and not isinstance(stop_anns, list)
+            )
             if global_failed:
                 logger.warning("Global announcements failed for stop %s: %s", dcode, global_anns)
             if stop_failed:
@@ -697,41 +702,75 @@ async def get_stop_announcements(
             global_list: list[dict[str, Any]] = global_anns if isinstance(global_anns, list) else []
             stop_list: list[Any] = stop_anns if isinstance(stop_anns, list) else []
 
-            # 3. Merge and deduplicate
+            # 3. Merge, validate, and deduplicate BEFORE caching
             combined: list[dict[str, Any]] = []
-            seen = set()
+            seen: set[tuple[str, str]] = set()
 
             # Add global announcements
             for ann in global_list:
                 if not isinstance(ann, dict):
+                    global_failed = True
                     continue
-                msg = (ann.get("message") or "").strip()
-                route_code = (ann.get("route_code") or "").strip().upper()
+                msg_raw = ann.get("message")
+                rc_raw = ann.get("route_code")
+                if (msg_raw is not None and not isinstance(msg_raw, str)) or (
+                    rc_raw is not None and not isinstance(rc_raw, str)
+                ):
+                    global_failed = True
+                    continue
+                msg = (msg_raw or "").strip()
+                route_code = (rc_raw or "").strip().upper()
                 key_tuple = (route_code, msg)
                 if msg and key_tuple not in seen:
-                    ann_copy = dict(ann)
-                    ann_copy["route_code"] = route_code
-                    combined.append(ann_copy)
+                    normalized = {
+                        "route_code": route_code,
+                        "route_name": str(ann.get("route_name") or ""),
+                        "type": str(ann.get("type") or ""),
+                        "updated_at": str(ann.get("updated_at") or ""),
+                        "message": msg,
+                    }
+                    combined.append(Announcement.model_validate(normalized).model_dump())
                     seen.add(key_tuple)
 
             # Add stop-specific announcements
+            stop_entries: list[dict[str, Any]] = []
+            stop_malformed = False
             for ann in stop_list:
                 if not isinstance(ann, dict):
-                    continue
-                msg = (ann.get("BILGI") or "").strip()
-                route_code = (ann.get("HAT") or "").strip().upper()
-                key_tuple = (route_code, msg)
-                if msg and key_tuple not in seen:
-                    combined.append(
+                    stop_malformed = True
+                    break
+                msg_raw = ann.get("BILGI")
+                rc_raw = ann.get("HAT")
+                upd_raw = ann.get("GUNCELLEME_SAATI")
+                if (
+                    (msg_raw is not None and not isinstance(msg_raw, str))
+                    or (rc_raw is not None and not isinstance(rc_raw, str))
+                    or (upd_raw is not None and not isinstance(upd_raw, str))
+                ):
+                    stop_malformed = True
+                    break
+                msg = (msg_raw or "").strip()
+                route_code = (rc_raw or "").strip().upper()
+                if msg:
+                    stop_entries.append(
                         {
                             "route_code": route_code,
                             "route_name": "",
                             "type": "Trafik",
-                            "updated_at": "",
+                            "updated_at": (upd_raw or "").strip(),
                             "message": msg,
                         }
                     )
-                    seen.add(key_tuple)
+
+            if stop_malformed:
+                stop_failed = True
+                logger.warning("Malformed Mobiett stop announcements entry for stop %s", dcode)
+            else:
+                for entry in stop_entries:
+                    key_tuple = (entry["route_code"], entry["message"])
+                    if key_tuple not in seen:
+                        combined.append(Announcement.model_validate(entry).model_dump())
+                        seen.add(key_tuple)
 
             if (global_failed or stop_failed) and not combined:
                 raise HTTPException(

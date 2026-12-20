@@ -285,7 +285,7 @@ class IettClient:
                 f'<GetHatOtoKonum_json xmlns="http://tempuri.org/"><HatKodu>{safe_hat}</HatKodu></GetHatOtoKonum_json>',
                 '"http://tempuri.org/GetHatOtoKonum_json"',
             )
-            return parse_route_fleet_xml(xml)
+            return await asyncio.to_thread(parse_route_fleet_xml, xml)
 
         if not use_mobiett:
             return await fetch_soap()
@@ -450,7 +450,7 @@ class IettClient:
                 '"http://tempuri.org/GetDurak_json"',
                 timeout=aiohttp.ClientTimeout(total=3.0, connect=2.0, sock_connect=2.0),
             )
-            return parse_stop_detail_xml(xml, dcode)
+            return await asyncio.to_thread(parse_stop_detail_xml, xml, dcode)
 
         async def fetch_json():
             data = await self.mobiett.get_stop_detail(dcode)
@@ -518,7 +518,7 @@ class IettClient:
             '<GetGaraj_json xmlns="http://tempuri.org/"/>',
             '"http://tempuri.org/GetGaraj_json"',
         )
-        return parse_garages_xml(xml)
+        return await asyncio.to_thread(parse_garages_xml, xml)
 
     async def get_all_routes(self) -> list[RouteSearchResult]:
         """Fetch full Istanbul route catalog (~850 routes) for normalized in-memory search."""
@@ -633,7 +633,7 @@ class IettClient:
             f'<GetPlanlananSeferSaati_json xmlns="http://tempuri.org/"><HatKodu>{safe_hat}</HatKodu></GetPlanlananSeferSaati_json>',
             '"http://tempuri.org/GetPlanlananSeferSaati_json"',
         )
-        return parse_route_schedule_xml(xml)
+        return await asyncio.to_thread(parse_route_schedule_xml, xml)
 
     async def get_announcements(self, hat_kodu: str | None = None) -> list[Announcement]:
         """Active disruption announcements. Optionally filter by route."""
