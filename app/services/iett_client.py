@@ -402,6 +402,8 @@ class IettClient:
 
     async def search_stops(self, query: str) -> list[StopSearchResult]:
         """Stop search via Mobiett HTML."""
+        from app.services.ntcapi_client import ExternalNtcApiBudgetError  # noqa: PLC0415
+
         if _is_test_mode() and (query == "676767" or query.upper() == "TEST"):
             return [StopSearchResult(dcode="676767", name="TEST DURAĞI")]
         query = turkish_upper(query.strip())
@@ -416,6 +418,8 @@ class IettClient:
                 res = await self.mobiett._post_service(
                     "mainGetBusStop_basic_search", {"HATYONETIM.DURAK.DURAK_KODU": query}
                 )
+        except ExternalNtcApiBudgetError:
+            raise
         except Exception as exc:
             raise IettApiError(f"Mobiett search_stops failed: {exc}") from exc
 

@@ -78,14 +78,19 @@ def _log_throttled_rate_limit(method: str, path: str, client_key: str, detail: s
 
 
 class _SuppressHighVolumeStatusFilter(logging.Filter):
-    """Drop repetitive 403/429 uvicorn access log lines in production to protect log quotas."""
+    """Drop repetitive 403/429 access records and strip query strings in production."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if settings.environment.lower() != "production":
             return True
         args = record.args
-        if isinstance(args, tuple) and len(args) >= 5 and args[4] in (403, 429):
-            return False
+        if isinstance(args, tuple) and len(args) >= 5:
+            if args[4] in (403, 429):
+                return False
+            path_arg = args[2]
+            if isinstance(path_arg, str) and "?" in path_arg:
+                scrubbed = path_arg.split("?", 1)[0]
+                record.args = (*args[:2], scrubbed, *args[3:])
         return True
 
 
@@ -194,17 +199,10 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
             not (settings.internal_api_token or "").strip()
             or not settings.trusted_proxy_ips.strip()
         ):
-            logger.error(
+            raise RuntimeError(
                 "Unsafe hosted external configuration: ENABLE_EXTERNAL_API_SURFACE=true in "
-                "production requires explicit INTERNAL_API_TOKEN and TRUSTED_PROXY_IPS. "
-                "Failing closed on external protected access."
+                "production requires explicit INTERNAL_API_TOKEN and TRUSTED_PROXY_IPS."
             )
-            from app.services.external_policy import (  # noqa: PLC0415
-                ExternalPolicy,
-                set_external_policy_for_tests,
-            )
-
-            set_external_policy_for_tests(ExternalPolicy(True, False, (), ()))
 
     connector = aiohttp.TCPConnector(
         resolver=aiohttp.ThreadedResolver() if sys.platform == "win32" else None,

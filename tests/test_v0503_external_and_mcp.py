@@ -660,12 +660,13 @@ class TestCgnatBurstAndLogSuppression:
             "",
             0,
             '%s - "%s %s HTTP/%s" %d',
-            ("1.2.3.4", "GET", "/v1/x", "1.1", 200),
+            ("1.2.3.4", "GET", "/v1/stops/nearby?lat=41.0842&lon=29.0073", "1.1", 200),
             None,
         )
         assert flt.filter(rec_403) is False
         assert flt.filter(rec_429) is False
         assert flt.filter(rec_200) is True
+        assert rec_200.args is not None and rec_200.args[2] == "/v1/stops/nearby"
 
 
 class TestStreamableHttpMcpAndDiscovery:

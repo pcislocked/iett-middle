@@ -399,6 +399,12 @@ def check_principal_rpm(principal_id: str, limit: int, window_seconds: float = 6
     return _charge(_principals, ("", principal_id), limit, window_seconds)
 
 
+def check_principal_control_rpm(
+    principal_id: str, limit: int, window_seconds: float = 60.0
+) -> bool:
+    return _charge(_principals, ("mcp_control", principal_id), limit, window_seconds)
+
+
 def check_anonymous_rpm(
     bucket: str, client_ip: str, limit: int, window_seconds: float = 60.0
 ) -> bool:

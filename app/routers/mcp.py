@@ -330,7 +330,7 @@ def _emit_mcp_log(
     *,
     event_name: str,
     ua_family: str,
-    principal_label: str,
+    auth_mode: str,
     client_tag: str,
     country: str,
     status: int,
@@ -347,7 +347,7 @@ def _emit_mcp_log(
     record: dict[str, Any] = {
         "event": event_name,
         "ua_family": ua_family,
-        "principal": principal_label,
+        "auth_mode": auth_mode,
         "ip_hash": client_tag,
         "country": country,
         "status": status,
@@ -852,11 +852,11 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
         if principal is None or not principal.allow_foreign_mcp:
             return external_policy.build_generic_403_response()
 
-    principal_label = principal.principal_id if principal is not None else "public"
+    auth_mode_label = "api_key" if principal is not None else "public"
 
     def _charge_control_budget() -> bool:
         if principal is not None:
-            return external_policy.check_principal_rpm(
+            return external_policy.check_principal_control_rpm(
                 principal.principal_id, max(int(settings.mcp_control_rpm), principal.rpm)
             )
         return external_policy.check_anonymous_rpm(
@@ -1014,7 +1014,7 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
             event_name="mcp_initialize",
             client_name=client_name,
             ua_family=ua_family,
-            principal_label=principal_label,
+            auth_mode=auth_mode_label,
             client_tag=ip_hash,
             country=country,
             status=200,
@@ -1075,7 +1075,7 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
                 event_name="mcp_tool_call",
                 tool=tool_name,
                 ua_family=ua_family,
-                principal_label=principal_label,
+                auth_mode=auth_mode_label,
                 client_tag=ip_hash,
                 country=country,
                 status=429,
@@ -1132,7 +1132,7 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
             event_name="mcp_tool_call",
             tool=tool_name,
             ua_family=ua_family,
-            principal_label=principal_label,
+            auth_mode=auth_mode_label,
             client_tag=ip_hash,
             country=country,
             status=200,
