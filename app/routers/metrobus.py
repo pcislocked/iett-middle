@@ -22,5 +22,5 @@ async def get_metrobus_summary(
         description="Optional schedule day type: H (Weekday), C (Saturday), P (Sunday).",
     ),
 ) -> dict[str, Any]:
-    """Return merged frequency bands, operating time regimes, and announcements across 34xx lines."""
+    """Return frequency bands, operating periods and announcements across Metrobüs lines."""
     return await build_metrobus_summary(day_type=day_type)

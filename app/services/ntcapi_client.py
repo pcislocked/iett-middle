@@ -714,7 +714,8 @@ async def get_route_buses_ybs(
             lon = float(item["BOYLAM"])
         except (KeyError, TypeError, ValueError):
             continue
-        guzergah = item.get("K_GUZERGAH_GUZERGAHKODU") or ""
+        variant = item.get("K_GUZERGAH_GUZERGAHKODU")
+        guzergah = variant.strip() if isinstance(variant, str) else ""
         direction_letter: str | None = None
         for p in guzergah.split("_"):
             if p in ("G", "D"):
@@ -732,6 +733,7 @@ async def get_route_buses_ybs(
                 longitude=lon,
                 last_seen=item.get("SISTEMSAATI") or "",
                 route_code=hat_kodu or None,
+                route_variant=guzergah or None,
                 direction_letter=direction_letter,
                 stop_sequence=stop_seq,
             )

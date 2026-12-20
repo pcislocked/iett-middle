@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.models.canonical import Amenities
 from app.models.stop import RouteStop as RouteStop  # re-exported for BusDetail schema
@@ -23,6 +23,8 @@ class BusPosition(BaseModel):
     operator: str | None = None
     last_seen: str
     route_code: str | None = None
+    # YBS distinguishes full loops from short turns with the same direction.
+    route_variant: str | None = Field(default=None, exclude_if=lambda value: value is None)
     route_name: str | None = None
     direction: str | None = None  # terminal name, e.g. "YENİ CAMİİ"
     direction_letter: str | None = None  # "G" or "D", derived from guzergahkodu
