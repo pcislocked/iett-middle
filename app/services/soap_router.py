@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from email.utils import parsedate_to_datetime
 
 import aiohttp
 
@@ -34,6 +35,20 @@ logger = logging.getLogger(__name__)
 
 class _UpstreamThrottled(aiohttp.ClientError):
     """The SOAP gateway explicitly asked us to slow down."""
+
+
+def _retry_delay(header: str | None) -> float:
+    """Parse Retry-After delay seconds or HTTP date, defaulting to one minute."""
+    if isinstance(header, str):
+        try:
+            if header.isascii() and header.isdecimal():
+                return float(int(header))
+            retry_at = parsedate_to_datetime(header)
+            if retry_at.tzinfo is not None:
+                return max(0.0, retry_at.timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    return 60.0
 
 
 class ProxyEndpoint:
@@ -208,6 +223,7 @@ class SoapRouteManager:
             raise _UpstreamThrottled("SOAP upstream rate limit in effect")
 
     async def _read_response(self, resp: aiohttp.ClientResponse) -> str:
+        throttled = resp.status == 429
         # Layer7 can signal throttling as HTTP 500. Match both markers so
         # unrelated SOAP faults retain their normal HTTP error handling.
         if resp.status == 500:
@@ -215,10 +231,14 @@ class SoapRouteManager:
                 body = (await read_bounded_text(resp, max_bytes=64 * 1024)).lower()
             except (aiohttp.ClientError, TimeoutError, ValueError, LookupError):
                 body = ""
-            policy_fault = "policy falsified" in str(resp.reason).lower() or "policy falsified" in body
-            if policy_fault and "rate limit exceeded" in body:
-                self._throttled_until = time.monotonic() + 60
-                raise _UpstreamThrottled("SOAP upstream rate limit exceeded")
+            policy_fault = (
+                "policy falsified" in str(resp.reason).lower() or "policy falsified" in body
+            )
+            throttled = policy_fault and "rate limit exceeded" in body
+        if throttled:
+            delay = _retry_delay(resp.headers.get("Retry-After"))
+            self._throttled_until = max(self._throttled_until, time.monotonic() + delay)
+            raise _UpstreamThrottled("SOAP upstream rate limit exceeded")
         resp.raise_for_status()
         return await read_bounded_text(resp)
 
@@ -335,8 +355,7 @@ class SoapRouteManager:
                     cooldown,
                 )
             except aiohttp.ClientResponseError as resp_exc:
-                # Tunnel succeeded and upstream responded over TLS; only rotate on per-IP 403/429 blocks.
-                if resp_exc.status in (403, 429):
+                if resp_exc.status == 403:
                     cooldown = ep.mark_failure()
                     excluded_urls.add(ep.url)
                     last_proxy_exc = resp_exc

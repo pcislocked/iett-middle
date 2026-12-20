@@ -37,7 +37,13 @@ class TrafficClient:
                 resp.raise_for_status()
                 text = await read_bounded_text(resp)
             return await asyncio.to_thread(json.loads, text)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, LookupError, RecursionError) as exc:
+        except (
+            aiohttp.ClientError,
+            asyncio.TimeoutError,
+            ValueError,
+            LookupError,
+            RecursionError,
+        ) as exc:
             raise IettApiError("Traffic API GET failed") from exc
 
     async def get_traffic_index(self) -> TrafficIndex:

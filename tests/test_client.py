@@ -103,22 +103,24 @@ class TestGetRouteBuses:
                     return CallbackResult(body=json.dumps([{"HAT_ID": "290"}]))
                 if alias == "ybs":
                     return CallbackResult(
-                        body=json.dumps([
-                            {
-                                "H_GOREV_DURAK_GECIS_DURAKID": 1130,
-                                "H_GOREV_D_G_GECISZAMANI": "2026-06-05T14:58:17.000+0000",
-                                "H_GOREV_D_G_GIRISZAMANI": "2026-06-05T14:57:32.000+0000",
-                                "H_GOREV_DURAK_GECIS_GOREVID": 161679726,
-                                "H_GOREV_D_G_KAYITZAMANI": "2026-06-05T14:58:17.869+0000",
-                                "H_GOREV_DURAK_GECIS_SIRANO": 32,
-                                "H_GOREV_HATID": "290",
-                                "K_GUZERGAH_GUZERGAHKODU": "500T_G_D0",
-                                "K_ARAC_KAPINUMARASI": "C-387",
-                                "ENLEM": 40.87966,
-                                "BOYLAM": 29.25863,
-                                "SISTEMSAATI": "2026-06-05T14:58:23.000+0000",
-                            }
-                        ])
+                        body=json.dumps(
+                            [
+                                {
+                                    "H_GOREV_DURAK_GECIS_DURAKID": 1130,
+                                    "H_GOREV_D_G_GECISZAMANI": "2026-06-05T14:58:17.000+0000",
+                                    "H_GOREV_D_G_GIRISZAMANI": "2026-06-05T14:57:32.000+0000",
+                                    "H_GOREV_DURAK_GECIS_GOREVID": 161679726,
+                                    "H_GOREV_D_G_KAYITZAMANI": "2026-06-05T14:58:17.869+0000",
+                                    "H_GOREV_DURAK_GECIS_SIRANO": 32,
+                                    "H_GOREV_HATID": "290",
+                                    "K_GUZERGAH_GUZERGAHKODU": "500T_G_D0",
+                                    "K_ARAC_KAPINUMARASI": "C-387",
+                                    "ENLEM": 40.87966,
+                                    "BOYLAM": 29.25863,
+                                    "SISTEMSAATI": "2026-06-05T14:58:23.000+0000",
+                                }
+                            ]
+                        )
                     )
                 return CallbackResult(body="[]")
 

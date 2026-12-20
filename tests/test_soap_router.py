@@ -10,7 +10,7 @@ import pytest
 
 from app.config import settings
 from app.services.iett_client import IettApiError
-from app.services.soap_router import SoapRouteManager
+from app.services.soap_router import SoapRouteManager, _retry_delay
 
 DUMMY_PROXY_1 = "http://proxy1.test:8080"
 DUMMY_PROXY_2 = "http://proxy2.test:8080"
@@ -242,16 +242,29 @@ def test_soap_router_cli_arg_override() -> None:
             assert settings.effective_soap_proxy_urls == ["http://p3.test:8080"]
 
 
+def test_retry_delay_accepts_http_dates_and_defaults_on_invalid_headers() -> None:
+    with patch("app.services.soap_router.time.time", return_value=0):
+        assert _retry_delay("Thu, 01 Jan 1970 00:01:30 GMT") == 90
+    assert _retry_delay("invalid") == 60
+    assert _retry_delay(None) == 60
+
+
 @pytest.mark.parametrize("direct", [True, False])
-async def test_layer7_rate_limit_pauses_requests_without_marking_success(
-    router: SoapRouteManager, direct: bool,
+@pytest.mark.parametrize("status", [429, 500])
+async def test_rate_limit_pauses_requests_without_marking_success(
+    router: SoapRouteManager,
+    direct: bool,
+    status: int,
 ) -> None:
     session = AsyncMock(spec=aiohttp.ClientSession)
     router._direct_healthy = direct
     router._last_direct_failure = time.monotonic()
-    resp = _mock_response("<faultstring>Rate limit exceeded.</faultstring>")
-    resp.status = 500
-    resp.reason = "Policy Falsified"
+    resp = _mock_response(
+        "<faultstring>Rate limit exceeded.</faultstring>" if status == 500 else ""
+    )
+    resp.status = status
+    resp.reason = "Policy Falsified" if status == 500 else "Too Many Requests"
+    resp.headers = {"Retry-After": "120"} if status == 429 else {}
     session.post.return_value.__aenter__.return_value = resp
     endpoint = router.get_endpoint(DUMMY_PROXY_1)
     with (
@@ -260,11 +273,13 @@ async def test_layer7_rate_limit_pauses_requests_without_marking_success(
         patch.object(settings, "soap_proxy_min_interval", 0.0),
         patch.object(endpoint, "mark_success") as success,
     ):
+        started = time.monotonic()
         for _ in range(2):
             with pytest.raises(aiohttp.ClientError, match="rate limit"):
                 await router.post(session, "https://test", b"", {}, aiohttp.ClientTimeout())
         success.assert_not_called()
         assert session.post.call_count == 1
+        assert router._throttled_until >= started + (120 if status == 429 else 60)
         router._throttled_until = time.monotonic() - 1
         session.post.return_value.__aenter__.return_value = _mock_response("ok")
         assert await router.post(session, "https://test", b"", {}, aiohttp.ClientTimeout()) == "ok"
@@ -322,10 +337,10 @@ async def test_soap_router_upstream_503_does_not_cascade_proxy_pool(
 
 
 @pytest.mark.asyncio()
-async def test_soap_router_proxy_tunnel_error_and_429_failover(
+async def test_soap_router_proxy_tunnel_error_failover(
     router: SoapRouteManager,
 ) -> None:
-    """ClientHttpProxyError (CONNECT failure) and HTTP 429 trigger proxy degradation & failover."""
+    """ClientHttpProxyError (CONNECT failure) triggers proxy degradation and failover."""
     session = AsyncMock(spec=aiohttp.ClientSession)
     router._direct_healthy = False
     router._last_direct_failure = time.monotonic()
@@ -349,24 +364,6 @@ async def test_soap_router_proxy_tunnel_error_and_429_failover(
 
     assert router.get_endpoint(DUMMY_PROXY_1).is_healthy is False
     assert router.get_endpoint(DUMMY_PROXY_2).is_healthy is True
-
-    # Also test HTTP 429 per-IP throttling rotates proxy
-    session2 = AsyncMock(spec=aiohttp.ClientSession)
-    err_429 = aiohttp.ClientResponseError(
-        request_info=Mock(), history=(), status=429, message="Too Many Requests"
-    )
-    resp_429 = Mock()
-    resp_429.raise_for_status = Mock(side_effect=err_429)
-    session2.post.return_value.__aenter__.return_value = resp_429
-
-    with (
-        patch.object(settings, "soap_proxy_urls", DUMMY_PROXY_2),
-        patch.object(settings, "soap_proxy_min_interval", 0.0),
-        patch.object(settings, "soap_direct_probe_interval", 3600.0),
-    ):
-        with pytest.raises(IettApiError, match="SOAP proxy call failed"):
-            await router.post(session2, "https://test", b"", {}, aiohttp.ClientTimeout())
-    assert router.get_endpoint(DUMMY_PROXY_2).is_healthy is False
 
 
 def test_soap_router_exponential_cooldown_and_disabled_probe(router: SoapRouteManager) -> None:

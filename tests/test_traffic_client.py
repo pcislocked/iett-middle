@@ -26,7 +26,9 @@ async def tc() -> AsyncIterator[TrafficClient]:
 
 class TestTrafficClient:
     @pytest.mark.parametrize("payload", [{}, [], True, -0.5, 101, "NaN", "inf"])
-    async def test_invalid_index_is_not_cached_as_zero(self, tc: TrafficClient, payload: object) -> None:
+    async def test_invalid_index_is_not_cached_as_zero(
+        self, tc: TrafficClient, payload: object
+    ) -> None:
         from app.config import settings
 
         with aioresponses() as m:
