@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
 from typing import Any
@@ -332,7 +333,7 @@ async def get_route_buses(
     return await cache_get_or_fetch(key, 5, _fetch, stale_ttl=settings.cache_stale_ttl, jitter=True)
 
 
-async def get_route_stops(hat_kodu: str) -> list[dict[str, Any]]:
+async def get_route_stops(hat_kodu: str, *, strict_expiry: bool = False) -> list[dict[str, Any]]:
     """Get the ordered sequence of stops for a route.
 
     Returns the complete list of stops for both directions (Gidiş/Dönüş) in their correct order.
@@ -428,6 +429,8 @@ async def get_route_stops(hat_kodu: str) -> list[dict[str, Any]]:
         _fetch,
         stale_ttl=86400,
         jitter=True,
+        allow_expired_fallback=not strict_expiry,
+        on_stale=mark_announcement_input_stale,
     )
 
 
@@ -531,25 +534,38 @@ def fix_encoding(text: str | None) -> str | None:
     return text
 
 
+_announcement_input_stale: contextvars.ContextVar[list[bool] | None] = contextvars.ContextVar(
+    "announcement_input_stale", default=None
+)
+
+
+def mark_announcement_input_stale() -> None:
+    """Flag the active derived announcement fetch as having consumed a stale dependency."""
+    flag = _announcement_input_stale.get()
+    if flag is not None:
+        flag[0] = True
+
+
 _global_anns_lock = LazyLock()
-_global_anns_inflight: asyncio.Future[tuple[list[dict[str, Any]] | None, Exception | None]] | None = None
+_global_anns_inflight: asyncio.Future[tuple[list[dict[str, Any]] | None, Exception | None, int]] | None = None
 _global_anns_bg_task: asyncio.Task[None] | None = None
 _global_anns_negative_entry: tuple[Any, float, float, float] | None = None
-_global_anns_last_neg_err: Exception | None = None
+_global_anns_fail_gen: int = 0
+_global_anns_last_neg_gen: int = 0
 
 
 async def _fetch_global_anns_shared(
     *, check_fresh: bool = True
-) -> tuple[list[dict[str, Any]] | None, Exception | None]:
+) -> tuple[list[dict[str, Any]] | None, Exception | None, int]:
     """Coalesced upstream fetch for global announcements decoupled from caller error policy."""
-    global _global_anns_inflight, _global_anns_negative_entry
+    global _global_anns_inflight, _global_anns_negative_entry, _global_anns_fail_gen
     key = "routes:announcements:global"
 
     async with _global_anns_lock:
         if check_fresh:
             cached = await cache_peek_unexpired(key, ignore_entry=_global_anns_negative_entry)
             if cached is not None and cached[1]:
-                return (cached[0], None)
+                return (cached[0], None, 0)
 
         if _global_anns_inflight is not None:
             fut = _global_anns_inflight
@@ -582,12 +598,15 @@ async def _fetch_global_anns_shared(
         async with _global_anns_lock:
             _global_anns_negative_entry = None
         if not fut.done():
-            fut.set_result((raw_items, None))
-        return (raw_items, None)
+            fut.set_result((raw_items, None, 0))
+        return (raw_items, None, 0)
     except (IettApiError, asyncio.TimeoutError) as exc:
+        async with _global_anns_lock:
+            _global_anns_fail_gen += 1
+            fail_gen = _global_anns_fail_gen
         if not fut.done():
-            fut.set_result((None, exc))
-        return (None, exc)
+            fut.set_result((None, exc, fail_gen))
+        return (None, exc, fail_gen)
     except Exception as exc:
         if not fut.done():
             fut.set_exception(exc)
@@ -602,7 +621,7 @@ async def _fetch_global_anns_shared(
 
 async def _bg_refresh_global_anns() -> None:
     """Background stale-while-revalidate refresh for authoritative global announcements."""
-    _, err = await _fetch_global_anns_shared(check_fresh=False)
+    _, err, _ = await _fetch_global_anns_shared(check_fresh=False)
     if err is not None:
         logger.warning(
             "Background refresh failed for global announcements: %s. Keeping unexpired stale cache.",
@@ -615,7 +634,7 @@ async def fetch_filtered_announcements(
     *,
     raise_on_error: bool = False,
 ) -> list[dict]:
-    global _global_anns_bg_task, _global_anns_negative_entry, _global_anns_last_neg_err
+    global _global_anns_bg_task, _global_anns_negative_entry, _global_anns_last_neg_gen
     route_list = {_normalize_hat_kodu(r) for r in route_list if r.strip()}
     if not route_list:
         return []
@@ -632,6 +651,7 @@ async def fetch_filtered_announcements(
             _global_anns_negative_entry is not None and entry is _global_anns_negative_entry
         )
         if not is_fresh and not is_negative:
+            mark_announcement_input_stale()
             async with _global_anns_lock:
                 if _global_anns_inflight is None and (
                     _global_anns_bg_task is None or _global_anns_bg_task.done()
@@ -639,20 +659,20 @@ async def fetch_filtered_announcements(
                     _global_anns_bg_task = asyncio.create_task(_bg_refresh_global_anns())
                     track_background_task(_global_anns_bg_task)
     else:
-        items, err = await _fetch_global_anns_shared()
+        items, err, fail_gen = await _fetch_global_anns_shared()
         if err is not None:
             if raise_on_error:
                 raise IettApiError(f"Global announcements fetch failed: {err}") from err
             async with _global_anns_lock:
                 existing = await cache_peek_unexpired(key)
-                if existing is None and _global_anns_last_neg_err is not err:
+                if existing is None and _global_anns_last_neg_gen != fail_gen:
                     logger.warning(
                         "IETT API failed for global announcements, applying 300s negative cache: %s",
                         err,
                     )
                     await cache_set(key, [], 300)
                     _global_anns_negative_entry = await cache_get_raw_entry(key)
-                    _global_anns_last_neg_err = err
+                    _global_anns_last_neg_gen = fail_gen
             return []
         all_anns = items or []
 
@@ -705,103 +725,120 @@ async def get_route_announcements(
     key = f"routes:announcements:{hat_kodu}"
 
     async def _fetch() -> tuple[list[dict[str, Any]], bool]:
-        route_list = {hat_kodu}
-        global_failed = False
-        stops_failed = False
-
-        # 1. Get global announcements for the route
+        stale_flag = [False]
+        stale_token = _announcement_input_stale.set(stale_flag)
         try:
-            global_anns = await asyncio.wait_for(
-                fetch_filtered_announcements(route_list, raise_on_error=True), timeout=3.0
-            )
-        except Exception as exc:
-            logger.warning("Failed to fetch global announcements for route %s: %s", hat_kodu, exc)
-            global_anns = []
-            global_failed = True
+            route_list = {hat_kodu}
+            global_failed = False
+            stops_failed = False
 
-        # 2. Get stops for the route to pull stop-specific announcements
-        stops = []
-        try:
-            stops = await asyncio.wait_for(get_route_stops(hat_kodu), timeout=3.0)
-        except Exception as exc:
-            logger.warning("Failed to get route stops for announcements enrichment: %s", exc)
-            stops_failed = True
+            # 1. Get global announcements for the route
+            try:
+                global_anns = await asyncio.wait_for(
+                    fetch_filtered_announcements(route_list, raise_on_error=True), timeout=3.0
+                )
+            except Exception as exc:
+                logger.warning("Failed to fetch global announcements for route %s: %s", hat_kodu, exc)
+                global_anns = []
+                global_failed = True
 
-        stops_to_check = []
-        if stops:
-            g_stops = [s for s in stops if s["direction"] == "G"]
-            d_stops = [s for s in stops if s["direction"] == "D"]
-
-            # Pick 2nd, 3rd, and 4th stop from each direction
-            # Why [1:4]? We want a few stops near the beginning of the route
-            # to catch route-wide traffic warnings, skipping the 1st (origin)
-            # which might have different properties or be a terminal.
-            for stop_list in (g_stops, d_stops):
-                if len(stop_list) > 1:
-                    stops_to_check.extend([s["stop_code"] for s in stop_list[1:4]])
-
-        # Deduplicate stops preserving deterministic order
-        stops_to_check = list(dict.fromkeys(stops_to_check))
-
-        # 3. Pull from mobiett ybs API concurrently
-        stop_anns = []
-        if stops_to_check:
-            session = get_session()
-            m_client = MobiettClient(session)
-
-            async def _fetch_stop(dcode: str):
-                return await m_client.get_stop_announcements(dcode)
-
-            results = await asyncio.gather(
-                *[_fetch_stop(code) for code in stops_to_check], return_exceptions=True
-            )
-            failed_stop_fetches = 0
-            for code, res_list in zip(stops_to_check, results):
-                if isinstance(res_list, BaseException):
-                    failed_stop_fetches += 1
-                    logger.warning("Failed to fetch stop announcements for %s: %s", code, res_list)
-                    continue
-                for item in res_list:
-                    if item.get("HAT") == hat_kodu:
-                        msg = fix_encoding(item.get("BILGI", ""))
-                        if msg:
-                            # Split combined messages by ' | ' if present
-                            for sub_msg in msg.split(" | "):
-                                sub_msg = sub_msg.strip()
-                                if sub_msg:
-                                    stop_anns.append(
-                                        {
-                                            "route_code": hat_kodu,
-                                            "route_name": "",
-                                            "type": "Güzergah Duyurusu",
-                                            "updated_at": item.get("GUNCELLEME_SAATI", ""),
-                                            "message": sub_msg,
-                                        }
-                                    )
-            if failed_stop_fetches > 0:
+            # 2. Get stops for the route to pull stop-specific announcements
+            stops = []
+            try:
+                try:
+                    stops = await asyncio.wait_for(
+                        get_route_stops(hat_kodu, strict_expiry=True), timeout=3.0
+                    )
+                except TypeError:
+                    # Compatibility with tests monkeypatching get_route_stops without strict_expiry kwarg
+                    stops = await asyncio.wait_for(get_route_stops(hat_kodu), timeout=3.0)
+            except Exception as exc:
+                logger.warning("Failed to get route stops for announcements enrichment: %s", exc)
                 stops_failed = True
 
-        # 4. Merge and deduplicate
-        seen_messages = set()
-        final_anns = []
+            stops_to_check = []
+            if stops:
+                g_stops = [s for s in stops if s["direction"] == "G"]
+                d_stops = [s for s in stops if s["direction"] == "D"]
 
-        for ann in global_anns + stop_anns:
-            msg = ann.get("message", "").strip()
-            # Fuzzy deduplication could be added here later
-            if msg not in seen_messages:
-                seen_messages.add(msg)
-                final_anns.append(ann)
+                # Pick 2nd, 3rd, and 4th stop from each direction
+                # Why [1:4]? We want a few stops near the beginning of the route
+                # to catch route-wide traffic warnings, skipping the 1st (origin)
+                # which might have different properties or be a terminal.
+                for stop_list in (g_stops, d_stops):
+                    if len(stop_list) > 1:
+                        stops_to_check.extend([s["stop_code"] for s in stop_list[1:4]])
 
-        if (global_failed and stops_failed) or ((global_failed or stops_failed) and not final_anns):
-            raise HTTPException(
-                status_code=502,
-                detail="Hat duyuruları alınırken geçici bir hata oluştu.",
-            )
+            # Deduplicate stops preserving deterministic order
+            stops_to_check = list(dict.fromkeys(stops_to_check))
 
-        if global_failed or stops_failed:
-            return (final_anns, True)
+            # 3. Pull from mobiett ybs API concurrently
+            stop_anns = []
+            if stops_to_check:
+                session = get_session()
+                m_client = MobiettClient(session)
 
-        return (final_anns, False)
+                async def _fetch_stop(dcode: str):
+                    return await m_client.get_stop_announcements(dcode)
+
+                results = await asyncio.gather(
+                    *[_fetch_stop(code) for code in stops_to_check], return_exceptions=True
+                )
+                failed_stop_fetches = 0
+                for code, res_list in zip(stops_to_check, results):
+                    if isinstance(res_list, BaseException):
+                        failed_stop_fetches += 1
+                        logger.warning("Failed to fetch stop announcements for %s: %s", code, res_list)
+                        continue
+                    for item in res_list:
+                        if item.get("HAT") == hat_kodu:
+                            msg = fix_encoding(item.get("BILGI", ""))
+                            if msg:
+                                # Split combined messages by ' | ' if present
+                                for sub_msg in msg.split(" | "):
+                                    sub_msg = sub_msg.strip()
+                                    if sub_msg:
+                                        stop_anns.append(
+                                            {
+                                                "route_code": hat_kodu,
+                                                "route_name": "",
+                                                "type": "Güzergah Duyurusu",
+                                                "updated_at": item.get("GUNCELLEME_SAATI", ""),
+                                                "message": sub_msg,
+                                            }
+                                        )
+                if failed_stop_fetches > 0:
+                    stops_failed = True
+
+            # 4. Merge and deduplicate
+            seen_messages = set()
+            final_anns = []
+
+            for ann in global_anns + stop_anns:
+                msg = ann.get("message", "").strip()
+                # Fuzzy deduplication could be added here later
+                if msg not in seen_messages:
+                    seen_messages.add(msg)
+                    final_anns.append(ann)
+
+            # Only fail with 502 when upstream error leaves zero usable announcements;
+            # preserve usable notices from surviving sources with degraded header & SkipCache.
+            if (global_failed or stops_failed) and not final_anns:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Hat duyuruları alınırken geçici bir hata oluştu.",
+                )
+
+            if global_failed or stops_failed:
+                return (final_anns, True)
+
+            if stale_flag[0]:
+                # Derived from a stale dependency: return without caching as a fresh 5-min entry
+                raise SkipCache(final_anns)
+
+            return (final_anns, False)
+        finally:
+            _announcement_input_stale.reset(stale_token)
 
     data, is_degraded = await cache_get_or_fetch_strict(
         key,

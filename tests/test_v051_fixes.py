@@ -38,7 +38,8 @@ def client() -> TestClient:
 def reset_state() -> None:
     _store.clear()
     routes_mod._global_anns_negative_entry = None
-    routes_mod._global_anns_last_neg_err = None
+    routes_mod._global_anns_fail_gen = 0
+    routes_mod._global_anns_last_neg_gen = 0
     routes_mod._global_anns_inflight = None
     ntc_mod._token = None
     ntc_mod._token_expiry = 0.0
@@ -893,11 +894,222 @@ class TestNtcapiUserAgentAndTrafficResilience:
                 assert ri_stale.status_code == 200 and ri_stale.json()["percent"] == 42
                 assert rs_stale.status_code == 200 and len(rs_stale.json()) == 1
 
-                # 3) Once expired and swept out of store, upstream failure returns 502 for both endpoints
-                _store.pop("traffic:index", None)
-                _store.pop("traffic:segments", None)
+                # 3) Once past stale_exp (even while still unswept in _store), upstream failure returns 502
+                expired_at = time.monotonic() - 5.0
+                for key in ("traffic:index", "traffic:segments"):
+                    val, _, _, created_at = _store[key]
+                    _store[key] = (val, expired_at - 30.0, expired_at, created_at)
 
                 ri_exp = await ac.get("/v1/traffic/index")
                 rs_exp = await ac.get("/v1/traffic/segments")
                 assert ri_exp.status_code == 502
                 assert rs_exp.status_code == 502
+                assert "traffic:index" not in _store
+                assert "traffic:segments" not in _store
+
+    async def test_malformed_soap_announcements_raises_502_not_cached_empty(
+        self, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.services.iett_client import IettClient
+
+        ann_url = f"{settings.iett_soap_base}/UlasimDinamikVeri/Duyurular.asmx"
+        for bad_body in (
+            "<not-valid-xml",
+            '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"><soap:Body/></soap:Envelope>',
+            '<Envelope><Body><GetDuyurular_jsonResponse xmlns="http://tempuri.org/"><GetDuyurular_jsonResult>{bad json</GetDuyurular_jsonResult></GetDuyurular_jsonResponse></Body></Envelope>',
+        ):
+            with aioresponses() as m:
+                m.post(ann_url, body=bad_body)
+                with pytest.raises(IettApiError, match="Malformed"):
+                    await IettClient(session).get_announcements()
+
+        # Legitimate empty list still succeeds cleanly
+        valid_empty = (
+            '<Envelope><Body><GetDuyurular_jsonResponse xmlns="http://tempuri.org/">'
+            "<GetDuyurular_jsonResult>[]</GetDuyurular_jsonResult>"
+            "</GetDuyurular_jsonResponse></Body></Envelope>"
+        )
+        with aioresponses() as m:
+            m.post(ann_url, body=valid_empty)
+            assert await IettClient(session).get_announcements() == []
+
+        # Batch preserves negative caching while route detail returns 502 uncached
+        async def mock_get_route_stops(*args, **kwargs):
+            return []
+
+        monkeypatch.setattr("app.routers.routes.get_route_stops", mock_get_route_stops)
+        transport = httpx.ASGITransport(app=app)
+        with (
+            patch("app.routers.routes.get_session", return_value=session),
+            aioresponses() as m,
+        ):
+            m.post(ann_url, body="<broken-xml")
+            m.post(ann_url, body="<broken-xml")
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                r_route = await ac.get("/v1/routes/500T/announcements")
+                assert r_route.status_code == 502
+                assert "routes:announcements:500T" not in _store
+                assert "routes:announcements:global" not in _store
+
+                r_batch = await ac.get("/v1/routes/announcements/batch?routes=500T")
+                assert r_batch.status_code == 200
+                assert r_batch.json() == []
+
+    async def test_nested_expired_routes_and_stale_global_do_not_poison_announcement_cache(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.models.route import Announcement
+
+        # Case A: Expired unswept empty stops:routes entry must not produce cached 200 []
+        past = time.monotonic() - 10.0
+        _store["stops:routes:225652"] = ([], past - 60.0, past, time.time() - 70.0)
+        mock_stop_client = MagicMock()
+        mock_stop_client.get_routes_at_stop = AsyncMock(side_effect=IettApiError("routes down"))
+
+        async def mock_empty_mobiett(self, dcode: str):
+            return []
+
+        monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+            mock_empty_mobiett,
+        )
+        transport = httpx.ASGITransport(app=app)
+        with patch("app.routers.stops.IettClient", return_value=mock_stop_client):
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                r_stop = await ac.get("/v1/stops/225652/announcements")
+                assert r_stop.status_code == 502
+                assert "stops:announcements:225652" not in _store
+
+        # Case B: Stale empty global entry must NOT create a fresh 5-min route cache
+        _store.clear()
+        now = time.monotonic()
+        _store["routes:announcements:global"] = ([], now - 5.0, now + 5.0, time.time() - 305.0)
+        fresh_ann = Announcement(
+            route_code="500T",
+            route_name="TUZLA",
+            type="Güzergah",
+            updated_at="12:00",
+            message="Yeni duyuru geldi",
+        )
+        mock_global_client = MagicMock()
+        mock_global_client.get_announcements = AsyncMock(return_value=[fresh_ann])
+
+        async def mock_route_stops(*args, **kwargs):
+            return []
+
+        monkeypatch.setattr("app.routers.routes.get_route_stops", mock_route_stops)
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch("app.routers.routes.IettClient", return_value=mock_global_client),
+        ):
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                r1 = await ac.get("/v1/routes/500T/announcements")
+                assert r1.status_code == 200
+                assert r1.json() == []
+                assert "routes:announcements:500T" not in _store
+                await asyncio.sleep(0.05)
+                await cancel_background_tasks()
+
+                r2 = await ac.get("/v1/routes/500T/announcements")
+                assert r2.status_code == 200
+                assert len(r2.json()) == 1
+                assert r2.json()[0]["message"] == "Yeni duyuru geldi"
+
+    def test_route_announcements_preserves_usable_notice_on_mixed_soap_and_mobiett_failure(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def mock_fetch_filtered(*args, **kwargs):
+            raise IettApiError("SOAP down")
+
+        async def mock_get_route_stops(*args, **kwargs):
+            return [
+                {"stop_code": "100001", "direction": "G"},
+                {"stop_code": "100002", "direction": "G"},
+                {"stop_code": "100003", "direction": "G"},
+            ]
+
+        async def mock_mixed_mobiett(self, dcode: str):
+            if dcode == "100002":
+                return [{"HAT": "500T", "BILGI": "Köprüde çalışma var"}]
+            raise RuntimeError("Mobiett stop timeout")
+
+        monkeypatch.setattr("app.routers.routes.fetch_filtered_announcements", mock_fetch_filtered)
+        monkeypatch.setattr("app.routers.routes.get_route_stops", mock_get_route_stops)
+        monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+            mock_mixed_mobiett,
+        )
+
+        r = client.get("/v1/routes/500T/announcements")
+        assert r.status_code == 200
+        assert r.headers.get("X-IETT-Announcements-Degraded") == "partial"
+        assert len(r.json()) == 1
+        assert r.json()[0]["message"] == "Köprüde çalışma var"
+        assert "routes:announcements:500T" not in _store
+
+    async def test_traffic_rechecks_cooldown_after_sleep_and_honors_connect_429(
+        self, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        p1 = "http://10.147.20.49:8888"
+        p2 = "http://10.147.20.50:8888"
+        monkeypatch.setattr(settings, "soap_proxy_urls", f"{p1},{p2}")
+        monkeypatch.setattr(settings, "soap_proxy_min_interval", 0.05)
+
+        # 1) Pre-warm p1 so acquire_proxy asks to wait; mark p1 degraded during sleep
+        ep1 = soap_router_mod.soap_router.get_endpoint(p1)
+        ep1.last_call = time.monotonic()
+        ep2 = soap_router_mod.soap_router.get_endpoint(p2)
+        ep2.last_call = time.monotonic() + 10.0  # ensure p1 is picked first with small wait
+
+        orig_sleep = asyncio.sleep
+
+        async def sleep_and_degrade(sec: float) -> None:
+            ep1.mark_failure()
+            ep2.last_call = 0.0
+            await orig_sleep(0)
+
+        monkeypatch.setattr("app.services.traffic.asyncio.sleep", sleep_and_degrade)
+        tc = TrafficClient(session)
+        url = f"{settings.trafik_base}/TrafficIndex_Sc1_Cont"
+        with aioresponses() as m:
+            m.get(url, status=403)
+            m.get(url, payload=71)
+            res = await tc.get_traffic_index()
+            assert res.percent == 71
+            # p1 must still be degraded (never dispatched or cleared via mark_success)
+            assert ep1.is_available() is False
+            calls = m.requests[("GET", aiohttp.client.URL(url))]
+            assert len(calls) == 2
+            assert calls[1].kwargs.get("proxy") == p2
+
+        # 2) CONNECT-level HTTP 429 honors Retry-After without cascading to second proxy
+        reset_traffic_throttle()
+        soap_router_mod.soap_router = SoapRouteManager()
+        monkeypatch.setattr(settings, "soap_proxy_min_interval", 0.0)
+        monkeypatch.setattr("app.services.traffic.asyncio.sleep", orig_sleep)
+
+        req_info = aiohttp.RequestInfo(
+            url=aiohttp.client.URL(url),
+            method="GET",
+            headers={},  # type: ignore[arg-type]
+            real_url=aiohttp.client.URL(url),
+        )
+        connect_429 = aiohttp.ClientHttpProxyError(
+            request_info=req_info,
+            history=(),
+            status=429,
+            message="Too Many Requests",
+            headers={"Retry-After": "120"},  # type: ignore[arg-type]
+        )
+        with aioresponses() as m:
+            m.get(url, status=403)
+            m.get(url, exception=connect_429)
+            with pytest.raises(IettApiError, match="rate limit"):
+                await tc.get_traffic_index()
+            # Backoff active: next call makes 0 HTTP requests
+            with pytest.raises(IettApiError, match="rate limit"):
+                await tc.get_traffic_index()
+            calls = m.requests[("GET", aiohttp.client.URL(url))]
+            assert len(calls) == 2

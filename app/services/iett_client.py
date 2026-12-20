@@ -25,6 +25,7 @@ from app.models.route import (
 )
 from app.models.stop import NearbyStop, RouteStop, StopDetail, StopSearchResult
 from app.services.iett_parser import (
+    SoapPayloadError,
     parse_all_fleet_xml,
     parse_all_stops_json,
     parse_announcements_xml,
@@ -641,7 +642,10 @@ class IettClient:
             '<GetDuyurular_json xmlns="http://tempuri.org/"/>',
             '"http://tempuri.org/GetDuyurular_json"',
         )
-        announcements = parse_announcements_xml(xml)
+        try:
+            announcements = await asyncio.to_thread(parse_announcements_xml, xml, strict=True)
+        except SoapPayloadError as exc:
+            raise IettApiError(f"Malformed announcements SOAP response: {exc}") from exc
         if hat_kodu:
             hat_upper = hat_kodu.upper().strip()
             announcements = [a for a in announcements if a.route_code.upper().strip() == hat_upper]

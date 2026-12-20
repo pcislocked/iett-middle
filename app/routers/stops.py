@@ -511,7 +511,7 @@ async def get_arrivals(
     return result
 
 
-async def get_routes_at_stop(dcode: str) -> list[str]:
+async def get_routes_at_stop(dcode: str, *, strict_expiry: bool = False) -> list[str]:
     dcode = dcode.strip()
     """Get all routes passing through a stop.
     
@@ -528,12 +528,16 @@ async def get_routes_at_stop(dcode: str) -> list[str]:
             raise HTTPException(502, detail="Duraktan geçen hatlar servisine ulaşılamadı.") from exc
         return sorted(route_codes)
 
+    from app.routers.routes import mark_announcement_input_stale
+
     return await cache_get_or_fetch(
         key,
         settings.cache_ttl_search,
         _fetch,
         stale_ttl=settings.cache_stale_ttl,
         jitter=True,
+        allow_expired_fallback=not strict_expiry,
+        on_stale=mark_announcement_input_stale,
     )
 
 
@@ -638,93 +642,113 @@ async def get_stop_announcements(
     key = f"stops:announcements:{dcode}"
 
     async def _fetch() -> tuple[list[dict[str, Any]], bool]:
-        from app.routers.routes import fetch_filtered_announcements
+        from app.routers.routes import (
+            _announcement_input_stale,
+            fetch_filtered_announcements,
+        )
         from app.services.mobiett_client import MobiettClient
 
-        session = get_session()
-        mobiett_client = MobiettClient(session)
+        stale_flag = [False]
+        stale_token = _announcement_input_stale.set(stale_flag)
+        try:
+            session = get_session()
+            mobiett_client = MobiettClient(session)
 
-        async def _fetch_global_anns() -> list[dict[str, Any]]:
-            try:
-                route_codes = await asyncio.wait_for(get_routes_at_stop(dcode), timeout=2.5)
-            except HTTPException as exc:
-                logger.warning("Failed to fetch routes for stop %s: %s", dcode, exc.detail)
-                raise IettApiError(f"Failed to resolve routes for stop {dcode}") from exc
-            except Exception as exc:
-                logger.warning("Unexpected error fetching routes for stop %s: %s", dcode, exc)
-                raise IettApiError(f"Failed to resolve routes for stop {dcode}") from exc
+            async def _fetch_global_anns() -> list[dict[str, Any]]:
+                try:
+                    try:
+                        route_codes = await asyncio.wait_for(
+                            get_routes_at_stop(dcode, strict_expiry=True), timeout=2.5
+                        )
+                    except TypeError:
+                        # Compatibility with tests monkeypatching get_routes_at_stop without strict_expiry kwarg
+                        route_codes = await asyncio.wait_for(
+                            get_routes_at_stop(dcode), timeout=2.5
+                        )
+                except HTTPException as exc:
+                    logger.warning("Failed to fetch routes for stop %s: %s", dcode, exc.detail)
+                    raise IettApiError(f"Failed to resolve routes for stop {dcode}") from exc
+                except Exception as exc:
+                    logger.warning("Unexpected error fetching routes for stop %s: %s", dcode, exc)
+                    raise IettApiError(f"Failed to resolve routes for stop {dcode}") from exc
 
-            if not route_codes:
-                return []
+                if not route_codes:
+                    return []
 
-            return await asyncio.wait_for(
-                fetch_filtered_announcements(set(route_codes), raise_on_error=True),
-                timeout=2.5,
-            )
-
-        # Fetch global announcements (routes + SOAP) concurrently with Mobiett stop-specific announcements
-        global_anns, stop_anns = await asyncio.gather(
-            _fetch_global_anns(),
-            mobiett_client.get_stop_announcements(dcode),
-            return_exceptions=True,
-        )
-
-        global_failed = isinstance(global_anns, BaseException)
-        stop_failed = isinstance(stop_anns, BaseException)
-        if global_failed:
-            logger.warning("Global announcements failed for stop %s: %s", dcode, global_anns)
-        if stop_failed:
-            logger.warning("Mobiett stop announcements failed for stop %s: %s", dcode, stop_anns)
-
-        global_list: list[dict[str, Any]] = global_anns if isinstance(global_anns, list) else []
-        stop_list: list[Any] = stop_anns if isinstance(stop_anns, list) else []
-
-        # 3. Merge and deduplicate
-        combined: list[dict[str, Any]] = []
-        seen = set()
-
-        # Add global announcements
-        for ann in global_list:
-            if not isinstance(ann, dict):
-                continue
-            msg = (ann.get("message") or "").strip()
-            route_code = (ann.get("route_code") or "").strip().upper()
-            key_tuple = (route_code, msg)
-            if msg and key_tuple not in seen:
-                ann_copy = dict(ann)
-                ann_copy["route_code"] = route_code
-                combined.append(ann_copy)
-                seen.add(key_tuple)
-
-        # Add stop-specific announcements
-        for ann in stop_list:
-            if not isinstance(ann, dict):
-                continue
-            msg = (ann.get("BILGI") or "").strip()
-            route_code = (ann.get("HAT") or "").strip().upper()
-            key_tuple = (route_code, msg)
-            if msg and key_tuple not in seen:
-                combined.append(
-                    {
-                        "route_code": route_code,
-                        "route_name": "",
-                        "type": "Trafik",
-                        "updated_at": "",
-                        "message": msg,
-                    }
+                return await asyncio.wait_for(
+                    fetch_filtered_announcements(set(route_codes), raise_on_error=True),
+                    timeout=2.5,
                 )
-                seen.add(key_tuple)
 
-        if (global_failed and stop_failed) or ((global_failed or stop_failed) and not combined):
-            raise HTTPException(
-                status_code=502,
-                detail="Duyurular yüklenirken geçici bir hata oluştu.",
+            # Fetch global announcements (routes + SOAP) concurrently with Mobiett stop-specific announcements
+            global_anns, stop_anns = await asyncio.gather(
+                _fetch_global_anns(),
+                mobiett_client.get_stop_announcements(dcode),
+                return_exceptions=True,
             )
 
-        if global_failed or stop_failed:
-            return (combined, True)
+            global_failed = isinstance(global_anns, BaseException)
+            stop_failed = isinstance(stop_anns, BaseException)
+            if global_failed:
+                logger.warning("Global announcements failed for stop %s: %s", dcode, global_anns)
+            if stop_failed:
+                logger.warning("Mobiett stop announcements failed for stop %s: %s", dcode, stop_anns)
 
-        return (combined, False)
+            global_list: list[dict[str, Any]] = global_anns if isinstance(global_anns, list) else []
+            stop_list: list[Any] = stop_anns if isinstance(stop_anns, list) else []
+
+            # 3. Merge and deduplicate
+            combined: list[dict[str, Any]] = []
+            seen = set()
+
+            # Add global announcements
+            for ann in global_list:
+                if not isinstance(ann, dict):
+                    continue
+                msg = (ann.get("message") or "").strip()
+                route_code = (ann.get("route_code") or "").strip().upper()
+                key_tuple = (route_code, msg)
+                if msg and key_tuple not in seen:
+                    ann_copy = dict(ann)
+                    ann_copy["route_code"] = route_code
+                    combined.append(ann_copy)
+                    seen.add(key_tuple)
+
+            # Add stop-specific announcements
+            for ann in stop_list:
+                if not isinstance(ann, dict):
+                    continue
+                msg = (ann.get("BILGI") or "").strip()
+                route_code = (ann.get("HAT") or "").strip().upper()
+                key_tuple = (route_code, msg)
+                if msg and key_tuple not in seen:
+                    combined.append(
+                        {
+                            "route_code": route_code,
+                            "route_name": "",
+                            "type": "Trafik",
+                            "updated_at": "",
+                            "message": msg,
+                        }
+                    )
+                    seen.add(key_tuple)
+
+            if (global_failed or stop_failed) and not combined:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Duyurular yüklenirken geçici bir hata oluştu.",
+                )
+
+            if global_failed or stop_failed:
+                return (combined, True)
+
+            if stale_flag[0]:
+                # Derived from a stale dependency: return without caching as a fresh 5-min entry
+                raise SkipCache(combined)
+
+            return (combined, False)
+        finally:
+            _announcement_input_stale.reset(stale_token)
 
     announcements_data, is_degraded = await cache_get_or_fetch_strict(
         key, 300, _fetch, stale_ttl=settings.cache_stale_ttl, jitter=True

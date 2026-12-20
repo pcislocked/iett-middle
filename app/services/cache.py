@@ -203,11 +203,16 @@ async def cache_get_or_fetch(
     fetcher: Callable[[], Awaitable[T]],
     stale_ttl: int = 0,
     jitter: bool = False,
+    *,
+    allow_expired_fallback: bool = True,
+    on_stale: Callable[[], None] | None = None,
 ) -> T:
     """Fetch a value from cache, or execute the fetcher if missing/expired.
 
     Prevents cache stampedes by ensuring only one concurrent fetcher runs per key.
     If data is stale but within stale_ttl, returns stale data and triggers a background fetch.
+    When `allow_expired_fallback=False`, expired entries past `stale_exp` are evicted and never
+    served as fallback on upstream errors.
     """
     effective_stale = stale_ttl if stale_ttl > 0 else settings.cache_stale_ttl
 
@@ -216,6 +221,9 @@ async def cache_get_or_fetch(
         value, is_fresh = cached
         if is_fresh:
             return value
+
+        if on_stale is not None:
+            on_stale()
 
         # It's stale. We should return value immediately, but kick off background fetch
         async with _lock:
@@ -246,7 +254,10 @@ async def cache_get_or_fetch(
                     e,
                 )
                 if not fut.done():
-                    fut.set_result((value, stale_created_at))
+                    if allow_expired_fallback:
+                        fut.set_result((value, stale_created_at))
+                    else:
+                        fut.set_exception(e)
             finally:
                 async with _lock:
                     if key in _inflight and _inflight[key] is fut:
@@ -254,9 +265,7 @@ async def cache_get_or_fetch(
                             fut.cancel()
                         del _inflight[key]
 
-        task = asyncio.create_task(background_fetch())
-        _bg_tasks.add(task)
-        task.add_done_callback(_bg_tasks.discard)
+        track_background_task(asyncio.create_task(background_fetch()))
         return value
 
     return await _coalesced_fetch(
@@ -266,6 +275,7 @@ async def cache_get_or_fetch(
         effective_stale,
         jitter,
         pop_on_error=True,
+        allow_expired_fallback=allow_expired_fallback,
         error_log_prefix="Upstream error",
     )
 
@@ -278,11 +288,16 @@ async def _coalesced_fetch(
     jitter: bool,
     *,
     pop_on_error: bool,
+    allow_expired_fallback: bool = True,
     error_log_prefix: str,
 ) -> T:
     """Shared stampede-coalesced fetch carrying (value, created_at) from leader to followers."""
     async with _lock:
         stored_entry = _store.get(key)
+        if not allow_expired_fallback and stored_entry is not None:
+            if time.monotonic() >= stored_entry[2]:
+                _store.pop(key, None)
+                stored_entry = None
         if key in _inflight:
             fut = _inflight[key]
             is_leader = False
@@ -309,6 +324,7 @@ async def _coalesced_fetch(
                     effective_stale,
                     jitter,
                     pop_on_error=pop_on_error,
+                    allow_expired_fallback=allow_expired_fallback,
                     error_log_prefix=error_log_prefix,
                 )
             raise
@@ -326,7 +342,10 @@ async def _coalesced_fetch(
             fut.set_result((e.value, None))
         return e.value
     except Exception as e:
-        if stored_entry is not None:
+        can_serve_stored = stored_entry is not None and (
+            allow_expired_fallback or time.monotonic() < stored_entry[2]
+        )
+        if can_serve_stored and stored_entry is not None:
             value, _, _, created_at = stored_entry
             logger.warning(
                 "%s for cache key '%s': %s. Serving cached fallback.",
@@ -393,6 +412,9 @@ async def cache_get_or_fetch_strict(
                 else:
                     if not fut.done():
                         fut.set_result((new_val, None, True))
+            except SkipCache as e:
+                if not fut.done():
+                    fut.set_result((e.value, None, False))
             except Exception as exc:
                 logger.warning(
                     "Strict background refresh failed for cache key '%s': %s.",
@@ -464,6 +486,10 @@ async def _coalesced_strict_fetch(
         if not fut.done():
             fut.set_result((val, created_at_val, is_degraded))
         return (val, is_degraded)
+    except SkipCache as e:
+        if not fut.done():
+            fut.set_result((e.value, None, False))
+        return (e.value, False)
     except Exception as exc:
         if not fut.done():
             fut.set_exception(exc)

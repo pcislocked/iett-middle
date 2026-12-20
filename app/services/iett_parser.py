@@ -33,6 +33,10 @@ def _normalize_kapino(raw: Any) -> str:
     return k
 
 
+class SoapPayloadError(ValueError):
+    """Raised when a SOAP XML envelope or its embedded JSON payload is malformed."""
+
+
 def _extract_soap_json(xml_text: str, result_tag: str) -> list[dict[str, Any]]:
     """Extract and JSON-parse the payload embedded inside a SOAP XML element."""
     try:
@@ -47,6 +51,26 @@ def _extract_soap_json(xml_text: str, result_tag: str) -> list[dict[str, Any]]:
     except json.JSONDecodeError:
         return []
     return cast(list[dict[str, Any]], data) if isinstance(data, list) else []
+
+
+def _extract_soap_json_strict(xml_text: str, result_tag: str) -> list[dict[str, Any]]:
+    """Strictly extract and JSON-parse a SOAP JSON list payload, raising SoapPayloadError on corruption."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        raise SoapPayloadError(f"Malformed SOAP XML for {result_tag}: {exc}") from exc
+    el = root.find(f".//{{{_TEMPURI}}}{result_tag}")
+    if el is None:
+        raise SoapPayloadError(f"Missing SOAP result element {result_tag}")
+    if not el.text or not el.text.strip():
+        raise SoapPayloadError(f"Empty SOAP payload inside {result_tag}")
+    try:
+        data: Any = json.loads(el.text)
+    except json.JSONDecodeError as exc:
+        raise SoapPayloadError(f"Invalid embedded JSON inside {result_tag}: {exc}") from exc
+    if not isinstance(data, list):
+        raise SoapPayloadError(f"Expected JSON list inside {result_tag}, got {type(data).__name__}")
+    return cast(list[dict[str, Any]], data)
 
 
 # ---------------------------------------------------------------------------
@@ -204,11 +228,19 @@ def parse_route_schedule_xml(xml_text: str) -> list[ScheduledDeparture]:
 # ---------------------------------------------------------------------------
 
 
-def parse_announcements_xml(xml_text: str) -> list[Announcement]:
+def parse_announcements_xml(xml_text: str, *, strict: bool = False) -> list[Announcement]:
     """Parse GetDuyurular_json SOAP response."""
-    records = _extract_soap_json(xml_text, "GetDuyurular_jsonResult")
+    records = (
+        _extract_soap_json_strict(xml_text, "GetDuyurular_jsonResult")
+        if strict
+        else _extract_soap_json(xml_text, "GetDuyurular_jsonResult")
+    )
     result: list[Announcement] = []
     for r in records:
+        if not isinstance(r, dict):
+            if strict:
+                raise SoapPayloadError("Announcement entry in SOAP JSON is not an object")
+            continue
         try:
             result.append(
                 Announcement(

@@ -43,6 +43,7 @@ async def get_traffic_index(request: Request):
         settings.cache_ttl_traffic,
         _fetch,
         stale_ttl=settings.cache_stale_ttl_traffic,
+        allow_expired_fallback=False,
     )
 
 
@@ -68,6 +69,7 @@ async def get_traffic_segments() -> list[dict[str, Any]]:
         settings.cache_ttl_traffic,
         _fetch,
         stale_ttl=settings.cache_stale_ttl_traffic,
+        allow_expired_fallback=False,
     )
 
 

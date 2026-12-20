@@ -50,6 +50,15 @@ class TrafficClient:
         self._session = session
 
     async def _get_json(self, path: str) -> list | dict | int | float | str:
+        try:
+            return await asyncio.wait_for(
+                self._get_json_inner(path),
+                timeout=_TRAFFIC_TOTAL_TIMEOUT_SEC,
+            )
+        except asyncio.TimeoutError as exc:
+            raise IettApiError("Traffic API GET timed out") from exc
+
+    async def _get_json_inner(self, path: str) -> list | dict | int | float | str:
         global _traffic_throttled_until
         now = time.monotonic()
         if now < _traffic_throttled_until:
@@ -121,6 +130,11 @@ class TrafficClient:
                     if remaining <= 0.5:
                         break
 
+                # Recheck gateway availability right before dispatch in case another
+                # request put this proxy into cooldown during our spacing wait.
+                if not ep.is_available():
+                    continue
+
                 attempt_budget = min(6.0, remaining)
                 try:
                     async with self._session.get(
@@ -149,6 +163,14 @@ class TrafficClient:
                 except _TrafficThrottled as exc:
                     raise IettApiError("Traffic API rate limit exceeded") from exc
                 except aiohttp.ClientHttpProxyError as proxy_exc:
+                    if proxy_exc.status == 429:
+                        delay = parse_retry_after(
+                            proxy_exc.headers.get("Retry-After") if proxy_exc.headers else None
+                        )
+                        _traffic_throttled_until = max(
+                            _traffic_throttled_until, time.monotonic() + delay
+                        )
+                        raise IettApiError("Traffic API rate limit exceeded") from proxy_exc
                     ep.mark_failure()
                     last_exc = proxy_exc
                     logger.warning(
