@@ -487,24 +487,34 @@ def upsert_vehicles_batch(
     ]
     displace_params = [(now, clean_p, owner_k) for clean_p, owner_k in latest_plate_owner.items()]
 
+    door_clears: list[tuple[float, str]] = []
     targeted_clears: list[tuple[float, str, str]] = []
     wildcard_clears: list[tuple[float, str]] = []
     if plate_clears:
         for target_k, expected_p in plate_clears:
-            clean_target_p = _clean_str(expected_p) if expected_p else ""
-            if not clean_target_p:
-                continue
             clean_target_k = _clean_str(target_k) if target_k else ""
-            if clean_target_k:
+            clean_target_p = _clean_str(expected_p) if expected_p else ""
+            if clean_target_k and clean_target_p:
                 targeted_clears.append((now, clean_target_k, clean_target_p))
-            else:
+            elif clean_target_k:
+                door_clears.append((now, clean_target_k))
+            elif clean_target_p:
                 wildcard_clears.append((now, clean_target_p))
 
-    if not rows and not targeted_clears and not wildcard_clears:
+    if not rows and not door_clears and not targeted_clears and not wildcard_clears:
         return
 
     conn = get_db_connection()
     with _write_lock, conn:
+        if door_clears:
+            conn.executemany(
+                """
+                UPDATE vehicle_cache
+                SET plate = NULL, clean_plate = NULL, updated_at = ?
+                WHERE clean_kapino = ?;
+                """,
+                door_clears,
+            )
         if targeted_clears:
             conn.executemany(
                 """

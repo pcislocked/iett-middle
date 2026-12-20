@@ -534,6 +534,9 @@ class TestR14Hardening:
         assert deps._known_plate_mappings.get("C466") == "34 ACT 01"
         assert deps._known_plate_obs_ts.get("C466") == "10:05:00"
         assert len(deps._historical_plate_rev) <= 40
+        assert len(deps._known_plate_mappings) <= 40
+        assert len(deps._persisted_plate_mappings) <= 40
+        assert len(deps._persisted_plate_owner) <= 40
         # Older claimant at 10:01:00 MUST still be rejected
         deps.update_fleet(
             [
@@ -581,12 +584,18 @@ class TestR14Hardening:
         bad_table_html = '<table class="line-table"><tbody><tr><td>503 Upstream Error</td></tr></tbody></table>'
         # 2. Error page hiding Turkish empty-state marker inside <script>
         script_only_notes_html = '<html><script>var emptyMsg = "sefer bulunamadı";</script><body>503 Error</body></html>'
+        from app.services import cache as cache_mod
+
         for bad_html in (bad_table_html, script_only_notes_html):
             sess = MagicMock()
             sess.post = MagicMock(side_effect=lambda *a, h=bad_html, **kw: _FakeHtmlResponse(h))
             with pytest.raises(IettApiError):
                 await iett_scraper._fetch_official_footnotes("500T", sess, raise_on_error=True)
             assert await iett_scraper.get_official_footnotes("500T", sess) == stale_notes
+            bg = cache_mod._inflight.get("official_notes:500T")
+            if bg is not None:
+                await asyncio.gather(bg, return_exceptions=True)
+            assert _store["official_notes:500T"][0] == stale_notes
 
         # Valid schedule table with times and zero footnotes IS still accepted cleanly
         valid_no_fn_table = (

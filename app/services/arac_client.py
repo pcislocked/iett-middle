@@ -257,13 +257,18 @@ class AracClient:
 
             items = payload.get("data")
             if not isinstance(items, list):
-                return None, False
+                raise AracApiError(
+                    f"GetAllVehicleSelectList returned invalid data for {query_str}",
+                    status_code=502,
+                    payload=payload,
+                )
 
             # Populate / update persistent cache via coordinated ordered persister
             # (preserves authoritative active fleet plates while still updating ARAC hashes).
             from app.deps import (  # noqa: PLC0415
                 find_bus_in_fleet_async,
-                has_conflicting_live_plate_owner,
+                has_any_plate_owner,
+                is_plate_owner_valid_for_lookup,
                 persist_arac_vehicles_batch,
             )
 
@@ -282,15 +287,16 @@ class AracClient:
                 if item_door == clean_target and item_val:
                     return item_val, True
 
-            # 2. Second priority: exact direct plate match (respecting authoritative live owner)
+            # 2. Second priority: exact direct plate match with doorNumber validated against
+            # both current door-to-plate and plate-to-door ownership after persistence.
             for item in items:
                 if not isinstance(item, dict):
                     continue
                 item_plate = re.sub(r"[^A-Z0-9]", "", _item_str(item, "plate").upper())
                 item_door = re.sub(r"[^A-Z0-9]", "", _item_str(item, "doorNumber").upper())
                 item_val = _item_str(item, "value")
-                if item_plate == clean_target and item_val:
-                    if item_door and has_conflicting_live_plate_owner(clean_target, item_door):
+                if item_door and item_plate == clean_target and item_val:
+                    if not is_plate_owner_valid_for_lookup(clean_target, item_door):
                         continue
                     return item_val, True
 
@@ -313,6 +319,17 @@ class AracClient:
                     item_door = re.sub(r"[^A-Z0-9]", "", _item_str(item, "doorNumber").upper())
                     item_val = _item_str(item, "value")
                     if item_door == revalidated_target_door and item_val:
+                        return item_val, True
+
+            # 4. Last resort: plate-only item without doorNumber ONLY when no valid owner exists
+            if not revalidated_target_door and not has_any_plate_owner(clean_target):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    item_plate = re.sub(r"[^A-Z0-9]", "", _item_str(item, "plate").upper())
+                    item_door = re.sub(r"[^A-Z0-9]", "", _item_str(item, "doorNumber").upper())
+                    item_val = _item_str(item, "value")
+                    if not item_door and item_plate == clean_target and item_val:
                         return item_val, True
 
             return None, len(items) > 0

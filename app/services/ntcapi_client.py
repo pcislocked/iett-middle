@@ -268,12 +268,21 @@ async def get_stop_arrivals(
         if not hk_ok or not saat_ok:
             saw_corrupt = True
             logger.warning(
-                "ntcapi: skipping arrival item with malformed route/time scalar: %r", item
+                "ntcapi: skipping arrival item for stop %s with malformed route/time scalar "
+                "(keys=%d, hatkodu_type=%s, saat_type=%s)",
+                dcode,
+                len(item),
+                type(item.get("hatkodu")).__name__,
+                type(item.get("saat")).__name__,
             )
             continue
         if not (hk_str or saat_str):
             saw_corrupt = True
-            logger.warning("ntcapi: skipping arrival item with no usable route/time: %r", item)
+            logger.warning(
+                "ntcapi: skipping arrival item for stop %s with no usable route/time (keys=%d)",
+                dcode,
+                len(item),
+            )
             continue
         valid.append(item)
     if raw and not valid and saw_corrupt:

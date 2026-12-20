@@ -2178,7 +2178,7 @@ class TestAstraRound5Hardening:
                 ],
                 is_full_snapshot=True,
             )
-            await asyncio.sleep(0.05)
+            await deps.flush_plate_writes(timeout=3.0)
 
             # Delayed enrichment finishes with the stale observation & old plate
             stale_buses = [
@@ -2193,7 +2193,7 @@ class TestAstraRound5Hardening:
             ]
             deps.update_fleet(stale_buses, is_full_snapshot=False, expected_gen=gen_before)
             reconciled = deps.reconcile_partial_fleet_buses(stale_buses, gen_before)
-            await asyncio.sleep(0.05)
+            await deps.flush_plate_writes(timeout=3.0)
 
             assert deps._fleet["C-466"]["plate"] == "34 NEW 02"
             assert deps._known_plate_mappings["C466"] == "34 NEW 02"
@@ -2256,7 +2256,10 @@ class TestAstraRound5Hardening:
             assert deps._fleet["B-200"]["latitude"] == 41.09
             assert deps._fleet["B-200"]["last_seen"] == "11:00:10"
         finally:
+            await deps.shutdown_plate_writes(timeout=3.0)
+            deps.clear_fleet_store()
             vehicle_cache.close_connection()
+            deps.reopen_plate_writes()
 
     async def test_invalid_unicode_preserves_fleet_and_traffic_snapshots(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
@@ -2690,9 +2693,10 @@ class TestAstraRound6Hardening:
             assert veh_repaired is not None and veh_repaired["plate"] == "34 FIX 03"
         finally:
             release_first_write.set()
-            await deps.flush_plate_writes(timeout=2.0)
+            await deps.shutdown_plate_writes(timeout=3.0)
             deps.clear_fleet_store()
             vehicle_cache.close_connection()
+            deps.reopen_plate_writes()
 
     async def test_invalid_ntcapi_stops_never_enter_shared_caches(
         self, monkeypatch: pytest.MonkeyPatch

@@ -356,6 +356,75 @@ def parse_route_fleet_xml(xml_text: str) -> list[BusPosition]:
 # 2. Stop arrivals (HTML)
 # ---------------------------------------------------------------------------
 
+_HTML_NON_VISIBLE_TAGS = frozenset({"script", "style", "noscript", "template"})
+_STATION_EMPTY_MARKERS = (
+    "yaklaşan araç bulunamadı",
+    "yaklasan arac bulunamadi",
+    "yaklaşan araç yok",
+    "yaklasan arac yok",
+    "araç bulunamadı",
+    "arac bulunamadi",
+    "otobüs bulunamadı",
+    "otobus bulunamadi",
+    "hat bulunamadı",
+    "hat bulunamadi",
+    "sefer bulunamadı",
+    "sefer bulunamadi",
+    "kayıt bulunamadı",
+    "kayit bulunamadi",
+    "durak bilgisi bulunamadı",
+    "veri bulunamadı",
+    "veri bulunamadi",
+)
+_STATION_HEADER_KEYWORDS = (
+    "otobüs",
+    "otobus",
+    "varış",
+    "varis",
+    "hat",
+    "durak",
+    "süre",
+    "sure",
+)
+
+
+def _is_legitimate_empty_station_html(
+    soup: BeautifulSoup, *, allow_station_header: bool = False
+) -> bool:
+    """Return True only when a recognized station HTML widget is genuinely empty or has an empty-state message."""
+    from bs4 import Comment, NavigableString  # noqa: PLC0415
+
+    # Inspect recognized header elements so error text inside .content-header is never ignored
+    valid_header_nodes: set[int] = set()
+    if allow_station_header:
+        for hdr in soup.select(".content-header"):
+            hdr_txt = hdr.get_text(" ", strip=True).lower()
+            if not hdr_txt or any(kw in hdr_txt for kw in _STATION_HEADER_KEYWORDS):
+                valid_header_nodes.add(id(hdr))
+
+    parts: list[str] = []
+    for node in soup.descendants:
+        if isinstance(node, Comment):
+            continue
+        if isinstance(node, NavigableString):
+            parent = node.parent
+            skip = False
+            while parent is not None:
+                if getattr(parent, "name", None) in _HTML_NON_VISIBLE_TAGS or (
+                    allow_station_header and id(parent) in valid_header_nodes
+                ):
+                    skip = True
+                    break
+                parent = parent.parent
+            if not skip:
+                txt = str(node).strip()
+                if txt:
+                    parts.append(txt)
+    visible = " ".join(parts).lower()
+    if not visible:
+        return True
+    return len(visible) <= 200 and any(m in visible for m in _STATION_EMPTY_MARKERS)
+
 
 def parse_stop_arrivals_html(html: str, *, strict: bool = False) -> list[Arrival]:
     """Parse GetStationInfo HTML fragment into Arrival list.
@@ -410,7 +479,9 @@ def parse_stop_arrivals_html(html: str, *, strict: bool = False) -> list[Arrival
 
     # Recognized empty fragment from IETT RouteStation station-info widget
     if soup.select_one("div.line-list, div.line-item, div.content-header") is not None:
-        return []
+        if _is_legitimate_empty_station_html(soup, allow_station_header=True):
+            return []
+        raise SoapPayloadError("Non-empty error or unrecognized content inside GetStationInfo HTML")
 
     # Unrecognized non-empty HTML (e.g. HTTP 200 service-unavailable / WAF / error page)
     raise SoapPayloadError("Unrecognized GetStationInfo HTML payload (missing station markup)")
@@ -449,7 +520,9 @@ def parse_routes_from_html(html: str, *, strict: bool = False) -> set[str]:
 
     # Recognized empty fragment from IETT RouteStation widget
     if soup.select_one("div.line-list") is not None:
-        return set()
+        if _is_legitimate_empty_station_html(soup, allow_station_header=False):
+            return set()
+        raise SoapPayloadError("Non-empty error or unrecognized content inside GetRouteByStation HTML")
 
     # Any non-empty unrecognized markup (e.g., HTTP 200 service-unavailable / WAF / HTML error shell)
     raise SoapPayloadError("Unrecognized GetRouteByStation HTML payload (missing line-list markup)")

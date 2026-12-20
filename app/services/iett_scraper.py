@@ -41,6 +41,7 @@ _ANNOUNCEMENTS_EMPTY_MARKERS = (
 
 
 _NON_VISIBLE_TAGS = frozenset({"script", "style", "noscript", "template"})
+_DEPARTURE_CELL_RE = re.compile(r"^((?:[01]\d|2[0-3]):[0-5]\d)(?:\s*\((-\d+)\))?$")
 
 
 def _extract_visible_text_lower(soup: BeautifulSoup) -> str:
@@ -100,8 +101,8 @@ def _parse_footnotes_html(html: str, *, strict: bool = False) -> dict[str, dict[
                 if not text:
                     continue
 
-                # Parse "06:10 (-1)" or "06:10"
-                match = re.search(r"(\d{2}:\d{2})(?:\s*\((-\d+)\))?", text)
+                # Parse exact departure cell "06:10 (-1)" or "06:10" (00:00-23:59 only)
+                match = _DEPARTURE_CELL_RE.fullmatch(text)
                 if match:
                     has_valid_schedule_table = True
                     time_str = match.group(1)
@@ -289,16 +290,20 @@ def _parse_official_announcements_html(
         date_str = date_el.get_text(strip=True) if date_el else ""
         item_id = href.rstrip("/").split("/")[-1] if "/" in href else href
 
+        has_safe_href = False
         if href.startswith("/"):
             url = f"{IETT_BASE_URL}{href}"
+            has_safe_href = bool(item_id)
         elif href.startswith(("https://", "http://")):
             url = href
+            has_safe_href = bool(item_id)
         elif href and not href.lower().startswith(("javascript:", "data:", "vbscript:")):
             url = f"{IETT_BASE_URL}/{href}"
+            has_safe_href = bool(item_id)
         else:
             url = IETT_BASE_URL
 
-        if title or date_str:
+        if title and has_safe_href:
             items.append(
                 {
                     "id": item_id,
