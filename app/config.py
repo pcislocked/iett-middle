@@ -83,6 +83,24 @@ class Settings(BaseSettings):
     environment: str = "production"
     allow_test_backdoors: bool = False
 
+    # Internal-only / PWA-only API access controls
+    cors_allow_origins: str = ""
+    require_pwa_client_header: bool = True
+    internal_api_token: str | None = None
+    enable_docs: bool = False
+
+    # Health endpoint access control + continuously refreshed Better Stack probe allowlist
+    health_restrict_ips: bool = True
+    health_allow_private_ips: bool = True
+    betterstack_ips_url: str = "https://incidents.betterstack.com/ips-by-cluster.json"
+    betterstack_ip_refresh_seconds: int = 3600
+
+    @property
+    def effective_cors_allow_origins(self) -> list[str]:
+        if not self.cors_allow_origins or not self.cors_allow_origins.strip():
+            return []
+        return [o.strip() for o in self.cors_allow_origins.split(",") if o.strip()]
+
     vehicle_cache_path: str = "data/vehicles.db"
     stop_cache_path: str = "data/stops.db"
 

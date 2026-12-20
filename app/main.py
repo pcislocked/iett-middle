@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import hmac
 import logging
 import sys
 import time
@@ -13,6 +14,7 @@ from typing import Any, cast
 import aiohttp
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
@@ -103,6 +105,7 @@ def _make_trace_config() -> aiohttp.TraceConfig:
 async def lifespan(app: FastAPI):  # noqa: ARG001
     import asyncio  # noqa: PLC0415
 
+    from app.services.betterstack_ips import betterstack_ip_refresh_loop  # noqa: PLC0415
     from app.services.cache import sweep_forever  # noqa: PLC0415
     from app.services.fleet_poller import refresh_fleet_forever  # noqa: PLC0415
     from app.services.notice_poller import notice_poll_loop  # noqa: PLC0415
@@ -120,14 +123,13 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         limit=50,
     )
     trace_configs = [_make_trace_config()] if settings.enable_outgoing_trace else []
-    set_session(
-        aiohttp.ClientSession(
-            connector=connector,
-            trace_configs=trace_configs,
-            timeout=aiohttp.ClientTimeout(total=20),
-            headers={"User-Agent": settings.user_agent(via_proxy=False)},
-        )
+    http_session = aiohttp.ClientSession(
+        connector=connector,
+        trace_configs=trace_configs,
+        timeout=aiohttp.ClientTimeout(total=20),
+        headers={"User-Agent": settings.user_agent(via_proxy=False)},
     )
+    set_session(http_session)
     logger.info("HTTP session started")
 
     watchdog_handler = RingBufferLogHandler(maxlen=settings.watchdog_log_buffer_lines)
@@ -143,6 +145,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     cache_sweeper = asyncio.create_task(sweep_forever())
     notice_poller = asyncio.create_task(notice_poll_loop())
     watchdog_task = asyncio.create_task(watchdog_loop(app, watchdog_monitor))
+    betterstack_ip_refresher = asyncio.create_task(betterstack_ip_refresh_loop(http_session))
 
     app.state.bg_tasks = {
         "fleet_refresher": fleet_refresher,
@@ -150,9 +153,16 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         "cache_sweeper": cache_sweeper,
         "notice_poller": notice_poller,
         "watchdog": watchdog_task,
+        "betterstack_ip_refresher": betterstack_ip_refresher,
     }
 
     yield
+
+    betterstack_ip_refresher.cancel()
+    try:
+        await betterstack_ip_refresher
+    except asyncio.CancelledError:
+        pass
 
     watchdog_task.cancel()
     try:
@@ -254,12 +264,65 @@ async def add_cache_timestamp_header(request: Request, call_next):
         cache_hit_time.reset(token)
 
 
+_HEALTH_PATHS = frozenset({"/health", "/healthz", "/v1/health"})
+_DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
+
+
+@app.middleware("http")
+async def enforce_internal_api_access(request: Request, call_next):
+    """Restrict /v1/* to iett-pwa clients, hide docs in prod, and guard /health* via Better Stack + internal IPs."""
+    from app.deps import get_real_ip  # noqa: PLC0415
+    from app.services.betterstack_ips import is_health_client_allowed  # noqa: PLC0415
+
+    path = request.url.path
+
+    # 0. Hide OpenAPI / Swagger endpoints in production unless explicitly enabled
+    if (
+        path in _DOCS_PATHS
+        and settings.environment.lower() == "production"
+        and not settings.enable_docs
+    ):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
+    # 1. Health endpoints: continuously refreshed Better Stack probe IPs + private/internal IPs only
+    if path in _HEALTH_PATHS:
+        client_ip = get_real_ip(request)
+        if not is_health_client_allowed(client_ip):
+            return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+        return await call_next(request)
+
+    # 2. API endpoints (/v1/* and /time): require optional shared internal token + iett-pwa client header
+    if path.startswith("/v1/") or path == "/time":
+        expected_token = (settings.internal_api_token or "").strip()
+        if expected_token:
+            supplied_token = request.headers.get("X-IETT-Internal-Token", "")
+            if not hmac.compare_digest(supplied_token, expected_token):
+                return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+
+        if settings.require_pwa_client_header:
+            if request.headers.get("Sec-Fetch-Mode", "").lower() == "navigate":
+                return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+            if request.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+                return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+            if request.headers.get("X-IETT-Client", "") != "iett-pwa":
+                return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+
+    return await call_next(request)
+
+
 # Register CORSMiddleware last so it executes outermost and attaches CORS headers even on 429s.
+# Default allow_origins is empty (same-origin via iett-pwa nginx proxy; no public wildcard CORS).
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.effective_cors_allow_origins,
     allow_methods=["GET", "POST"],
-    allow_headers=["*"],
+    allow_headers=[
+        "Content-Type",
+        "Accept",
+        "Cache-Control",
+        "X-IETT-Client",
+        "X-Arac-Session-Key",
+    ],
     expose_headers=["X-IETT-Updated-At"],
 )
 
@@ -296,7 +359,7 @@ async def get_server_time(request: Request):
 
 @app.get("/health", tags=["health"])
 @app.get("/healthz", tags=["health"], include_in_schema=False)
-@limiter.limit("120/minute")
+@app.get("/v1/health", tags=["health"], include_in_schema=False)
 async def health(request: Request):
     import time
 

@@ -10,6 +10,7 @@ expiry.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
@@ -20,7 +21,7 @@ import aiohttp
 
 from app.config import settings
 from app.services.normalizers.plate import normalize_plate
-from app.utils.http import read_bounded_text
+from app.services.soap_router import ntcapi_router
 from app.utils.lock import LazyLock
 
 if TYPE_CHECKING:
@@ -65,46 +66,48 @@ async def _ensure_token(session: aiohttp.ClientSession) -> str:
             "scope": settings.ntcapi_scope,
         }
         try:
-            async with session.post(
+            status, raw_text = await ntcapi_router.post_response(
+                session,
                 _TOKEN_URL,
-                json=payload,
+                json_body=payload,
                 headers={"User-Agent": "okhttp/5.0.0-alpha.11"},
                 timeout=aiohttp.ClientTimeout(total=8.0, connect=3.0, sock_connect=3.0),
-            ) as resp:
-                if resp.status != 200:
-                    text = await read_bounded_text(resp, max_bytes=64 * 1024)
-                    raise NtcApiError(f"Token fetch failed {resp.status}: {text[:200]}")
-                data = await resp.json(content_type=None)
-                if not isinstance(data, dict):
-                    raise NtcApiError(f"Token response is not a JSON object: {type(data).__name__}")
-                access_token = data.get("access_token")
-                if not isinstance(access_token, str) or not access_token:
-                    raise NtcApiError(f"Token response missing access_token: {data}")
+                max_bytes=256 * 1024,
+            )
+            if status != 200:
+                raise NtcApiError(f"Token fetch failed {status}: {raw_text[:200]}")
+            try:
+                data = json.loads(raw_text)
+            except ValueError as json_exc:
+                raise NtcApiError(f"Token response is not valid JSON: {json_exc}") from json_exc
+            if not isinstance(data, dict):
+                raise NtcApiError(f"Token response is not a JSON object: {type(data).__name__}")
+            access_token = data.get("access_token")
+            if not isinstance(access_token, str) or not access_token:
+                raise NtcApiError(f"Token response missing access_token: {data}")
 
-                raw_expires_in = data.get("expires_in")
-                raw_expire_date = data.get("expire_date")
-                expires_in_sec = 3600.0
-                if isinstance(raw_expires_in, (int, float)) and not isinstance(
-                    raw_expires_in, bool
-                ):
-                    if 0 < raw_expires_in <= 86400:
-                        expires_in_sec = float(raw_expires_in)
-                elif isinstance(raw_expires_in, str):
-                    try:
-                        parsed_exp = float(raw_expires_in.strip())
-                        if 0 < parsed_exp <= 86400:
-                            expires_in_sec = parsed_exp
-                    except ValueError:
-                        pass
-                elif isinstance(raw_expire_date, (int, float)) and not isinstance(
-                    raw_expire_date, bool
-                ):
-                    candidate = (float(raw_expire_date) / 1000.0) - time.time()
-                    if 60 <= candidate <= 86400:
-                        expires_in_sec = candidate
+            raw_expires_in = data.get("expires_in")
+            raw_expire_date = data.get("expire_date")
+            expires_in_sec = 3600.0
+            if isinstance(raw_expires_in, (int, float)) and not isinstance(raw_expires_in, bool):
+                if 0 < raw_expires_in <= 86400:
+                    expires_in_sec = float(raw_expires_in)
+            elif isinstance(raw_expires_in, str):
+                try:
+                    parsed_exp = float(raw_expires_in.strip())
+                    if 0 < parsed_exp <= 86400:
+                        expires_in_sec = parsed_exp
+                except ValueError:
+                    pass
+            elif isinstance(raw_expire_date, (int, float)) and not isinstance(
+                raw_expire_date, bool
+            ):
+                candidate = (float(raw_expire_date) / 1000.0) - time.time()
+                if 60 <= candidate <= 86400:
+                    expires_in_sec = candidate
 
-                _token = access_token
-                _token_expiry = time.monotonic() + expires_in_sec
+            _token = access_token
+            _token_expiry = time.monotonic() + expires_in_sec
         except NtcApiError:
             raise
         except Exception as exc:
@@ -133,22 +136,27 @@ async def _call_service(
     body = {"alias": alias, "data": data}
     retry_401 = False
     try:
-        async with session.post(
+        status, raw_text = await ntcapi_router.post_response(
+            session,
             _SERVICE_URL,
-            json=body,
+            json_body=body,
             headers={
                 "Authorization": f"Bearer {token}",
                 "User-Agent": "okhttp/5.0.0-alpha.11",
             },
             timeout=aiohttp.ClientTimeout(total=8.0, connect=3.0, sock_connect=3.0),
-        ) as resp:
-            if resp.status == 401 and not _retried:
-                retry_401 = True
-            elif resp.status != 200:
-                text = await read_bounded_text(resp, max_bytes=64 * 1024)
-                raise NtcApiError(f"Service call '{alias}' failed {resp.status}: {text[:200]}")
-            else:
-                return await resp.json()
+        )
+        if status == 401 and not _retried:
+            retry_401 = True
+        elif status != 200:
+            raise NtcApiError(f"Service call '{alias}' failed {status}: {raw_text[:200]}")
+        else:
+            try:
+                return json.loads(raw_text)
+            except ValueError as json_exc:
+                raise NtcApiError(
+                    f"Service call '{alias}' returned invalid JSON: {json_exc}"
+                ) from json_exc
     except NtcApiError:
         raise
     except Exception as exc:

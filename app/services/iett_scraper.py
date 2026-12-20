@@ -17,7 +17,7 @@ import aiohttp
 from bs4 import BeautifulSoup
 
 from app.services.cache import cache_get_or_fetch
-from app.utils.http import read_bounded_text
+from app.services.soap_router import scraper_router
 
 logger = logging.getLogger(__name__)
 
@@ -83,13 +83,16 @@ async def _fetch_official_footnotes(
     data = {"hCode": hat_kodu}
 
     try:
-        async with session.post(
-            url, headers=headers, data=data, timeout=aiohttp.ClientTimeout(total=8)
-        ) as resp:
-            if resp.status != 200:
-                logger.warning("IETT scraper HTTP %s for %s", resp.status, hat_kodu)
-                return {}
-            html = await read_bounded_text(resp)
+        status, html = await scraper_router.post_response(
+            session,
+            url,
+            headers=headers,
+            data=data,
+            timeout=aiohttp.ClientTimeout(total=8),
+        )
+        if status != 200:
+            logger.warning("IETT scraper HTTP %s for %s", status, hat_kodu)
+            return {}
     except Exception as exc:
         logger.warning("IETT scraper network error for %s: %s", hat_kodu, exc)
         return {}
@@ -256,21 +259,21 @@ async def fetch_official_announcements(
 
     try:
         timeout = aiohttp.ClientTimeout(total=10)
-        async with session.post(
+        status, html = await scraper_router.post_response(
+            session,
             IETT_ANNOUNCEMENT_URL,
             data=payload,
             headers=headers,
             timeout=timeout,
-        ) as resp:
-            if resp.status != 200:
-                logger.warning("iett.istanbul announcements returned HTTP %s", resp.status)
-                return {"page": page, "total_items": 0, "items": []}
-            html = await read_bounded_text(resp)
+        )
+        if status != 200:
+            logger.warning("iett.istanbul announcements returned HTTP %s", status)
+            return {"page": page, "total_items": 0, "items": []}
 
         return await asyncio.to_thread(_parse_official_announcements_html, html, page)
     except Exception as exc:
         logger.warning("Failed to fetch/parse official announcements: %s", exc)
         return {"page": page, "total_items": 0, "items": []}
     finally:
-        if close_session_at_end:
+        if close_session_at_end and session is not None:
             await session.close()

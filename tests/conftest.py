@@ -23,6 +23,9 @@ from app.services import vehicle_cache
 from app.services.cache import _inflight, _store
 
 settings.vehicle_cache_path = ":memory:"
+settings.require_pwa_client_header = False
+settings.health_restrict_ips = False
+settings.enable_docs = True
 
 
 @pytest.fixture(autouse=True)

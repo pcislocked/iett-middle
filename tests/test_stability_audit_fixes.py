@@ -216,10 +216,12 @@ async def test_ntcapi_401_retries_once_and_handles_null_expires_and_notices() ->
 
     resp_tok = MagicMock()
     resp_tok.status = 200
+    resp_tok.text = AsyncMock(return_value='{"access_token": "fresh-tok", "expires_in": null}')
     resp_tok.json = AsyncMock(return_value={"access_token": "fresh-tok", "expires_in": None})
 
     resp_ok = MagicMock()
     resp_ok.status = 200
+    resp_ok.text = AsyncMock(return_value='{"data": null}')
     resp_ok.json = AsyncMock(return_value={"data": None})
 
     def _cm(resp):
@@ -360,7 +362,7 @@ async def test_announcements_global_serves_stale_notices_and_poller_retries_quic
 def test_cors_headers_present_on_429_rate_limit_responses() -> None:
     limiter.reset()
     client = TestClient(app)
-    # /v1/fleet/refresh is 5/minute
+    # /v1/fleet/refresh is 5/minute — default production CORS refuses unlisted external origins
     last_resp = None
     for _ in range(7):
         last_resp = client.post("/v1/fleet/refresh", headers={"Origin": "https://example.test"})
@@ -368,5 +370,5 @@ def test_cors_headers_present_on_429_rate_limit_responses() -> None:
             break
     assert last_resp is not None
     assert last_resp.status_code == 429
-    assert last_resp.headers.get("access-control-allow-origin") == "*"
+    assert last_resp.headers.get("access-control-allow-origin") is None
     limiter.reset()
