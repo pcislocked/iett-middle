@@ -11,8 +11,14 @@ import math
 import re
 import time
 from collections import deque
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
+
+try:
+    _ISTANBUL_TZ: Any = ZoneInfo("Europe/Istanbul")
+except Exception:  # noqa: BLE001
+    _ISTANBUL_TZ = timezone(timedelta(hours=3))
 
 import aiohttp
 
@@ -86,6 +92,7 @@ _fleet_refresh_task: asyncio.Task | None = None
 _kapino_last_route: dict[str, str] = {}
 _kapino_updated_at: dict[str, float] = {}
 _fleet_update_gen: int = 0
+_full_snapshot_gen: int = 0
 _kapino_update_gen: dict[str, int] = {}
 
 
@@ -99,9 +106,10 @@ def get_fleet_generation() -> int:
 
 def clear_fleet_store() -> None:
     """Clear all in-memory fleet state (used for test teardown)."""
-    global _fleet_updated_at, _fleet_updated_at_mono, _fleet_update_gen
+    global _fleet_updated_at, _fleet_updated_at_mono, _fleet_update_gen, _full_snapshot_gen
     _fleet_updated_at = _fleet_updated_at_mono = None
     _fleet_update_gen = 0
+    _full_snapshot_gen = 0
     _fleet.clear()
     _clean_fleet.clear()
     _plate_fleet.clear()
@@ -409,28 +417,145 @@ def get_last_route_by_kapino(kapino: str) -> str | None:
     return _kapino_last_route.get(kapino.upper())
 
 
-def _parse_hhmmss_seconds(raw: Any) -> int | None:
-    """Extract HH:MM:SS time-of-day seconds from IETT last_seen strings for ordering checks."""
+_DMY_TS_RE = re.compile(
+    r"^(\d{2})[.\-](\d{2})[.\-](\d{4})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?"
+    r"(?:\s*(Z|[+-]\d{2}:?\d{2}))?$"
+)
+_YMD_SLASH_TS_RE = re.compile(
+    r"^(\d{4})/(\d{2})/(\d{2})[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?"
+    r"(?:\s*(Z|[+-]\d{2}:?\d{2}))?$"
+)
+_TIME_ONLY_RE = re.compile(
+    r"^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:\s*(Z|[+-]\d{2}:?\d{2}))?$"
+)
+
+
+def _parse_tz_offset(tz_str: str | None) -> timezone | Any:
+    if not tz_str:
+        return _ISTANBUL_TZ
+    if tz_str == "Z":
+        return UTC
+    sign = 1 if tz_str[0] == "+" else -1
+    digits = tz_str[1:].replace(":", "")
+    hours = int(digits[:2])
+    mins = int(digits[2:4])
+    return timezone(timedelta(minutes=sign * (hours * 60 + mins)))
+
+
+def _parse_observation_ts(raw: Any) -> tuple[str, float] | None:
+    """Parse an IETT observation timestamp into ('epoch', utc_seconds) or ('tod', istanbul_tod_seconds)."""
     if not isinstance(raw, str):
         return None
-    m = re.search(r"(\d{2}):(\d{2}):(\d{2})", raw)
-    if not m:
+    s = raw.strip()
+    if not s:
         return None
-    hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
-        return None
-    return hh * 3600 + mm * 60 + ss
+
+    # 1. Full ISO-8601 date+time strings (e.g. 2026-12-20T14:58:23+0000, 2026-12-20 17:58:00+03:00)
+    if len(s) >= 10 and s[4:5] == "-" and s[7:8] == "-":
+        try:
+            iso = s.replace("Z", "+00:00") if s.endswith("Z") else s
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_ISTANBUL_TZ)
+            return ("epoch", dt.timestamp())
+        except ValueError:
+            pass
+
+    # 2. Turkish DD.MM.YYYY / DD-MM-YYYY or YYYY/MM/DD date+time strings
+    for is_dmy, pat in ((True, _DMY_TS_RE), (False, _YMD_SLASH_TS_RE)):
+        m = pat.match(s)
+        if m:
+            try:
+                if is_dmy:
+                    day, month, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                else:
+                    year, month, day = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                hh, mm, ss = int(m.group(4)), int(m.group(5)), int(m.group(6) or 0)
+                frac = float(f"0.{m.group(7)}") if m.group(7) else 0.0
+                tz = _parse_tz_offset(m.group(8))
+                dt = datetime(year, month, day, hh, mm, ss, tzinfo=tz)
+                return ("epoch", dt.timestamp() + frac)
+            except ValueError:
+                return None
+
+    # 3. Time-only strings (optionally carrying a timezone offset such as 14:58:23+0000)
+    m_tod = _TIME_ONLY_RE.match(s)
+    if m_tod:
+        hh, mm, ss = int(m_tod.group(1)), int(m_tod.group(2)), int(m_tod.group(3) or 0)
+        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+            return None
+        frac = float(f"0.{m_tod.group(4)}") if m_tod.group(4) else 0.0
+        secs = hh * 3600.0 + mm * 60.0 + ss + frac
+        tz_str = m_tod.group(5)
+        if tz_str:
+            tz = _parse_tz_offset(tz_str)
+            offset = tz.utcoffset(datetime(2026, 1, 1))
+            offset_sec = offset.total_seconds() if offset is not None else 0.0
+            # Normalize into Istanbul (UTC+3) wall-clock seconds for consistent comparison
+            secs = (secs - offset_sec + 3 * 3600.0) % 86400.0
+        return ("tod", secs)
+
+    return None
 
 
 def _is_strictly_older_observation(candidate_ts: Any, current_ts: Any) -> bool:
-    """Return True if candidate_ts is clearly older than current_ts (ignoring midnight wrap)."""
-    c_sec = _parse_hhmmss_seconds(candidate_ts)
-    cur_sec = _parse_hhmmss_seconds(current_ts)
-    if c_sec is None or cur_sec is None:
+    """Return True if candidate_ts is strictly older than current_ts across dates, offsets, and midnight rollover."""
+    cand = _parse_observation_ts(candidate_ts)
+    cur = _parse_observation_ts(current_ts)
+    if cand is None or cur is None:
         return False
-    diff = cur_sec - c_sec
-    # Within a 6-hour same-day window, positive diff means candidate is older than current
-    return 0 < diff < 6 * 3600
+
+    c_kind, c_val = cand
+    cur_kind, cur_val = cur
+
+    if c_kind == "epoch" and cur_kind == "epoch":
+        return c_val < cur_val
+
+    # Convert epoch side to Istanbul time-of-day seconds when comparing against time-only strings
+    if c_kind == "epoch":
+        dt_c = datetime.fromtimestamp(c_val, tz=_ISTANBUL_TZ)
+        c_tod = dt_c.hour * 3600.0 + dt_c.minute * 60.0 + dt_c.second + dt_c.microsecond / 1e6
+    else:
+        c_tod = c_val
+
+    if cur_kind == "epoch":
+        dt_cur = datetime.fromtimestamp(cur_val, tz=_ISTANBUL_TZ)
+        cur_tod = (
+            dt_cur.hour * 3600.0 + dt_cur.minute * 60.0 + dt_cur.second + dt_cur.microsecond / 1e6
+        )
+    else:
+        cur_tod = cur_val
+
+    # Circular signed difference handling midnight rollover explicitly (12h half-circle):
+    # e.g. cur=00:01 (60s), cand=23:59 (86340s) -> delta = 120s in (0, 43200) -> candidate IS older.
+    # e.g. cur=23:59 (86340s), cand=00:01 (60s) -> delta = 86280s -> candidate is NEWER (False).
+    delta = (cur_tod - c_tod) % 86400.0
+    return 0.0 < delta < 12 * 3600.0
+
+
+def reconcile_partial_fleet_buses(
+    buses: list[BusPosition],
+    expected_gen: int,
+) -> list[BusPosition]:
+    """Project route-bus observations against the latest accepted in-memory fleet state.
+
+    Ensures route responses stay consistent with accepted observations when a newer full
+    snapshot updated or removed a vehicle while async plate enrichment was in flight.
+    """
+    from app.models.bus import BusPosition as BusPositionModel  # noqa: PLC0415
+
+    result_by_kapino: dict[str, BusPosition] = {}
+    for b in buses:
+        k = b.kapino
+        cur = _fleet.get(k)
+        if cur is None:
+            if _full_snapshot_gen > expected_gen:
+                # Omitted by a newer full snapshot -> do not return removed bus
+                continue
+            result_by_kapino[k] = b
+            continue
+        result_by_kapino[k] = BusPositionModel.model_validate(cur)
+    return list(result_by_kapino.values())
 
 
 def update_fleet(
@@ -440,7 +565,7 @@ def update_fleet(
     expected_gen: int | None = None,
 ) -> None:  # noqa: C901
     """Called by the background poller or route enrichment. Updates fleet dict and trail deques."""
-    global _fleet_updated_at, _fleet_updated_at_mono, _fleet_update_gen  # noqa: PLW0603
+    global _fleet_updated_at, _fleet_updated_at_mono, _fleet_update_gen, _full_snapshot_gen  # noqa: PLW0603
     from app.config import settings  # noqa: PLC0415
 
     # Max trail entries = (trail_minutes * 60) / poll_interval, rounded up
@@ -451,22 +576,31 @@ def update_fleet(
 
     _fleet_update_gen += 1
     current_gen = _fleet_update_gen
+    accepted_plate_updates: list[tuple[str, str]] = []
 
     for b in buses:
         k = b.kapino
         prev = _fleet.get(k)
 
         # Prevent delayed non-full enrichment (e.g. waiting on async plate lookup) from
-        # overwriting a newer fleet snapshot or corrupting trail history.
-        if not is_full_snapshot and prev is not None:
-            superseded_by_gen = (
-                expected_gen is not None and _kapino_update_gen.get(k, 0) > expected_gen
-            )
-            older_ts = _is_strictly_older_observation(b.last_seen, prev.get("last_seen"))
-            if superseded_by_gen or older_ts:
-                if b.plate and not prev.get("plate"):
-                    prev["plate"] = b.plate
+        # resurrecting vehicles removed by a newer full snapshot or overwriting newer observations.
+        if not is_full_snapshot:
+            if prev is None and expected_gen is not None and _full_snapshot_gen > expected_gen:
                 continue
+            if prev is not None:
+                prev_gen = _kapino_update_gen.get(k, 0)
+                # Distinguish competing generations from multiple records for the same bus within this batch
+                superseded_by_gen = (
+                    expected_gen is not None
+                    and prev_gen > expected_gen
+                    and prev_gen != current_gen
+                )
+                older_ts = _is_strictly_older_observation(b.last_seen, prev.get("last_seen"))
+                if superseded_by_gen or older_ts:
+                    if b.plate and not prev.get("plate"):
+                        prev["plate"] = b.plate
+                        accepted_plate_updates.append((k, b.plate))
+                    continue
 
         prev_lat = prev.get("latitude") if prev is not None else None
         prev_lon = prev.get("longitude") if prev is not None else None
@@ -525,6 +659,8 @@ def update_fleet(
                     dumped[field] = prev[field]
         _fleet[k] = dumped
         _kapino_update_gen[k] = current_gen
+        if dumped.get("plate"):
+            accepted_plate_updates.append((k, str(dumped["plate"])))
         # Persist last known route even when bus later goes offline / parks
         if b.route_code:
             _kapino_last_route[k.upper()] = b.route_code.strip().upper()
@@ -536,6 +672,7 @@ def update_fleet(
     expired = [k for k, ts in _kapino_updated_at.items() if now - ts > 86400]
     for k in expired:
         _kapino_updated_at.pop(k, None)
+        _kapino_update_gen.pop(k, None)
         _fleet.pop(k, None)
         _trail.pop(k, None)
         _kapino_last_route.pop(k.upper(), None)
@@ -549,6 +686,7 @@ def update_fleet(
             if k not in current_kapinos:
                 _fleet.pop(k, None)
 
+        _full_snapshot_gen = current_gen
         _fleet_updated_at = datetime.now(UTC)
         _fleet_updated_at_mono = now
 
@@ -571,17 +709,17 @@ def update_fleet(
     _plate_fleet.clear()
     _plate_fleet.update(new_plate_fleet)
 
-    # Populate persistent vehicle cache only with new or changed kapino <-> plate pairs
+    # Populate persistent vehicle cache ONLY with accepted kapino <-> plate mappings
     new_pairs: list[dict[str, Any]] = []
-    for b in buses:
-        if not b.plate:
+    for k, raw_plate in accepted_plate_updates:
+        if not raw_plate:
             continue
-        clean_k = re.sub(r"[^A-Z0-9]", "", b.kapino.upper())
-        clean_p = re.sub(r"[^A-Z0-9]", "", b.plate.upper())
-        norm_p = normalize_plate(b.plate) or b.plate
+        clean_k = re.sub(r"[^A-Z0-9]", "", k.upper())
+        clean_p = re.sub(r"[^A-Z0-9]", "", raw_plate.upper())
+        norm_p = normalize_plate(raw_plate) or raw_plate
         if clean_k and clean_p and _known_plate_mappings.get(clean_k) != norm_p:
             _known_plate_mappings[clean_k] = norm_p
-            new_pairs.append({"door_number": b.kapino, "plate": norm_p})
+            new_pairs.append({"door_number": k, "plate": norm_p})
 
     if new_pairs:
         from app.services import vehicle_cache  # noqa: PLC0415

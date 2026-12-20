@@ -38,6 +38,7 @@ from app.services.iett_client import IettApiError, IettClient
 from app.services.iett_parser import (
     SoapPayloadError,
     has_upstream_error_indicator,
+    validate_mobiett_announcement_item,
     validate_utf8_text,
 )
 from app.services.ntcapi_client import NtcApiError
@@ -428,9 +429,7 @@ async def get_arrivals(
             for a in canonical:
                 k = a.get("kapino")
                 if not a.get("plate") and k:
-                    if k not in plate_memo or plate_memo[k] is None:
-                        plate_memo[k] = await get_plate_by_kapino_async(k)
-                    pl = plate_memo[k]
+                    pl = plate_memo.get(k)
                     if pl:
                         a["plate"] = pl
 
@@ -748,39 +747,20 @@ async def get_stop_announcements(
             stop_entries: list[dict[str, Any]] = []
             stop_malformed = False
             for ann in stop_list:
-                if not isinstance(ann, dict) or has_upstream_error_indicator(ann):
-                    stop_malformed = True
-                    break
-                msg_raw = ann.get("BILGI")
-                rc_raw = ann.get("HAT")
-                upd_raw = ann.get("GUNCELLEME_SAATI")
-                if (
-                    (msg_raw is not None and not isinstance(msg_raw, str))
-                    or (rc_raw is not None and not isinstance(rc_raw, str))
-                    or (upd_raw is not None and not isinstance(upd_raw, str))
-                ):
-                    stop_malformed = True
-                    break
                 try:
-                    for fname, fval in (
-                        ("BILGI", msg_raw),
-                        ("HAT", rc_raw),
-                        ("GUNCELLEME_SAATI", upd_raw),
-                    ):
-                        if fval is not None:
-                            validate_utf8_text(fval, fname)
+                    clean_item = validate_mobiett_announcement_item(ann)
                 except SoapPayloadError:
                     stop_malformed = True
                     break
-                msg = (msg_raw or "").strip()
-                route_code = (rc_raw or "").strip().upper()
+                msg = clean_item["BILGI"].strip()
+                route_code = clean_item["HAT"].strip().upper()
                 if msg:
                     stop_entries.append(
                         {
                             "route_code": route_code,
                             "route_name": "",
                             "type": "Trafik",
-                            "updated_at": (upd_raw or "").strip(),
+                            "updated_at": clean_item["GUNCELLEME_SAATI"].strip(),
                             "message": msg,
                         }
                     )

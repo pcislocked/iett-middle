@@ -84,7 +84,9 @@ async def _ensure_token(session: aiohttp.ClientSession) -> str:
                 if resp.status != 200:
                     text = await read_bounded_text(resp, max_bytes=64 * 1024)
                     raise NtcApiError(f"Token fetch failed {resp.status}: {text[:200]}")
-                data = await resp.json(content_type=None)
+                from app.utils.http import read_bounded_json
+
+                data = await read_bounded_json(resp, max_bytes=256 * 1024)
                 if not isinstance(data, dict):
                     raise NtcApiError(f"Token response is not a JSON object: {type(data).__name__}")
                 access_token = data.get("access_token")
@@ -396,7 +398,7 @@ async def get_route_buses_ybs(
     raw: list[dict] = await _call_service(session, "ybs", payload)
     if not isinstance(raw, list):
         return []
-    from app.services.iett_parser import is_valid_coordinates
+    from app.services.iett_parser import is_valid_bus_position, is_valid_coordinates
 
     positions: list[BusPosition] = []
     for item in raw:
@@ -424,17 +426,17 @@ async def get_route_buses_ybs(
         except (ValueError, TypeError):
             stop_seq = None
         last_seen_raw = item.get("SISTEMSAATI")
-        positions.append(
-            BusPosition(
-                kapino=kapino,
-                latitude=lat,
-                longitude=lon,
-                last_seen=last_seen_raw if isinstance(last_seen_raw, str) else "",
-                route_code=hat_kodu or None,
-                direction_letter=direction_letter,
-                stop_sequence=stop_seq,
-            )
+        bus = BusPosition(
+            kapino=kapino,
+            latitude=lat,
+            longitude=lon,
+            last_seen=last_seen_raw if isinstance(last_seen_raw, str) else "",
+            route_code=hat_kodu or None,
+            direction_letter=direction_letter,
+            stop_sequence=stop_seq,
         )
+        if is_valid_bus_position(bus):
+            positions.append(bus)
     return positions
 
 

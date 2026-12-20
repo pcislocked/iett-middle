@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit, urlunsplit
@@ -34,35 +33,51 @@ from app.utils.lock import LazyLock
 
 logger = logging.getLogger(__name__)
 
-_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@")
+_ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks4", "socks5", "socks5h"})
 
 
 def _redact_proxy_url(url: str) -> str:
-    """Redact embedded userinfo credentials from proxy URLs before logging."""
+    """Fail-closed proxy URL redactor: logs only validated scheme/host/port, never raw credentials."""
+    if not isinstance(url, str) or not url or any(ch.isspace() for ch in url):
+        return "<redacted-proxy>"
+    # Proxy URLs should never carry fragments or queries; reject ambiguous syntax like '#' in password.
+    if "#" in url or "?" in url:
+        return "<redacted-proxy>"
+    if "://" not in url:
+        return "<redacted-proxy>"
+    scheme_part, rest = url.split("://", 1)
+    authority = rest.split("/", 1)[0]
+    # Unescaped '@' in credentials creates multiple '@' in authority -> fail closed.
+    if authority.count("@") > 1:
+        return "<redacted-proxy>"
     try:
         parts = urlsplit(url)
-        if parts.username is None and parts.password is None:
-            return url
+        scheme = parts.scheme.lower()
+        if scheme not in _ALLOWED_PROXY_SCHEMES:
+            return "<redacted-proxy>"
         host = parts.hostname or ""
+        if not host or "@" in host or "#" in host or "?" in host or any(c.isspace() for c in host):
+            return "<redacted-proxy>"
+        # Accessing parts.port validates numeric 0..65535 range and raises ValueError on bad ports
+        port_num = parts.port
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
-        port = f":{parts.port}" if parts.port is not None else ""
-        return urlunsplit((parts.scheme, f"***@{host}{port}", parts.path, parts.query, parts.fragment))
+        port = f":{port_num}" if port_num is not None else ""
+        if parts.username is not None or parts.password is not None or "@" in authority:
+            return urlunsplit((scheme, f"***@{host}{port}", "", "", ""))
+        return urlunsplit((scheme, f"{host}{port}", "", "", ""))
     except Exception:
         return "<redacted-proxy>"
 
 
 def _sanitize_exception(exc: BaseException | None) -> str:
-    """Format an exception cleanly with any embedded URL credentials stripped."""
+    """Fail-closed exception formatter: never echoes raw exception text or malformed URLs."""
     if exc is None:
         return "none"
-    if isinstance(exc, aiohttp.ClientResponseError):
-        status = getattr(exc, "status", None)
+    status = getattr(exc, "status", None)
+    if isinstance(status, int):
         return f"{type(exc).__name__}(status={status})"
-    raw = _URL_USERINFO_RE.sub(r"\1***@", str(exc))
-    if not raw:
-        return type(exc).__name__
-    return f"{type(exc).__name__}: {raw}"
+    return type(exc).__name__
 
 
 class _UpstreamThrottled(aiohttp.ClientError):
@@ -390,6 +405,10 @@ class SoapRouteManager:
             try:
                 ep, wait_sec = await self._select_available_proxy(proxy_urls, excluded_urls)
             except Exception as select_exc:
+                from app.services.iett_client import IettApiError
+
+                if isinstance(select_exc, IettApiError) and last_proxy_exc is None:
+                    raise
                 last_proxy_exc = select_exc
                 break
 

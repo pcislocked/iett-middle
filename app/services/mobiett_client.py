@@ -52,7 +52,11 @@ class MobiettClient:
                     timeout=aiohttp.ClientTimeout(total=8.0, connect=3.0, sock_connect=3.0),
                 ) as resp:
                     resp.raise_for_status()
-                    data = await resp.json()
+                    from app.utils.http import read_bounded_json
+
+                    data = await read_bounded_json(resp, max_bytes=256 * 1024)
+                    if not isinstance(data, dict) or not data.get("access_token"):
+                        raise MobiettApiError("OAuth2 response missing access_token")
                     token = str(data["access_token"])
                     MobiettClient._access_token = token
                     # Token expires in 3600 seconds, refresh a bit early (3500)
@@ -167,7 +171,7 @@ class MobiettClient:
         from app.services.iett_parser import (
             SoapPayloadError,
             has_upstream_error_indicator,
-            validate_utf8_text,
+            validate_mobiett_announcement_item,
         )
 
         res = await self._post_service(
@@ -193,12 +197,16 @@ class MobiettClient:
             raise IettApiError(f"Mobiett stop-status payload missing stop key {key}")
 
         data = res.get(key)
-        if data is None:
+        if data is None or data == []:
             return []
         if not isinstance(data, dict):
             raise IettApiError(f"Malformed Mobiett stop-status entry for {key}")
         if has_upstream_error_indicator(data):
             raise IettApiError(f"Mobiett stop-status returned error envelope for {key}")
+        if not data:
+            return []
+        if "duyuru" not in data:
+            raise IettApiError(f"Malformed Mobiett stop-status object missing duyuru for {key}")
 
         duyuru = data.get("duyuru")
         if duyuru is None:
@@ -208,22 +216,8 @@ class MobiettClient:
 
         validated: list[dict[str, Any]] = []
         for item in duyuru:
-            if not isinstance(item, dict):
-                raise IettApiError(f"Malformed Mobiett announcement entry for {key}")
-            if has_upstream_error_indicator(item):
-                raise IettApiError(f"Mobiett announcement entry returned error for {key}")
-            for field in ("HAT", "BILGI", "GUNCELLEME_SAATI"):
-                val = item.get(field)
-                if val is not None:
-                    if not isinstance(val, str):
-                        raise IettApiError(
-                            f"Malformed Mobiett announcement field {field} for {key}"
-                        )
-                    try:
-                        validate_utf8_text(val, field)
-                    except SoapPayloadError as exc:
-                        raise IettApiError(
-                            f"Invalid Unicode in Mobiett announcement field {field} for {key}"
-                        ) from exc
-            validated.append(item)
+            try:
+                validated.append(validate_mobiett_announcement_item(item))
+            except SoapPayloadError as exc:
+                raise IettApiError(f"Malformed Mobiett announcement entry for {key}: {exc}") from exc
         return validated

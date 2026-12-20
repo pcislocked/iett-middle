@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,11 +17,13 @@ import pytest
 from aioresponses import aioresponses
 from fastapi.testclient import TestClient
 
+import app.deps as deps
 import app.routers.routes as routes_mod
 import app.services.ntcapi_client as ntc_mod
 import app.services.soap_router as soap_router_mod
 from app.config import settings
 from app.main import app
+from app.models.route import Announcement
 from app.models.traffic import TrafficIndex, TrafficSegment
 from app.services import stop_cache, vehicle_cache
 from app.services.cache import _store, cancel_background_tasks
@@ -1942,3 +1945,512 @@ class TestAstraRound4Hardening:
             assert vehicle_cache._initialized is False
         finally:
             vehicle_cache.close_connection()
+
+
+class TestAstraRound5Hardening:
+    """Regression coverage for Astra xhigh Round 5 findings."""
+
+    @pytest.fixture(autouse=True)
+    def _clean_state(self) -> Iterator[None]:
+        _store.clear()
+        deps.clear_fleet_store()
+        routes_mod._global_anns_negative_entry = None
+        routes_mod._global_anns_inflight = None
+        routes_mod._global_anns_fail_gen = 0
+        routes_mod._global_anns_last_neg_gen = 0
+        yield
+        _store.clear()
+        deps.clear_fleet_store()
+        routes_mod._global_anns_negative_entry = None
+        routes_mod._global_anns_inflight = None
+
+    def test_mobiett_error_variants_and_empty_stop_list(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        empty_soap_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">'
+            '<soap:Body><GetDuyurular_jsonResponse xmlns="http://tempuri.org/">'
+            "<GetDuyurular_jsonResult>[]</GetDuyurular_jsonResult>"
+            "</GetDuyurular_jsonResponse></soap:Body></soap:Envelope>"
+        )
+
+        async def mock_soap_post(*args, **kwargs):
+            return empty_soap_xml
+
+        async def mock_get_routes(*args, **kwargs):
+            return ["500T"]
+
+        monkeypatch.setattr("app.services.iett_client.IettClient._soap_post", mock_soap_post)
+        monkeypatch.setattr("app.routers.stops.get_routes_at_stop", mock_get_routes)
+        monkeypatch.setattr("app.routers.stops.get_session", lambda: MagicMock())
+        monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
+
+        error_payloads = [
+            {"status": "error", "225652": None},
+            {"225652": {"errorCode": 503, "duyuru": []}},
+            {"225652": {"duyuru": [{"fault": "failed"}]}},
+            {"225652": {"duyuru": [{"unrecognized": "value"}]}},
+        ]
+        for payload in error_payloads:
+            _store.clear()
+
+            async def mock_mobiett_err(self, alias: str, data=None, _p=payload):
+                return _p
+
+            monkeypatch.setattr(
+                "app.services.mobiett_client.MobiettClient._post_service",
+                mock_mobiett_err,
+            )
+            r = client.get("/v1/stops/225652/announcements")
+            assert r.status_code == 502, f"Expected 502 for {payload!r}, got {r.status_code}"
+            assert "stops:announcements:225652" not in _store
+
+        # Legitimate empty-list stop entry {"225652": []} must return 200 []
+        _store.clear()
+
+        async def mock_mobiett_empty_list(self, alias: str, data=None):
+            return {"225652": []}
+
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient._post_service",
+            mock_mobiett_empty_list,
+        )
+        r_ok = client.get("/v1/stops/225652/announcements")
+        assert r_ok.status_code == 200
+        assert r_ok.json() == []
+
+    async def test_batch_leader_route_follower_inherits_global_deadlines(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import random
+
+        import httpx
+
+        from app.main import app as fastapi_app
+
+        fake_now = [1000.0]
+        monkeypatch.setattr("app.services.cache._monotonic", lambda: fake_now[0])
+        monkeypatch.setattr("app.routers.routes._monotonic", lambda: fake_now[0])
+        # Deterministic jitter: 0.85 for global (255s/306s), 1.15 for route (would be 345s/414s unclamped)
+        jitter_vals = iter([0.85, 1.15, 1.0, 1.0])
+        monkeypatch.setattr(random, "uniform", lambda a, b: next(jitter_vals, 1.0))
+
+        soap_entered = asyncio.Event()
+        soap_release = asyncio.Event()
+        soap_calls = 0
+
+        async def mock_get_announcements(self, hat_kodu=None):
+            nonlocal soap_calls
+            soap_calls += 1
+            if soap_calls == 1:
+                soap_entered.set()
+                await soap_release.wait()
+            return [
+                Announcement(
+                    route_code="500T",
+                    route_name="TUZLA",
+                    type="Duyuru",
+                    updated_at="10:00",
+                    message=f"Notice #{soap_calls}",
+                )
+            ]
+
+        async def mock_get_route_stops(hat_kodu: str, *, strict_expiry: bool = False):
+            return []
+
+        monkeypatch.setattr(
+            "app.services.iett_client.IettClient.get_announcements", mock_get_announcements
+        )
+        monkeypatch.setattr("app.routers.routes.get_route_stops", mock_get_route_stops)
+        monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
+
+        transport = httpx.ASGITransport(app=fastapi_app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            batch_task = asyncio.create_task(ac.get("/v1/routes/announcements/batch?routes=500T"))
+            await asyncio.wait_for(soap_entered.wait(), timeout=2.0)
+
+            route_task = asyncio.create_task(ac.get("/v1/routes/500T/announcements"))
+            await asyncio.sleep(0.02)
+            soap_release.set()
+
+            r_batch, r_route = await asyncio.gather(batch_task, route_task)
+            assert r_batch.status_code == 200
+            assert r_route.status_code == 200
+            assert soap_calls == 1
+
+            global_entry = _store["routes:announcements:global"]
+            route_entry = _store["routes:announcements:500T"]
+            # Route follower must inherit global's tighter fresh & stale deadlines (<= 255s / 306s)
+            assert route_entry[1] <= global_entry[1]
+            assert route_entry[2] <= global_entry[2]
+
+            # Advance past global's hard expiry (+320s > 306s): route MUST NOT serve expired cache
+            fake_now[0] = 1320.0
+            r_route2 = await ac.get("/v1/routes/500T/announcements")
+            assert r_route2.status_code == 200
+            assert soap_calls == 2
+            assert r_route2.json()[0]["message"] == "Notice #2"
+
+    async def test_expired_follower_rejects_stale_background_result(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.services import cache as cache_mod
+
+        fake_now = [100.0]
+        monkeypatch.setattr(cache_mod, "_monotonic", lambda: fake_now[0])
+
+        # Seed a stale strict entry (fresh_exp=110, stale_exp=160)
+        _store["strict:bgtest"] = (["old"], 110.0, 160.0, 100.0)
+
+        bg_started = asyncio.Event()
+        bg_release = asyncio.Event()
+        calls = 0
+
+        async def fetcher() -> tuple[list[str], bool]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                # Simulates bg refresh reading a stale dependency that hard-expires at 160.0
+                cache_mod.record_dep_deadline(110.0, 160.0)
+                bg_started.set()
+                await bg_release.wait()
+                raise cache_mod.SkipCache(["stale-derived"])
+            raise RuntimeError("upstream down")
+
+        # At t=120 (stale window), caller A receives stale and spawns _bg_refresh
+        fake_now[0] = 120.0
+        val_a, deg_a = await cache_mod.cache_get_or_fetch_strict(
+            "strict:bgtest", 300, fetcher, stale_ttl=60
+        )
+        assert val_a == ["old"] and deg_a is False
+        await asyncio.wait_for(bg_started.wait(), timeout=2.0)
+
+        # Advance past hard expiry (t=170 > 160.0); caller B joins _strict_inflight
+        fake_now[0] = 170.0
+        caller_b = asyncio.create_task(
+            cache_mod.cache_get_or_fetch_strict("strict:bgtest", 300, fetcher, stale_ttl=60)
+        )
+        await asyncio.sleep(0.02)
+        bg_release.set()
+
+        # Caller B MUST reject the expired bg SkipCache and attempt a fresh fetch (raising RuntimeError)
+        with pytest.raises(RuntimeError, match="upstream down"):
+            await caller_b
+        assert calls == 2
+
+    async def test_delayed_enrichment_preserves_sqlite_and_snapshot_removals(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.models.bus import BusPosition
+
+        db_file = tmp_path / "fleet_race.db"
+        vehicle_cache.close_connection()
+        monkeypatch.setattr(settings, "vehicle_cache_path", str(db_file))
+        try:
+            # 1. Start enrichment for C-466 with an old plate before newer full snapshot
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="C-466",
+                        plate="34 OLD 01",
+                        latitude=41.01,
+                        longitude=29.01,
+                        last_seen="10:00:00",
+                        route_code="500T",
+                    )
+                ],
+                is_full_snapshot=True,
+            )
+            gen_before = deps.get_fleet_generation()
+
+            # Newer full snapshot updates C-466 to a newer position & plate
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="C-466",
+                        plate="34 NEW 02",
+                        latitude=41.05,
+                        longitude=29.05,
+                        last_seen="10:00:05",
+                        route_code="500T",
+                    )
+                ],
+                is_full_snapshot=True,
+            )
+            await asyncio.sleep(0.05)
+
+            # Delayed enrichment finishes with the stale observation & old plate
+            stale_buses = [
+                BusPosition(
+                    kapino="C-466",
+                    plate="34 OLD 01",
+                    latitude=41.01,
+                    longitude=29.01,
+                    last_seen="10:00:00",
+                    route_code="500T",
+                )
+            ]
+            deps.update_fleet(stale_buses, is_full_snapshot=False, expected_gen=gen_before)
+            reconciled = deps.reconcile_partial_fleet_buses(stale_buses, gen_before)
+            await asyncio.sleep(0.05)
+
+            assert deps._fleet["C-466"]["plate"] == "34 NEW 02"
+            assert deps._known_plate_mappings["C466"] == "34 NEW 02"
+            veh = vehicle_cache.get_vehicle("C-466")
+            assert veh is not None and veh["plate"] == "34 NEW 02"
+            assert reconciled[0].plate == "34 NEW 02"
+            assert reconciled[0].latitude == 41.05
+
+            # 2. Newer full snapshot OMITS C-466 -> delayed enrichment MUST NOT resurrect it
+            gen_before_removal = deps.get_fleet_generation()
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="A-100",
+                        plate="34 AAA 100",
+                        latitude=41.02,
+                        longitude=29.02,
+                        last_seen="10:01:00",
+                        route_code="15F",
+                    )
+                ],
+                is_full_snapshot=True,
+            )
+            assert "C-466" not in deps._fleet
+            deps.update_fleet(stale_buses, is_full_snapshot=False, expected_gen=gen_before_removal)
+            assert "C-466" not in deps._fleet
+            assert deps.reconcile_partial_fleet_buses(stale_buses, gen_before_removal) == []
+
+            # 3. Observation ordering across dates, offsets, midnight rollover, and same-batch duplicates
+            assert deps._is_strictly_older_observation("2026-12-19 23:59:00", "2026-12-20 00:01:00")
+            assert deps._is_strictly_older_observation("23:59:00", "00:01:00")
+            assert not deps._is_strictly_older_observation("00:01:00", "23:59:00")
+            assert not deps._is_strictly_older_observation(
+                "2026-12-20T14:58:23+0000", "2026-12-20T17:58:00+03:00"
+            )
+            assert not deps._is_strictly_older_observation("14:58:23+0000", "17:58:00+03:00")
+
+            # Two observations for the same bus in ONE partial batch: newer second observation wins
+            gen_dup = deps.get_fleet_generation()
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="B-200",
+                        latitude=41.01,
+                        longitude=29.01,
+                        last_seen="11:00:00",
+                        route_code="500T",
+                    ),
+                    BusPosition(
+                        kapino="B-200",
+                        latitude=41.09,
+                        longitude=29.09,
+                        last_seen="11:00:10",
+                        route_code="500T",
+                    ),
+                ],
+                is_full_snapshot=False,
+                expected_gen=gen_dup,
+            )
+            assert deps._fleet["B-200"]["latitude"] == 41.09
+            assert deps._fleet["B-200"]["last_seen"] == "11:00:10"
+        finally:
+            vehicle_cache.close_connection()
+
+    async def test_invalid_unicode_preserves_fleet_and_traffic_snapshots(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.models.bus import BusPosition
+        from app.services import fleet_poller
+        from app.services.traffic import TrafficClient
+
+        # Seed valid fleet snapshot
+        deps.update_fleet(
+            [
+                BusPosition(
+                    kapino="A-001",
+                    latitude=41.01,
+                    longitude=29.01,
+                    last_seen="10:00:00",
+                    route_code="500T",
+                )
+            ],
+            is_full_snapshot=True,
+        )
+
+        # Poll SOAP containing lone surrogates in KapiNo, Operator, and Saat
+        surrogate_fleet_xml = (
+            "<soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'>"
+            "<soap:Body><GetFiloAracKonum_jsonResponse xmlns='http://tempuri.org/'>"
+            '<GetFiloAracKonum_jsonResult>['
+            '{"KapiNo":"A-\\ud800","Enlem":41.02,"Boylam":29.02,"Saat":"10:05:00"},'
+            '{"KapiNo":"A-002","Operator":"OP\\ud800","Enlem":41.02,"Boylam":29.02,"Saat":"10:05:00"},'
+            '{"KapiNo":"A-003","Enlem":41.02,"Boylam":29.02,"Saat":"10:\\ud800"}'
+            "]</GetFiloAracKonum_jsonResult>"
+            "</GetFiloAracKonum_jsonResponse></soap:Body></soap:Envelope>"
+        )
+
+        async def mock_soap_post(*args, **kwargs):
+            return surrogate_fleet_xml
+
+        monkeypatch.setattr("app.services.iett_client.IettClient._soap_post", mock_soap_post)
+        monkeypatch.setattr("app.deps.get_session", lambda: MagicMock())
+        await fleet_poller.refresh_fleet_once()
+
+        # Previous valid snapshot preserved and /v1/fleet returns 200 cleanly
+        r_fleet = client.get("/v1/fleet")
+        assert r_fleet.status_code == 200
+        assert [b["kapino"] for b in r_fleet.json()] == ["A-001"]
+
+        # Traffic: surrogate timestamp AND fractional/negative numeric values must all be rejected
+        parsed = TrafficClient._parse_segments(
+            [
+                {"S": 10, "V": 40, "C": 2, "D": "\ud800"},
+                {"S": 125.5, "V": -0.7, "C": 7.9, "D": "10:00"},
+                {"S": "125.5", "V": "40", "C": "2", "D": "10:00"},
+                {"S": 200, "V": -0.7, "C": 3, "D": "10:00"},
+                {"S": 201, "V": 30, "C": 7.9, "D": "10:00"},
+                {"S": 300, "V": 42, "C": 3, "D": "10:00"},
+            ]
+        )
+        assert [s.segment_id for s in parsed] == [300]
+
+        # All-corrupt traffic list raises IettApiError so stale snapshot is preserved
+        tc = TrafficClient(MagicMock())
+
+        async def mock_corrupt_json(path: str):
+            return [{"S": 125.5, "V": -0.7, "C": 7.9, "D": "\ud800"}]
+
+        monkeypatch.setattr(tc, "_get_json", mock_corrupt_json)
+        with pytest.raises(IettApiError):
+            await tc.get_traffic_segments()
+
+    def test_route_html_fallback_samples_stops_and_rejects_error_pages(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.services.iett_parser import SoapPayloadError, parse_routes_from_html
+        from app.services.ntcapi_client import NtcApiError
+
+        # 1. Malformed line-item HTML in inverse lookup must raise SoapPayloadError
+        with pytest.raises(SoapPayloadError):
+            parse_routes_from_html('<div class="line-item"><p>BROKEN</p></div>', strict=True)
+        assert parse_routes_from_html('<div class="line-list"></div>', strict=True) == set()
+
+        # 2. Route announcements with NTCAPI & SOAP route-stop failure + HTTP 200 error HTML -> 502 uncached
+        async def fail_ntcapi(*args, **kwargs):
+            raise NtcApiError("ntcapi down")
+
+        async def fail_soap_stops(*args, **kwargs):
+            raise IettApiError("soap down")
+
+        async def empty_global_anns(route_list, *, raise_on_error: bool = False):
+            return []
+
+        async def mock_error_html(self, url: str, params=None):
+            return "<html><body>Service Unavailable</body></html>"
+
+        monkeypatch.setattr("app.routers.routes.ntcapi_client.get_route_stops", fail_ntcapi)
+        monkeypatch.setattr(
+            "app.services.iett_client.IettClient.get_route_stops_soap",
+            fail_soap_stops,
+            raising=False,
+        )
+        monkeypatch.setattr("app.routers.routes.fetch_filtered_announcements", empty_global_anns)
+        monkeypatch.setattr("app.services.iett_client.IettClient._get_text", mock_error_html)
+        monkeypatch.setattr("app.routers.routes.get_session", lambda: MagicMock())
+
+        r_err = client.get("/v1/routes/500T/announcements")
+        assert r_err.status_code == 502
+        assert "routes:announcements:500T" not in _store
+
+        # 3. Valid HTML fallback stops under terminal name "KADIKÖY KALKIŞ" -> samples stops & queries Mobiett!
+        _store.clear()
+        valid_html = (
+            '<div class="col-md-6">'
+            '<div class="line-pass-header">KADIKÖY KALKIŞ</div>'
+            '<div class="line-pass-item"><a href="?dkod=1001"></a><p>1. KADIKÖY</p></div>'
+            '<div class="line-pass-item"><a href="?dkod=1002"></a><p>2. RİHTIM</p></div>'
+            '<div class="line-pass-item"><a href="?dkod=1003"></a><p>3. SÖĞÜTLÜÇEŞME</p></div>'
+            "</div>"
+        )
+
+        async def mock_valid_html(self, url: str, params=None):
+            return valid_html
+
+        queried_stops: list[str] = []
+
+        async def mock_mobiett_stop(self, dcode: str):
+            queried_stops.append(dcode)
+            return [{"HAT": "500T", "BILGI": "HTML fallback notice", "GUNCELLEME_SAATI": "10:15"}]
+
+        monkeypatch.setattr("app.services.iett_client.IettClient._get_text", mock_valid_html)
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+            mock_mobiett_stop,
+        )
+        r_ok = client.get("/v1/routes/500T/announcements")
+        assert r_ok.status_code == 200
+        assert queried_stops == ["1002", "1003"]
+        assert r_ok.json()[0]["message"] == "HTML fallback notice"
+
+    async def test_proxy_fail_closed_redaction_and_zero_stale_ttl(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from app.services import cache as cache_mod
+        from app.services import soap_router as soap_router_mod
+
+        # Malformed proxy URLs with unescaped '@' + invalid port OR '#' in password fail closed
+        tricky_urls = [
+            "http://user:p@ssSUFFIX@proxy.local:badport",
+            "http://user:p#ssFRAG@proxy.local:8080",
+            "http://user:secret@proxy.local:99999",
+        ]
+        for url in tricky_urls:
+            redacted = soap_router_mod._redact_proxy_url(url)
+            assert redacted == "<redacted-proxy>"
+            assert "ssSUFFIX" not in redacted
+            assert "ssFRAG" not in redacted
+            assert "secret" not in redacted
+
+        mgr = soap_router_mod.SoapRouteManager()
+        mgr._direct_healthy = False
+        mgr._last_direct_failure = time.monotonic()
+        monkeypatch.setattr(
+            settings,
+            "soap_proxy_urls",
+            "http://user:p@ssSUFFIX@proxy.local:badport,http://user:p#ssFRAG@proxy.local:8080",
+        )
+        monkeypatch.setattr(settings, "soap_proxy_url", None)
+
+        class _FakeSession:
+            def post(self, *args, **kwargs):
+                proxy = kwargs.get("proxy", "")
+                raise aiohttp.InvalidURL(proxy)
+
+        with caplog.at_level(logging.WARNING):
+            with pytest.raises(IettApiError) as exc_info:
+                await mgr.post(
+                    _FakeSession(),  # type: ignore[arg-type]
+                    "https://api.ibb.gov.tr/iett/test.asmx",
+                    b"<soap/>",
+                    {"Content-Type": "text/xml"},
+                    aiohttp.ClientTimeout(total=5.0),
+                )
+
+        assert "<redacted-proxy>" in caplog.text
+        assert "InvalidURL" in str(exc_info.value)
+        assert "ssSUFFIX" not in str(exc_info.value)
+        assert "ssFRAG" not in str(exc_info.value)
+        assert "ssSUFFIX" not in caplog.text
+        assert "ssFRAG" not in caplog.text
+
+        # stale_ttl=0 must honor 0 rather than inheriting settings.cache_stale_ttl
+        fake_now = [500.0]
+        monkeypatch.setattr(cache_mod, "_monotonic", lambda: fake_now[0])
+        await cache_mod.cache_get_or_fetch(
+            "traffic:zero_stale", 30, AsyncMock(return_value=["ok"]), stale_ttl=0
+        )
+        entry = _store["traffic:zero_stale"]
+        assert entry[1] == 530.0
+        assert entry[2] == 530.0

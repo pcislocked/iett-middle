@@ -615,7 +615,10 @@ class IettClient:
             f"{settings.iett_rest_base}/tr/RouteStation/GetStationForRoute",
             params={"hatkod": hat_kodu, "hatstart": "X", "hatend": "Y", "langid": "1"},
         )
-        raw = await asyncio.to_thread(parse_route_stops_html, html, hat_kodu)
+        try:
+            raw = await asyncio.to_thread(parse_route_stops_html, html, hat_kodu, strict=True)
+        except SoapPayloadError as exc:
+            raise IettApiError(f"Malformed route stops HTML response for {hat_kodu}: {exc}") from exc
         result: list[RouteStop] = []
         for s in raw:
             coords = get_stop_coords(s["stop_code"])

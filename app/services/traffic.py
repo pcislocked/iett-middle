@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+from typing import Any
 
 import aiohttp
 
@@ -217,6 +218,8 @@ class TrafficClient:
 
     async def get_traffic_index(self) -> TrafficIndex:
         """City-wide congestion percentage."""
+        import math
+
         data = await self._get_json("TrafficIndex_Sc1_Cont")
         if isinstance(data, bool) or not isinstance(data, (int, float, str)):
             raise IettApiError("Traffic API returned invalid index")
@@ -224,7 +227,7 @@ class TrafficClient:
             value = float(data)
         except (ValueError, OverflowError) as exc:
             raise IettApiError("Traffic API returned non-numeric index") from exc
-        if not 0 <= value <= 100:
+        if not math.isfinite(value) or not (0.0 <= value <= 100.0):
             raise IettApiError("Traffic API index outside percentage range")
         percent = int(value)
         level = min(7, max(1, round(percent / 16)))
@@ -243,36 +246,77 @@ class TrafficClient:
         return segments
 
     @staticmethod
+    def _parse_strict_int(raw: Any) -> int | None:
+        import math
+        import re
+
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            return raw
+        if isinstance(raw, float):
+            if not math.isfinite(raw) or not raw.is_integer():
+                return None
+            return int(raw)
+        if isinstance(raw, str):
+            s = raw.strip()
+            if not re.fullmatch(r"[+-]?\d+", s):
+                return None
+            return int(s)
+        return None
+
+    @staticmethod
+    def _parse_strict_speed(raw: Any) -> int | None:
+        import math
+
+        if raw is None or isinstance(raw, bool):
+            return None
+        if not isinstance(raw, (int, float, str)):
+            return None
+        try:
+            val = float(raw)
+        except (ValueError, OverflowError):
+            return None
+        if not math.isfinite(val) or not (0.0 <= val <= 250.0):
+            return None
+        return round(val)
+
+    @staticmethod
     def _parse_segments(data: list) -> list[TrafficSegment]:
+        from app.services.iett_parser import is_utf8_encodable
+
         result: list[TrafficSegment] = []
         for r in data:
             if not isinstance(r, dict):
                 continue
-            try:
-                seg_raw = r["S"]
-                spd_raw = r.get("V", 0)
-                cong_raw = r.get("C", 6)
-                if (
-                    isinstance(seg_raw, bool)
-                    or isinstance(spd_raw, bool)
-                    or isinstance(cong_raw, bool)
-                ):
-                    continue
-                seg_id = int(seg_raw)
-                speed_kmh = int(spd_raw)
-                congestion = int(cong_raw)
-                if seg_id <= 0 or not (0 <= speed_kmh <= 250) or congestion not in _CONGESTION_LABELS:
-                    continue
-                ts_raw = r.get("D", "")
-                ts = ts_raw if isinstance(ts_raw, str) else ""
-                result.append(
-                    TrafficSegment(
-                        segment_id=seg_id,
-                        speed_kmh=speed_kmh,
-                        congestion=congestion,
-                        timestamp=ts,
-                    )
-                )
-            except (KeyError, TypeError, ValueError, OverflowError):
+            if "S" not in r:
                 continue
+            seg_id = TrafficClient._parse_strict_int(r["S"])
+            speed_kmh = TrafficClient._parse_strict_speed(r.get("V", 0))
+            congestion = TrafficClient._parse_strict_int(r.get("C", 6))
+            if (
+                seg_id is None
+                or seg_id <= 0
+                or speed_kmh is None
+                or congestion is None
+                or congestion not in _CONGESTION_LABELS
+            ):
+                continue
+            ts_raw = r.get("D", "")
+            if ts_raw is None:
+                ts = ""
+            elif isinstance(ts_raw, str):
+                if not is_utf8_encodable(ts_raw):
+                    continue
+                ts = ts_raw
+            else:
+                continue
+            result.append(
+                TrafficSegment(
+                    segment_id=seg_id,
+                    speed_kmh=speed_kmh,
+                    congestion=congestion,
+                    timestamp=ts,
+                )
+            )
         return result

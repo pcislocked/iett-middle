@@ -51,16 +51,78 @@ def validate_utf8_text(text: str, field_name: str = "text") -> str:
     return text
 
 
+_ERROR_VALUE_KEYS = frozenset(
+    {
+        "error",
+        "err",
+        "hata",
+        "exception",
+        "fault",
+        "faultstring",
+        "faultcode",
+        "errormessage",
+        "error_message",
+    }
+)
+_ERROR_CODE_KEYS = frozenset({"errorcode", "error_code"})
+_STATUS_KEYS = frozenset({"status", "state", "result"})
+_STATUS_ERROR_VALUES = frozenset({"error", "fail", "failed", "failure"})
+_SUCCESS_BOOL_KEYS = frozenset({"success", "issuccess", "is_success", "ok"})
+_MOBIETT_ANN_FIELDS = ("HAT", "BILGI", "GUNCELLEME_SAATI")
+
+
+def is_utf8_encodable(value: Any) -> bool:
+    """Return True iff value is not a string containing lone Unicode surrogates."""
+    if not isinstance(value, str):
+        return True
+    try:
+        value.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def has_upstream_error_indicator(obj: dict[str, Any]) -> bool:
     """Return True if an upstream JSON object carries an explicit nonempty error indicator."""
-    for err_key in ("error", "Error", "ERROR", "errorMessage", "hata", "HATA"):
-        if err_key in obj:
-            val = obj[err_key]
+    for raw_key, val in obj.items():
+        if not isinstance(raw_key, str):
+            continue
+        lk = raw_key.strip().lower()
+        if lk in _ERROR_VALUE_KEYS:
             if val not in (None, False, "", [], {}):
                 return True
-    if obj.get("isSuccess") is False or obj.get("success") is False:
-        return True
+        elif lk in _ERROR_CODE_KEYS:
+            if val not in (None, False, "", 0, "0", [], {}):
+                return True
+        elif lk in _STATUS_KEYS:
+            if isinstance(val, str) and val.strip().lower() in _STATUS_ERROR_VALUES:
+                return True
+        elif lk in _SUCCESS_BOOL_KEYS:
+            if val is False:
+                return True
     return False
+
+
+def validate_mobiett_announcement_item(item: Any) -> dict[str, str]:
+    """Validate and normalize a single Mobiett `duyuru` record, raising SoapPayloadError on corruption."""
+    if not isinstance(item, dict):
+        raise SoapPayloadError("Malformed Mobiett announcement entry (not an object)")
+    if has_upstream_error_indicator(item):
+        raise SoapPayloadError("Mobiett announcement entry contains upstream error indicator")
+    if not any(field in item for field in _MOBIETT_ANN_FIELDS):
+        raise SoapPayloadError("Unrecognized Mobiett announcement object (missing expected fields)")
+
+    normalized: dict[str, str] = {}
+    for field in _MOBIETT_ANN_FIELDS:
+        val = item.get(field)
+        if val is None:
+            normalized[field] = ""
+            continue
+        if not isinstance(val, str):
+            raise SoapPayloadError(f"Malformed Mobiett announcement field {field}")
+        validate_utf8_text(val, field)
+        normalized[field] = val
+    return normalized
 
 
 def is_valid_coordinates(lat: Any, lon: Any) -> tuple[float, float] | None:
@@ -80,12 +142,17 @@ def is_valid_coordinates(lat: Any, lon: Any) -> tuple[float, float] | None:
 
 
 def is_valid_bus_position(bus: Any) -> bool:
-    """Return True iff bus is a BusPosition with valid non-empty string kapino and valid coordinates."""
+    """Return True iff bus is a serializable BusPosition with valid kapino and coordinates."""
     if not isinstance(bus, BusPosition):
         return False
     if not isinstance(bus.kapino, str) or not bus.kapino.strip():
         return False
-    return is_valid_coordinates(bus.latitude, bus.longitude) is not None
+    if is_valid_coordinates(bus.latitude, bus.longitude) is None:
+        return False
+    for val in bus.model_dump().values():
+        if isinstance(val, str) and not is_utf8_encodable(val):
+            return False
+    return True
 
 
 def _extract_soap_json(xml_text: str, result_tag: str) -> list[dict[str, Any]]:
@@ -161,18 +228,18 @@ def parse_all_fleet_xml(xml_text: str) -> list[BusPosition]:
             operator = operator_raw if isinstance(operator_raw, str) else None
             route_raw = r.get("HatKodu") or r.get("HATKODU") or r.get("hatkodu") or None
             route_code = route_raw if isinstance(route_raw, str) else None
-            result.append(
-                BusPosition(
-                    kapino=kapino,
-                    plate=normalize_plate(r.get("Plaka")),
-                    latitude=latitude,
-                    longitude=longitude,
-                    speed=speed,
-                    operator=operator,
-                    last_seen=last_seen,
-                    route_code=route_code,
-                )
+            bus = BusPosition(
+                kapino=kapino,
+                plate=normalize_plate(r.get("Plaka")),
+                latitude=latitude,
+                longitude=longitude,
+                speed=speed,
+                operator=operator,
+                last_seen=last_seen,
+                route_code=route_code,
             )
+            if is_valid_bus_position(bus):
+                result.append(bus)
         except (TypeError, ValueError, OverflowError):
             continue
     return result
@@ -205,23 +272,23 @@ def parse_route_fleet_xml(xml_text: str) -> list[BusPosition]:
                     break
             last_seen_raw = r.get("son_konum_zamani", "")
             last_seen = last_seen_raw if isinstance(last_seen_raw, str) else ""
-            result.append(
-                BusPosition(
-                    kapino=kapino,
-                    latitude=latitude,
-                    longitude=longitude,
-                    last_seen=last_seen,
-                    route_code=r.get("hatkodu") if isinstance(r.get("hatkodu"), str) else None,
-                    route_name=r.get("hatad") if isinstance(r.get("hatad"), str) else None,
-                    direction=r.get("yon") if isinstance(r.get("yon"), str) else None,
-                    direction_letter=direction_letter,
-                    nearest_stop=(
-                        r.get("yakinDurakKodu")
-                        if isinstance(r.get("yakinDurakKodu"), str)
-                        else None
-                    ),
-                )
+            bus = BusPosition(
+                kapino=kapino,
+                latitude=latitude,
+                longitude=longitude,
+                last_seen=last_seen,
+                route_code=r.get("hatkodu") if isinstance(r.get("hatkodu"), str) else None,
+                route_name=r.get("hatad") if isinstance(r.get("hatad"), str) else None,
+                direction=r.get("yon") if isinstance(r.get("yon"), str) else None,
+                direction_letter=direction_letter,
+                nearest_stop=(
+                    r.get("yakinDurakKodu")
+                    if isinstance(r.get("yakinDurakKodu"), str)
+                    else None
+                ),
             )
+            if is_valid_bus_position(bus):
+                result.append(bus)
         except (TypeError, ValueError, OverflowError):
             continue
     return result
@@ -283,8 +350,12 @@ def parse_routes_from_html(html: str, *, strict: bool = False) -> set[str]:
     if not stripped:
         return set()
 
+    # Present line-item nodes that failed to produce any route code indicate malformed markup
+    if soup.select("div.line-item"):
+        raise SoapPayloadError("Malformed div.line-item markup in GetRouteByStation HTML")
+
     # Recognized empty fragment from IETT RouteStation widget
-    if soup.select_one("div.line-list, div.line-item") is not None:
+    if soup.select_one("div.line-list") is not None:
         return set()
 
     # Any non-empty unrecognized markup (e.g., HTTP 200 service-unavailable / WAF / HTML error shell)
@@ -460,7 +531,9 @@ def parse_route_stops_xml(xml_text: str) -> list[RouteStop]:
 # ---------------------------------------------------------------------------
 
 
-def parse_route_stops_html(html: str, hat_kodu: str = "") -> list[dict[str, Any]]:
+def parse_route_stops_html(
+    html: str, hat_kodu: str = "", *, strict: bool = False
+) -> list[dict[str, Any]]:
     """Parse GetStationForRoute HTML fragment.
 
     Returns a single flat list of stop dicts collected from both direction
@@ -469,8 +542,11 @@ def parse_route_stops_html(html: str, hat_kodu: str = "") -> list[dict[str, Any]
     Coordinates are NOT in the HTML — the caller (IettClient) enriches them
     from the in-memory stop index.
 
-    Each returned dict matches the RouteStop model fields, minus lat/lon.
+    When ``strict=True``, distinguishes recognized empty route-stops markup
+    from HTTP 200 error/WAF HTML pages or malformed ``div.line-pass-item`` nodes.
     """
+    if strict and html is not None:
+        validate_utf8_text(html, "GetStationForRoute HTML")
     soup = BeautifulSoup(html, "html.parser")
     result: list[dict[str, Any]] = []
     for col in soup.select("div.col-md-6"):
@@ -509,7 +585,17 @@ def parse_route_stops_html(html: str, hat_kodu: str = "") -> list[dict[str, Any]
                     "district": district,
                 }
             )
-    return result
+    if result or not strict:
+        return result
+
+    stripped = html.strip()
+    if not stripped:
+        return []
+    if soup.select("div.line-pass-item"):
+        raise SoapPayloadError("Malformed div.line-pass-item markup in GetStationForRoute HTML")
+    if soup.select_one("div.line-pass, div.line-pass-list, div.line-pass-header") is not None:
+        return []
+    raise SoapPayloadError("Unrecognized GetStationForRoute HTML payload (missing route stop markup)")
 
 
 # ---------------------------------------------------------------------------

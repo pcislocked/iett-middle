@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
@@ -29,13 +30,14 @@ from app.services.cache import (
     cache_get_raw_entry,
     cache_peek_unexpired,
     cache_set,
+    record_dep_deadline,
     should_retry_cancelled_future,
     track_background_task,
 )
 from app.services.iett_client import IettApiError, IettClient
 from app.services.iett_parser import (
     SoapPayloadError,
-    has_upstream_error_indicator,
+    validate_mobiett_announcement_item,
     validate_utf8_text,
 )
 from app.services.mobiett_client import MobiettClient
@@ -52,6 +54,10 @@ from app.utils.search_normalize import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _monotonic() -> float:
+    return time.monotonic()
 
 router = APIRouter()
 
@@ -295,7 +301,12 @@ async def get_route_buses(
                 logger.warning("Failed to get route metadata for hat_id: %s", exc)
                 hat_id = None
             if hat_id is not None:
-                from app.deps import get_fleet_generation, get_plate_by_kapino_async, update_fleet
+                from app.deps import (
+                    get_fleet_generation,
+                    get_plate_by_kapino_async,
+                    reconcile_partial_fleet_buses,
+                    update_fleet,
+                )
 
                 fleet_gen_before = get_fleet_generation()
                 buses = await ntcapi_client.get_route_buses_ybs(hat_id, hat_kodu, session)
@@ -309,7 +320,7 @@ async def get_route_buses(
                             if pl:
                                 buses[i] = b.model_copy(update={"plate": pl})
                     update_fleet(buses, is_full_snapshot=False, expected_gen=fleet_gen_before)
-                    return buses
+                    return reconcile_partial_fleet_buses(buses, fleet_gen_before)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "ybs point-passing failed for %s, falling back to SOAP: %s",
@@ -319,7 +330,11 @@ async def get_route_buses(
 
         # ── secondary: IETT SOAP GetHatOtoKonum ────────────────────────────────
         try:
-            from app.deps import get_fleet_generation, update_fleet
+            from app.deps import (
+                get_fleet_generation,
+                reconcile_partial_fleet_buses,
+                update_fleet,
+            )
 
             fleet_gen_soap = get_fleet_generation()
             client = IettClient(session)
@@ -329,7 +344,7 @@ async def get_route_buses(
             )
             if buses:
                 update_fleet(buses, is_full_snapshot=False, expected_gen=fleet_gen_soap)
-                return buses
+                return reconcile_partial_fleet_buses(buses, fleet_gen_soap)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "get_route_buses SOAP failed for %s, falling back to fleet: %s",
@@ -557,8 +572,17 @@ def mark_announcement_input_stale() -> None:
         flag[0] = True
 
 
+@dataclass(frozen=True, slots=True)
+class _GlobalAnnsResult:
+    items: list[dict[str, Any]] | None
+    error: Exception | None
+    fail_gen: int
+    fresh_exp: float | None = None
+    stale_exp: float | None = None
+
+
 _global_anns_lock = LazyLock()
-_global_anns_inflight: asyncio.Future[tuple[list[dict[str, Any]] | None, Exception | None, int]] | None = None
+_global_anns_inflight: asyncio.Future[_GlobalAnnsResult] | None = None
 _global_anns_bg_task: asyncio.Task[None] | None = None
 _global_anns_negative_entry: tuple[Any, float, float, float] | None = None
 _global_anns_fail_gen: int = 0
@@ -566,9 +590,9 @@ _global_anns_last_neg_gen: int = 0
 
 
 async def _fetch_global_anns_shared(
-    *, check_fresh: bool = True
-) -> tuple[list[dict[str, Any]] | None, Exception | None, int]:
-    """Coalesced upstream fetch for global announcements decoupled from caller error policy."""
+    *, check_fresh: bool = True, _allow_expired_retry: bool = True
+) -> _GlobalAnnsResult:
+    """Coalesced upstream fetch for global announcements propagating cache deadlines to followers."""
     global _global_anns_inflight, _global_anns_negative_entry, _global_anns_fail_gen
     key = "routes:announcements:global"
 
@@ -576,7 +600,8 @@ async def _fetch_global_anns_shared(
         if check_fresh:
             cached = await cache_peek_unexpired(key, ignore_entry=_global_anns_negative_entry)
             if cached is not None and cached[1]:
-                return (cached[0], None, 0)
+                _, _, entry = cached
+                return _GlobalAnnsResult(cached[0], None, 0, entry[1], entry[2])
 
         if _global_anns_inflight is not None:
             fut = _global_anns_inflight
@@ -589,7 +614,19 @@ async def _fetch_global_anns_shared(
 
     if not is_leader:
         try:
-            return await asyncio.shield(fut)
+            res = await asyncio.shield(fut)
+            if res.error is None and res.fresh_exp is not None and res.stale_exp is not None:
+                now = _monotonic()
+                if now >= res.stale_exp and _allow_expired_retry:
+                    if _global_anns_inflight is fut:
+                        _global_anns_inflight = None
+                    return await _fetch_global_anns_shared(
+                        check_fresh=check_fresh, _allow_expired_retry=False
+                    )
+                record_dep_deadline(res.fresh_exp, res.stale_exp)
+                if now >= res.fresh_exp:
+                    mark_announcement_input_stale()
+            return res
         except asyncio.CancelledError:
             if should_retry_cancelled_future(fut):
                 return await _fetch_global_anns_shared(check_fresh=check_fresh)
@@ -620,17 +657,22 @@ async def _fetch_global_anns_shared(
                 stale_ttl=settings.cache_stale_ttl,
                 jitter=True,
             )
+            entry = await cache_get_raw_entry(key)
             _global_anns_negative_entry = None
+        fresh_exp = entry[1] if entry is not None else None
+        stale_exp = entry[2] if entry is not None else None
+        res = _GlobalAnnsResult(raw_items, None, 0, fresh_exp, stale_exp)
         if not fut.done():
-            fut.set_result((raw_items, None, 0))
-        return (raw_items, None, 0)
+            fut.set_result(res)
+        return res
     except (IettApiError, asyncio.TimeoutError) as exc:
         async with _global_anns_lock:
             _global_anns_fail_gen += 1
             fail_gen = _global_anns_fail_gen
+        res = _GlobalAnnsResult(None, exc, fail_gen)
         if not fut.done():
-            fut.set_result((None, exc, fail_gen))
-        return (None, exc, fail_gen)
+            fut.set_result(res)
+        return res
     except Exception as exc:
         if not fut.done():
             fut.set_exception(exc)
@@ -644,11 +686,11 @@ async def _fetch_global_anns_shared(
 
 async def _bg_refresh_global_anns() -> None:
     """Background stale-while-revalidate refresh for authoritative global announcements."""
-    _, err, _ = await _fetch_global_anns_shared(check_fresh=False)
-    if err is not None:
+    res = await _fetch_global_anns_shared(check_fresh=False)
+    if res.error is not None:
         logger.warning(
             "Background refresh failed for global announcements: %s. Keeping unexpired stale cache.",
-            err,
+            res.error,
         )
 
 
@@ -684,22 +726,22 @@ async def fetch_filtered_announcements(
                     track_background_task(_global_anns_bg_task)
 
     if cached is None:
-        items, err, fail_gen = await _fetch_global_anns_shared()
-        if err is not None:
+        res = await _fetch_global_anns_shared()
+        if res.error is not None:
             if raise_on_error:
-                raise IettApiError(f"Global announcements fetch failed: {err}") from err
+                raise IettApiError(f"Global announcements fetch failed: {res.error}") from res.error
             async with _global_anns_lock:
                 existing = await cache_peek_unexpired(key)
-                if existing is None and _global_anns_last_neg_gen != fail_gen:
+                if existing is None and _global_anns_last_neg_gen != res.fail_gen:
                     logger.warning(
                         "IETT API failed for global announcements, applying 300s negative cache: %s",
-                        err,
+                        res.error,
                     )
                     await cache_set(key, [], 300)
                     _global_anns_negative_entry = await cache_get_raw_entry(key)
-                    _global_anns_last_neg_gen = fail_gen
+                    _global_anns_last_neg_gen = res.fail_gen
             return []
-        all_anns = items or []
+        all_anns = res.items or []
 
     combined = []
     for ann in all_anns:
@@ -777,18 +819,34 @@ async def get_route_announcements(
                 logger.warning("Failed to get route stops for announcements enrichment: %s", exc)
                 stops_failed = True
 
-            stops_to_check = []
+            stops_to_check: list[str] = []
             if stops:
-                g_stops = [s for s in stops if s["direction"] == "G"]
-                d_stops = [s for s in stops if s["direction"] == "D"]
+                # Group by direction: prefer canonical G/D first, then HTML fallback terminal names
+                # (e.g. "KADIKÖY") so HTML fallback still samples stops for Mobiett enrichment.
+                dir_groups: dict[str, list[dict[str, Any]]] = {}
+                for s in stops:
+                    d_key = str(s.get("direction") or "").strip().upper()
+                    dir_groups.setdefault(d_key, []).append(s)
 
-                # Pick 2nd, 3rd, and 4th stop from each direction
-                # Why [1:4]? We want a few stops near the beginning of the route
-                # to catch route-wide traffic warnings, skipping the 1st (origin)
-                # which might have different properties or be a terminal.
-                for stop_list in (g_stops, d_stops):
-                    if len(stop_list) > 1:
-                        stops_to_check.extend([s["stop_code"] for s in stop_list[1:4]])
+                ordered_groups: list[list[dict[str, Any]]] = []
+                for canonical_dir in ("G", "D"):
+                    if canonical_dir in dir_groups:
+                        ordered_groups.append(dir_groups.pop(canonical_dir))
+                ordered_groups.extend(dir_groups.values())
+
+                def _stop_seq(item: dict[str, Any]) -> int:
+                    seq = item.get("sequence")
+                    return seq if isinstance(seq, int) else 0
+
+                # Pick 2nd, 3rd, and 4th stop from each direction (falling back to 1st if only 1 stop)
+                for stop_list in ordered_groups:
+                    ordered = sorted(stop_list, key=_stop_seq)
+                    if len(ordered) > 1:
+                        stops_to_check.extend(
+                            str(s["stop_code"]) for s in ordered[1:4] if s.get("stop_code")
+                        )
+                    elif len(ordered) == 1 and ordered[0].get("stop_code"):
+                        stops_to_check.append(str(ordered[0]["stop_code"]))
 
             # Deduplicate stops preserving deterministic order
             stops_to_check = list(dict.fromkeys(stops_to_check))
@@ -824,32 +882,16 @@ async def get_route_announcements(
                     stop_malformed = False
                     parsed_for_stop: list[dict[str, Any]] = []
                     for item in res_list:
-                        if not isinstance(item, dict) or has_upstream_error_indicator(item):
-                            stop_malformed = True
-                            break
-                        hat_raw = item.get("HAT")
-                        bilgi_raw = item.get("BILGI")
-                        upd_raw = item.get("GUNCELLEME_SAATI")
-                        if (
-                            (hat_raw is not None and not isinstance(hat_raw, str))
-                            or (bilgi_raw is not None and not isinstance(bilgi_raw, str))
-                            or (upd_raw is not None and not isinstance(upd_raw, str))
-                        ):
-                            stop_malformed = True
-                            break
                         try:
-                            for fname, fval in (
-                                ("HAT", hat_raw),
-                                ("BILGI", bilgi_raw),
-                                ("GUNCELLEME_SAATI", upd_raw),
-                            ):
-                                if fval is not None:
-                                    validate_utf8_text(fval, fname)
+                            clean_item = validate_mobiett_announcement_item(item)
                         except SoapPayloadError:
                             stop_malformed = True
                             break
+                        hat_raw = clean_item["HAT"]
+                        bilgi_raw = clean_item["BILGI"]
+                        upd_raw = clean_item["GUNCELLEME_SAATI"]
                         if hat_raw and _normalize_hat_kodu(hat_raw) == hat_kodu:
-                            msg = fix_encoding(bilgi_raw or "")
+                            msg = fix_encoding(bilgi_raw)
                             if msg:
                                 # Split combined messages by ' | ' if present
                                 for sub_msg in msg.split(" | "):
@@ -860,7 +902,7 @@ async def get_route_announcements(
                                                 "route_code": hat_kodu,
                                                 "route_name": "",
                                                 "type": "Güzergah Duyurusu",
-                                                "updated_at": upd_raw or "",
+                                                "updated_at": upd_raw,
                                                 "message": sub_msg,
                                             }
                                         )
