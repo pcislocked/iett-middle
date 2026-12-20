@@ -20,7 +20,6 @@ import aiohttp
 
 from app.config import settings
 from app.services.normalizers.plate import normalize_plate
-from app.utils.http import read_bounded_text
 from app.utils.lock import LazyLock
 
 if TYPE_CHECKING:
@@ -82,8 +81,7 @@ async def _ensure_token(session: aiohttp.ClientSession) -> str:
                 timeout=aiohttp.ClientTimeout(total=8.0, connect=3.0, sock_connect=3.0),
             ) as resp:
                 if resp.status != 200:
-                    text = await read_bounded_text(resp, max_bytes=64 * 1024)
-                    raise NtcApiError(f"Token fetch failed {resp.status}: {text[:200]}")
+                    raise NtcApiError(f"Token fetch failed {resp.status}")
                 from app.utils.http import read_bounded_json
 
                 data = await read_bounded_json(resp, max_bytes=256 * 1024)
@@ -91,7 +89,7 @@ async def _ensure_token(session: aiohttp.ClientSession) -> str:
                     raise NtcApiError(f"Token response is not a JSON object: {type(data).__name__}")
                 access_token = data.get("access_token")
                 if not isinstance(access_token, str) or not access_token:
-                    keys_summary = sorted(str(k) for k in data.keys())[:10]
+                    keys_summary = sorted(str(k)[:32] for k in data.keys())[:10]
                     raise NtcApiError(
                         f"Token response missing access_token (keys={keys_summary})"
                     )
@@ -160,8 +158,7 @@ async def _call_service(
             if resp.status == 401 and not _retried:
                 retry_401 = True
             elif resp.status != 200:
-                text = await read_bounded_text(resp, max_bytes=64 * 1024)
-                raise NtcApiError(f"Service call '{alias}' failed {resp.status}: {text[:200]}")
+                raise NtcApiError(f"Service call '{alias}' failed {resp.status}")
             else:
                 from app.utils.http import read_bounded_json
 

@@ -387,25 +387,23 @@ _STATION_HEADER_PHRASES = (
     "yaklaşan araçlar",
     "yaklasan araclar",
 )
-_STATION_ERROR_MARKERS = (
-    "hata",
-    "alınamadı",
-    "alinamadi",
-    "ulaşılamadı",
-    "ulasilamadi",
-    "error",
-    "unavailable",
-    "bad gateway",
-    "timeout",
-    "timed out",
-    "bakım",
-    "bakim",
-    "500",
-    "502",
-    "503",
-    "504",
-    "404",
+_STATION_ERROR_WORDS_RE = re.compile(
+    r"(?:"
+    r"\b(?:400|401|403|404|429|500|502|503|504)\b"
+    r"|\b(?:error|unavailable|bad gateway|gateway timeout|timeout|timed out|exception|failed|forbidden|denied)\b"
+    r"|\bhata\w*"
+    r"|\bal[ıi]namad[ıi]\b"
+    r"|\bula[şs][ıi]lamad[ıi]\b"
+    r"|\bbak[ıi]m\w*"
+    r"|\bba[şs]ar[ıi]s[ıi]z\b"
+    r"|\bhizmet\s+d[ıi][şs][ıi]\b"
+    r")",
+    re.IGNORECASE,
 )
+
+
+def _contains_station_error_marker(text: str) -> bool:
+    return bool(text and _STATION_ERROR_WORDS_RE.search(text))
 
 
 def _is_legitimate_empty_station_html(
@@ -420,7 +418,7 @@ def _is_legitimate_empty_station_html(
         for hdr in soup.select(".content-header"):
             hdr_txt = " ".join(hdr.get_text(" ", strip=True).lower().split())
             if not hdr_txt or (
-                not any(err in hdr_txt for err in _STATION_ERROR_MARKERS)
+                not _contains_station_error_marker(hdr_txt)
                 and any(phrase in hdr_txt for phrase in _STATION_HEADER_PHRASES)
             ):
                 valid_header_nodes.add(id(hdr))
@@ -444,6 +442,8 @@ def _is_legitimate_empty_station_html(
                 if txt:
                     parts.append(txt)
     visible = " ".join(parts).lower()
+    if _contains_station_error_marker(visible):
+        return False
     if not visible:
         return True
     return len(visible) <= 200 and any(m in visible for m in _STATION_EMPTY_MARKERS)

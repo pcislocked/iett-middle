@@ -490,8 +490,15 @@ def upsert_vehicles_batch(
     door_clears: list[tuple[float, str]] = []
     targeted_clears: list[tuple[float, str, str]] = []
     wildcard_clears: list[tuple[float, str]] = []
+    displace_other_clears: list[tuple[float, str, str]] = []
     if plate_clears:
         for target_k, expected_p in plate_clears:
+            if isinstance(target_k, str) and target_k.startswith("!"):
+                clean_excl_k = _clean_str(target_k[1:])
+                clean_target_p = _clean_str(expected_p) if expected_p else ""
+                if clean_excl_k and clean_target_p:
+                    displace_other_clears.append((now, clean_target_p, clean_excl_k))
+                continue
             clean_target_k = _clean_str(target_k) if target_k else ""
             clean_target_p = _clean_str(expected_p) if expected_p else ""
             if clean_target_k and clean_target_p:
@@ -501,7 +508,13 @@ def upsert_vehicles_batch(
             elif clean_target_p:
                 wildcard_clears.append((now, clean_target_p))
 
-    if not rows and not door_clears and not targeted_clears and not wildcard_clears:
+    if (
+        not rows
+        and not door_clears
+        and not targeted_clears
+        and not wildcard_clears
+        and not displace_other_clears
+    ):
         return
 
     conn = get_db_connection()
@@ -532,6 +545,15 @@ def upsert_vehicles_batch(
                 WHERE clean_plate = ?;
                 """,
                 wildcard_clears,
+            )
+        if displace_other_clears:
+            conn.executemany(
+                """
+                UPDATE vehicle_cache
+                SET plate = NULL, clean_plate = NULL, updated_at = ?
+                WHERE clean_plate = ? AND clean_kapino != ?;
+                """,
+                displace_other_clears,
             )
         if displace_params:
             conn.executemany(

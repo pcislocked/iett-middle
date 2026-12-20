@@ -133,6 +133,7 @@ class TestV051R16Hardening:
         try:
             deps.record_plate_mapping("C-900", "34 BUSY 99", observation_ts="10:00:30")
             await asyncio.to_thread(entered.wait, 3.0)
+            assert entered.is_set()
 
             # 2. A -> P, then B -> P (A loses P and receives a door-level clear)
             deps.update_fleet(
@@ -241,6 +242,7 @@ class TestV051R16Hardening:
                 is_full_snapshot=False,
             )
             await asyncio.to_thread(entered.wait, 3.0)
+            assert entered.is_set()
 
             # 3. While attempt 1 is blocked, confirm B -> P again (queues newer write seq)
             deps.record_plate_mapping("C-467", "34 WLD 01", observation_ts="10:02:00")

@@ -368,9 +368,14 @@ async def suggest_arac_bus(
             await session.close()
 
     # Fallback to local persistent cache if upstream fails or returns unusable records
-    from app.deps import run_tracked_vehicle_read  # noqa: PLC0415
+    from app.deps import (  # noqa: PLC0415
+        has_conflicting_live_plate_owner,
+        is_vehicle_plate_invalidated,
+        run_tracked_vehicle_read,
+    )
     from app.services.iett_parser import is_utf8_encodable  # noqa: PLC0415
 
+    clean_q = re.sub(r"[^A-Z0-9]", "", q.upper())
     cached_hits = await run_tracked_vehicle_read(vehicle_cache.search_vehicles, q, 20)
     safe_cached: list[dict[str, str]] = []
     for c in cached_hits:
@@ -378,6 +383,16 @@ async def suggest_arac_bus(
         plate_val = _as_str(c.get("plate")) or ""
         if not is_utf8_encodable(door_val) or not is_utf8_encodable(plate_val):
             continue
+        clean_door = re.sub(r"[^A-Z0-9]", "", door_val.upper())
+        clean_plate = re.sub(r"[^A-Z0-9]", "", plate_val.upper())
+        if clean_door and clean_plate and (
+            is_vehicle_plate_invalidated(clean_door)
+            or has_conflicting_live_plate_owner(clean_plate, clean_door)
+        ):
+            # Drop suggestions that only matched an invalidated/conflicting SQLite plate
+            if clean_q and clean_q not in clean_door:
+                continue
+            plate_val = ""
         safe_cached.append(
             {
                 "doorNumber": door_val,

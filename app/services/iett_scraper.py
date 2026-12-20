@@ -42,6 +42,83 @@ _ANNOUNCEMENTS_EMPTY_MARKERS = (
 
 _NON_VISIBLE_TAGS = frozenset({"script", "style", "noscript", "template"})
 _DEPARTURE_CELL_RE = re.compile(r"^((?:[01]\d|2[0-3]):[0-5]\d)(?:\s*\((-\d+)\))?$")
+_VALID_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+_VALID_ITEM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_BAD_PERCENT_ESCAPE_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_HTML_ERROR_WORDS_RE = re.compile(
+    r"(?:"
+    r"\b(?:400|401|403|404|429|500|502|503|504)\b"
+    r"|\b(?:error|unavailable|bad gateway|gateway timeout|timeout|timed out|exception|failed|forbidden|denied)\b"
+    r"|\bhata\w*"
+    r"|\bal[ıi]namad[ıi]\b"
+    r"|\bula[şs][ıi]lamad[ıi]\b"
+    r"|\bbak[ıi]m\w*"
+    r"|\bba[şs]ar[ıi]s[ıi]z\b"
+    r"|\bhizmet\s+d[ıi][şs][ıi]\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _contains_html_error_marker(text: str) -> bool:
+    return bool(text and _HTML_ERROR_WORDS_RE.search(text))
+
+
+def _validate_announcement_href(href: str) -> tuple[str, str]:
+    """Validate announcement href URL syntax and return (resolved_url, item_id) or ('', '')."""
+    from urllib.parse import unquote, urlsplit  # noqa: PLC0415
+
+    if (
+        not href
+        or href.startswith(("#", "//"))
+        or "\\" in href
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in href)
+    ):
+        return "", ""
+
+    try:
+        parsed = urlsplit(href)
+    except ValueError:
+        return "", ""
+
+    scheme = parsed.scheme.lower()
+    if scheme in ("http", "https"):
+        if (
+            not parsed.netloc
+            or "@" in parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return "", ""
+        host = parsed.hostname
+        if not host or not _VALID_HOST_RE.fullmatch(host):
+            return "", ""
+        try:
+            port = parsed.port
+        except ValueError:
+            return "", ""
+        if port is not None and not (1 <= port <= 65535):
+            return "", ""
+        resolved_url = href
+    elif scheme == "" and not parsed.netloc:
+        resolved_url = f"{IETT_BASE_URL}{href}" if href.startswith("/") else f"{IETT_BASE_URL}/{href}"
+    else:
+        return "", ""
+
+    path_part = parsed.path.rstrip("/")
+    cand_id = path_part.split("/")[-1] if path_part else ""
+    if not cand_id or _BAD_PERCENT_ESCAPE_RE.search(cand_id):
+        return "", ""
+    decoded_id = unquote(cand_id)
+    if (
+        not decoded_id
+        or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in decoded_id)
+        or not _VALID_ITEM_ID_RE.fullmatch(decoded_id)
+    ):
+        return "", ""
+    return resolved_url, decoded_id
 
 
 def _extract_visible_text_lower(soup: BeautifulSoup) -> str:
@@ -112,7 +189,11 @@ def _parse_footnotes_html(html: str, *, strict: bool = False) -> dict[str, dict[
 
     if strict and not has_valid_schedule_table:
         visible_lower = _extract_visible_text_lower(soup)
-        if not any(m in visible_lower for m in _FOOTNOTES_EMPTY_MARKERS):
+        if (
+            _contains_html_error_marker(visible_lower)
+            or len(visible_lower) > 200
+            or not any(m in visible_lower for m in _FOOTNOTES_EMPTY_MARKERS)
+        ):
             raise IettApiError("Unrecognized IETT footnotes HTML payload")
 
     return {k: {d: dict(t) for d, t in v.items()} for k, v in mapping.items()}
@@ -278,8 +359,6 @@ def _parse_official_announcements_html(
         elif strict:
             raise IettApiError("Empty totalItems in IETT announcements HTML")
 
-    from urllib.parse import urlsplit  # noqa: PLC0415
-
     rows = soup.select("a.mini-news-row")
 
     items: list[dict[str, str]] = []
@@ -291,24 +370,7 @@ def _parse_official_announcements_html(
         title = info_el.get_text(strip=True) if info_el else ""
         date_str = date_el.get_text(strip=True) if date_el else ""
 
-        url = ""
-        item_id = ""
-        if href and not href.startswith(("#", "//")) and "\\" not in href:
-            parsed = urlsplit(href)
-            scheme = parsed.scheme.lower()
-            if scheme in ("http", "https"):
-                if parsed.netloc and any(ch.isalnum() for ch in parsed.netloc):
-                    path_part = parsed.path.rstrip("/")
-                    cand_id = path_part.split("/")[-1] if path_part else ""
-                    if cand_id and any(ch.isalnum() for ch in cand_id):
-                        url = href
-                        item_id = cand_id
-            elif scheme == "" and not parsed.netloc:
-                path_part = parsed.path.rstrip("/")
-                cand_id = path_part.split("/")[-1] if path_part else ""
-                if cand_id and any(ch.isalnum() for ch in cand_id):
-                    url = f"{IETT_BASE_URL}{href}" if href.startswith("/") else f"{IETT_BASE_URL}/{href}"
-                    item_id = cand_id
+        url, item_id = _validate_announcement_href(href)
 
         if title and url and item_id:
             items.append(
@@ -327,7 +389,11 @@ def _parse_official_announcements_html(
             raise IettApiError("Contradictory IETT official announcements payload: totalItems > 0 with no rows")
         if total_el is None and not items:
             visible_lower = _extract_visible_text_lower(soup)
-            if not any(m in visible_lower for m in _ANNOUNCEMENTS_EMPTY_MARKERS):
+            if (
+                _contains_html_error_marker(visible_lower)
+                or len(visible_lower) > 200
+                or not any(m in visible_lower for m in _ANNOUNCEMENTS_EMPTY_MARKERS)
+            ):
                 raise IettApiError("Unrecognized IETT official announcements HTML payload")
 
     if total_items == 0 and items:

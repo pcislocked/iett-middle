@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from app.config import settings
 from app.deps import (
     get_fleet_generation,
+    get_historical_plate_revision,
     get_plate_mapping_revision,
     get_plates_by_kapinos_async,
     get_session,
@@ -393,6 +394,7 @@ async def get_arrivals(
     key = f"stops:arrivals:{dcode}" + (f":via:{via}" if via else "")
     # Request-local plate memo shared across fetch and response phases so misses never repeat SQLite lookups.
     request_plate_memo: dict[str, str | None] = {}
+    request_plate_memo_rev: dict[str, tuple[int, int]] = {}
 
     async def _fetch():
         session = get_session()
@@ -485,8 +487,12 @@ async def get_arrivals(
             )
             to_batch_lookup = [k for k in unique_kapinos if k not in request_plate_memo]
             if to_batch_lookup:
+                batch_hist_rev = get_historical_plate_revision()
+                batch_plate_rev = get_plate_mapping_revision()
                 batched_plates = await get_plates_by_kapinos_async(to_batch_lookup)
-                request_plate_memo.update(batched_plates)
+                for bk, bpl in batched_plates.items():
+                    request_plate_memo[bk] = bpl
+                    request_plate_memo_rev[bk] = (batch_hist_rev, batch_plate_rev)
 
             missing_plates = [k for k in unique_kapinos if not request_plate_memo.get(k)]
 
@@ -517,6 +523,10 @@ async def get_arrivals(
                     )
                     if accepted:
                         request_plate_memo[k] = accepted
+                        request_plate_memo_rev[k] = (
+                            get_historical_plate_revision(),
+                            get_plate_mapping_revision(),
+                        )
                 except Exception as exc:
                     logger.debug("Failed to resolve plate for %s: %s", k, exc)
 
@@ -529,9 +539,20 @@ async def get_arrivals(
                 k = a.get("kapino")
                 if k:
                     # Revalidate authoritative plate ownership before caching enriched arrivals
-                    pl = resolve_valid_plate_for_response(k, a.get("plate"), request_plate_memo.get(k))
+                    memo_revs = request_plate_memo_rev.get(k)
+                    pl = resolve_valid_plate_for_response(
+                        k,
+                        a.get("plate"),
+                        request_plate_memo.get(k),
+                        memo_hist_rev=memo_revs[0] if memo_revs else None,
+                        memo_plate_rev=memo_revs[1] if memo_revs else None,
+                    )
                     a["plate"] = pl
                     request_plate_memo[k] = pl
+                    request_plate_memo_rev[k] = (
+                        get_historical_plate_revision(),
+                        get_plate_mapping_revision(),
+                    )
 
             canonical = [
                 clean for c in canonical if (clean := _sanitize_canonical_arrival(c)) is not None
@@ -635,14 +656,24 @@ async def get_arrivals(
         )
     )
     if response_missing:
-        request_plate_memo.update(await get_plates_by_kapinos_async(response_missing))
+        resp_hist_rev = get_historical_plate_revision()
+        resp_plate_rev = get_plate_mapping_revision()
+        resp_batched = await get_plates_by_kapinos_async(response_missing)
+        for rk, rpl in resp_batched.items():
+            request_plate_memo[rk] = rpl
+            request_plate_memo_rev[rk] = (resp_hist_rev, resp_plate_rev)
 
     result = []
     for a in arrivals_data:
         kapino = a.get("kapino")
+        memo_revs = request_plate_memo_rev.get(kapino) if kapino else None
         plate = (
             resolve_valid_plate_for_response(
-                kapino, a.get("plate"), request_plate_memo.get(kapino)
+                kapino,
+                a.get("plate"),
+                request_plate_memo.get(kapino),
+                memo_hist_rev=memo_revs[0] if memo_revs else None,
+                memo_plate_rev=memo_revs[1] if memo_revs else None,
             )
             if kapino
             else a.get("plate")

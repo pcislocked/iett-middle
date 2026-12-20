@@ -110,7 +110,11 @@ _known_plate_is_historical: set[str] = set()
 _historical_plate_owners: dict[str, set[str]] = {}
 _historical_mapping_rev: int = 0
 _historical_plate_rev: dict[str, int] = {}
-_plate_invalidated_clean_ks: set[str] = set()
+_plate_invalidated_clean_ks: dict[str, None] = {}
+# Ordered sets of inactive eviction candidates for O(1) mixed-workload capacity reconciliation
+_inactive_known_hist_ks: dict[str, None] = {}
+_inactive_known_live_ks: dict[str, None] = {}
+_inactive_persisted_ks: dict[str, None] = {}
 # clean_plate -> (plate_rev, fleet_gen, last_obs_ts, obs_mono, last_owner_clean_k)
 _plate_last_displacement: dict[str, tuple[int, int, str | None, float, str | None]] = {}
 # clean_plate -> last vehicle clean_kapino that authoritatively claimed clean_plate (live or ARAC)
@@ -138,6 +142,7 @@ _plate_persist_task: asyncio.Task[None] | None = None
 _active_plate_worker_fut: asyncio.Future[None] | None = None
 _active_vehicle_read_futs: set[asyncio.Future[Any]] = set()
 _plate_persist_closed: bool = False
+_plate_persist_shutting_down: bool = False
 _plate_store_epoch: int = 0
 
 
@@ -169,15 +174,17 @@ def get_historical_plate_revision() -> int:
 
 def reopen_plate_writes() -> None:
     """Allow serialized SQLite plate writes after app startup / test reset."""
-    global _plate_persist_closed  # noqa: PLW0603
+    global _plate_persist_closed, _plate_persist_shutting_down  # noqa: PLW0603
     _plate_persist_closed = False
+    _plate_persist_shutting_down = False
 
 
 def clear_fleet_store() -> None:
     """Clear all in-memory fleet state (used for test teardown)."""
     global _fleet_updated_at, _fleet_updated_at_mono, _fleet_update_gen, _full_snapshot_gen
     global _plate_persist_seq, _plate_persist_task, _active_plate_worker_fut
-    global _plate_persist_closed, _plate_store_epoch, _plate_mapping_rev, _historical_mapping_rev
+    global _plate_persist_closed, _plate_persist_shutting_down, _plate_store_epoch
+    global _plate_mapping_rev, _historical_mapping_rev
     global _plate_persist_consecutive_failures, _plate_persist_retry_timer
     _fleet_updated_at = _fleet_updated_at_mono = None
     _fleet_update_gen = 0
@@ -186,6 +193,7 @@ def clear_fleet_store() -> None:
     _historical_mapping_rev = 0
     _plate_persist_seq = 0
     _plate_persist_closed = False
+    _plate_persist_shutting_down = False
     _plate_persist_consecutive_failures = 0
     _plate_store_epoch += 1
     if _plate_persist_retry_timer is not None:
@@ -215,6 +223,9 @@ def clear_fleet_store() -> None:
     _historical_plate_owners.clear()
     _historical_plate_rev.clear()
     _plate_invalidated_clean_ks.clear()
+    _inactive_known_hist_ks.clear()
+    _inactive_known_live_ks.clear()
+    _inactive_persisted_ks.clear()
     _plate_last_displacement.clear()
     _plate_last_claimant.clear()
     _live_plate_owner.clear()
@@ -228,6 +239,32 @@ def clear_fleet_store() -> None:
     _pending_plate_clears.clear()
     _deferred_plate_clears.clear()
     _plate_clear_retry_counts.clear()
+
+
+def _sync_known_inactive_index(clean_k: str) -> None:
+    """Keep inactive known-plate eviction pools synchronized in O(1)."""
+    if not clean_k:
+        return
+    _inactive_known_hist_ks.pop(clean_k, None)
+    _inactive_known_live_ks.pop(clean_k, None)
+    if clean_k in _known_plate_mappings and clean_k not in _clean_fleet:
+        if clean_k in _known_plate_is_historical:
+            _inactive_known_hist_ks[clean_k] = None
+        else:
+            _inactive_known_live_ks[clean_k] = None
+
+
+def _sync_persisted_inactive_index(clean_k: str) -> None:
+    """Keep inactive persisted write-suppression eviction pool synchronized in O(1)."""
+    if not clean_k:
+        return
+    _inactive_persisted_ks.pop(clean_k, None)
+    if (
+        clean_k in _persisted_plate_mappings
+        and clean_k not in _clean_fleet
+        and clean_k not in _pending_plate_writes
+    ):
+        _inactive_persisted_ks[clean_k] = None
 
 
 def _add_historical_plate_owner(clean_k: str, clean_p: str) -> None:
@@ -378,9 +415,11 @@ def _mark_vehicle_plate_invalidated(clean_k: str) -> None:
         return
     _historical_mapping_rev += 1
     _set_historical_plate_rev(clean_k, _historical_mapping_rev)
-    if len(_plate_invalidated_clean_ks) >= _MAX_KNOWN_PLATE_MAPPINGS:
-        _plate_invalidated_clean_ks.clear()
-    _plate_invalidated_clean_ks.add(clean_k)
+    if clean_k in _plate_invalidated_clean_ks:
+        _plate_invalidated_clean_ks.pop(clean_k, None)
+    else:
+        _trim_bounded_dict(_plate_invalidated_clean_ks, _MAX_KNOWN_PLATE_MAPPINGS)
+    _plate_invalidated_clean_ks[clean_k] = None
 
 
 def _evict_persisted_plate_entry(clean_k: str, expected_clean_p: str = "") -> None:
@@ -391,6 +430,7 @@ def _evict_persisted_plate_entry(clean_k: str, expected_clean_p: str = "") -> No
         if not expected_clean_p or pers_cp == expected_clean_p:
             _persisted_plate_mappings.pop(clean_k, None)
             _persisted_plate_seq.pop(clean_k, None)
+            _sync_persisted_inactive_index(clean_k)
             if pers_cp and _persisted_plate_owner.get(pers_cp) == clean_k:
                 _persisted_plate_owner.pop(pers_cp, None)
     if expected_clean_p and _persisted_plate_owner.get(expected_clean_p) == clean_k:
@@ -399,6 +439,8 @@ def _evict_persisted_plate_entry(clean_k: str, expected_clean_p: str = "") -> No
 
 def _has_outstanding_plate_clear(clean_k: str, clean_p: str) -> bool:
     """Return True if any pending or deferred SQLite clear affects *clean_k* or *clean_p*."""
+    if not _pending_plate_clears and not _deferred_plate_clears:
+        return False
     pairs: list[tuple[str, str]] = []
     if clean_k:
         pairs.append((clean_k, ""))
@@ -406,7 +448,14 @@ def _has_outstanding_plate_clear(clean_k: str, clean_p: str) -> bool:
         pairs.append((clean_k, clean_p))
     if clean_p:
         pairs.append(("", clean_p))
-    return any(p in _pending_plate_clears or p in _deferred_plate_clears for p in pairs)
+    if any(p in _pending_plate_clears or p in _deferred_plate_clears for p in pairs):
+        return True
+    if clean_p:
+        for store in (_pending_plate_clears, _deferred_plate_clears):
+            for tk, cp in store:
+                if cp == clean_p and tk.startswith("!") and tk[1:] != clean_k:
+                    return True
+    return False
 
 
 def _should_persist_plate_write(clean_k: str, norm_p: str) -> bool:
@@ -453,11 +502,19 @@ def _queue_plate_clear(target_clean_k: str, clean_p: str) -> int:
     return seq
 
 
-def _clear_vehicle_plate_in_ram(clean_k: str, expected_clean_p: str = "") -> set[str]:
-    """Clear a displaced or obsolete plate assignment for *clean_k* across all RAM indexes.
+def _clear_vehicle_plate_in_ram(
+    clean_k: str,
+    expected_clean_p: str = "",
+    *,
+    mark_invalidated: bool = True,
+) -> set[str]:
+    """Clear a displaced or expired plate assignment for *clean_k* across all RAM indexes.
 
+    Set ``mark_invalidated=False`` for ordinary RAM TTL expiration so valid SQLite
+    historical fallback survives while still advancing per-vehicle revision guards.
     Returns the set of normalized plates cleared from *clean_k*.
     """
+    global _historical_mapping_rev  # noqa: PLW0603
     cleared_plates: set[str] = set()
     prev_known = _known_plate_mappings.get(clean_k)
     prev_known_clean = _CLEAN_ID_RE.sub("", prev_known.upper()) if isinstance(prev_known, str) else ""
@@ -471,6 +528,7 @@ def _clear_vehicle_plate_in_ram(clean_k: str, expected_clean_p: str = "") -> set
         _known_plate_obs_ts.pop(clean_k, None)
         _known_plate_obs_mono.pop(clean_k, None)
         _known_plate_rev.pop(clean_k, None)
+        _sync_known_inactive_index(clean_k)
     bus = _clean_fleet.get(clean_k)
     if bus is not None:
         bus_pl = bus.get("plate")
@@ -495,7 +553,11 @@ def _clear_vehicle_plate_in_ram(clean_k: str, expected_clean_p: str = "") -> set
                 cleared_plates.add(expected_clean_p)
                 _plate_fleet.pop(expected_clean_p, None)
     if clean_k and (cleared_plates or not expected_clean_p):
-        _mark_vehicle_plate_invalidated(clean_k)
+        if mark_invalidated:
+            _mark_vehicle_plate_invalidated(clean_k)
+        else:
+            _historical_mapping_rev += 1
+            _set_historical_plate_rev(clean_k, _historical_mapping_rev)
     return cleared_plates
 
 
@@ -513,7 +575,17 @@ def _can_record_persisted_plate(clean_k: str, clean_p: str, write_seq: int) -> b
 
 def _reconcile_completed_plate_clear(target_k: str, clean_p: str, clear_seq: int) -> None:
     """Reconcile write-suppression maps when a SQLite plate clear commits in transaction order."""
-    if target_k and clean_p:
+    if target_k.startswith("!") and clean_p:
+        excl_k = target_k[1:]
+        owner_k = _persisted_plate_owner.get(clean_p)
+        if owner_k and owner_k != excl_k and _persisted_plate_seq.get(owner_k, 0) <= clear_seq:
+            _persisted_plate_owner.pop(clean_p, None)
+            owner_p = _persisted_plate_mappings.get(owner_k)
+            if isinstance(owner_p, str) and _CLEAN_ID_RE.sub("", owner_p.upper()) == clean_p:
+                _persisted_plate_mappings.pop(owner_k, None)
+                _persisted_plate_seq.pop(owner_k, None)
+                _sync_persisted_inactive_index(owner_k)
+    elif target_k and clean_p:
         pers_p = _persisted_plate_mappings.get(target_k)
         if (
             isinstance(pers_p, str)
@@ -522,12 +594,14 @@ def _reconcile_completed_plate_clear(target_k: str, clean_p: str, clear_seq: int
         ):
             _persisted_plate_mappings.pop(target_k, None)
             _persisted_plate_seq.pop(target_k, None)
+            _sync_persisted_inactive_index(target_k)
             if _persisted_plate_owner.get(clean_p) == target_k:
                 _persisted_plate_owner.pop(clean_p, None)
     elif target_k:
         if _persisted_plate_seq.get(target_k, 0) <= clear_seq:
             pers_p = _persisted_plate_mappings.pop(target_k, None)
             _persisted_plate_seq.pop(target_k, None)
+            _sync_persisted_inactive_index(target_k)
             if isinstance(pers_p, str) and pers_p:
                 pers_cp = _CLEAN_ID_RE.sub("", pers_p.upper())
                 if pers_cp and _persisted_plate_owner.get(pers_cp) == target_k:
@@ -540,6 +614,7 @@ def _reconcile_completed_plate_clear(target_k: str, clean_p: str, clear_seq: int
             if isinstance(owner_p, str) and _CLEAN_ID_RE.sub("", owner_p.upper()) == clean_p:
                 _persisted_plate_mappings.pop(owner_k, None)
                 _persisted_plate_seq.pop(owner_k, None)
+                _sync_persisted_inactive_index(owner_k)
 
 
 def _record_persisted_plate_owner(clean_k: str, plate: str, seq: int = 0) -> None:
@@ -563,10 +638,12 @@ def _record_persisted_plate_owner(clean_k: str, plate: str, seq: int = 0) -> Non
             ):
                 _persisted_plate_mappings.pop(prev_owner, None)
                 _persisted_plate_seq.pop(prev_owner, None)
+                _sync_persisted_inactive_index(prev_owner)
         _persisted_plate_owner[clean_p] = clean_k
     _persisted_plate_mappings[clean_k] = plate
     if seq > 0:
         _persisted_plate_seq[clean_k] = max(seq, _persisted_plate_seq.get(clean_k, 0))
+    _sync_persisted_inactive_index(clean_k)
 
 
 def _evict_persisted_and_pending_plate(clean_k: str, expected_clean_p: str = "") -> None:
@@ -596,6 +673,7 @@ def _evict_persisted_and_pending_plate(clean_k: str, expected_clean_p: str = "")
             _persisted_plate_owner.pop(expected_clean_p, None)
         if _pending_plate_owner.get(expected_clean_p) == clean_k:
             _pending_plate_owner.pop(expected_clean_p, None)
+    _sync_persisted_inactive_index(clean_k)
 
 
 def _has_conflicting_live_plate_owner(clean_p: str, clean_k: str) -> bool:
@@ -618,6 +696,11 @@ def has_conflicting_live_plate_owner(clean_p: str, clean_k: str) -> bool:
     return _has_conflicting_live_plate_owner(clean_p, clean_k)
 
 
+def is_vehicle_plate_invalidated(clean_k: str) -> bool:
+    """Public check: return True if *clean_k*'s plate ownership was invalidated without a replacement."""
+    return bool(clean_k and clean_k in _plate_invalidated_clean_ks)
+
+
 def has_any_plate_owner(clean_p: str) -> bool:
     """Public check: return True if *clean_p* has any known live, historical, or claimed owner."""
     if not clean_p:
@@ -628,8 +711,13 @@ def has_any_plate_owner(clean_p: str) -> bool:
     return bool(owners)
 
 
-def is_plate_owner_valid_for_lookup(clean_p: str, clean_k: str) -> bool:
-    """Validate both plate-to-door and door-to-plate ownership for direct ARAC plate matching."""
+def is_plate_owner_valid_for_lookup(
+    clean_p: str,
+    clean_k: str,
+    *,
+    bus: dict[str, Any] | None = None,
+) -> bool:
+    """Centralized invalidation-aware ownership validator across forward, reverse, and ARAC lookups."""
     if not clean_p or not clean_k:
         return False
     if (
@@ -638,11 +726,20 @@ def is_plate_owner_valid_for_lookup(clean_p: str, clean_k: str) -> bool:
         or _has_conflicting_plate_claimant(clean_p, clean_k)
     ):
         return False
-    door_plate = get_in_memory_plate_by_kapino(clean_k)
-    if isinstance(door_plate, str) and door_plate.strip():
-        door_clean_p = _CLEAN_ID_RE.sub("", door_plate.upper())
-        if door_clean_p and door_clean_p != clean_p:
+    active_plate: Any = bus.get("plate") if bus is not None else None
+    if not isinstance(active_plate, str) or not active_plate.strip():
+        active_plate = get_in_memory_plate_by_kapino(clean_k)
+    if isinstance(active_plate, str) and active_plate.strip():
+        active_clean_p = _CLEAN_ID_RE.sub("", active_plate.upper())
+        if active_clean_p and active_clean_p != clean_p:
             return False
+        if active_clean_p == clean_p:
+            return True
+    # No authoritative RAM plate for clean_k: reject invalidated doors or un-persisted clears
+    if clean_k in _plate_invalidated_clean_ks:
+        return False
+    if _has_outstanding_plate_clear(clean_k, clean_p):
+        return False
     return True
 
 
@@ -787,8 +884,9 @@ def _commit_live_plate_observation(
     _release_live_plate_owner(prev_known, clean_k, clean_p)
     _release_live_plate_owner(prev_bus_plate, clean_k, clean_p)
     _claim_live_plate_ownership(clean_p, clean_k, fleet_gen=fleet_gen, now=now)
-    _plate_invalidated_clean_ks.discard(clean_k)
+    _plate_invalidated_clean_ks.pop(clean_k, None)
     _known_plate_mappings[clean_k] = norm_p
+    _sync_known_inactive_index(clean_k)
 
     ts_advanced = False
     if obs_ts_clean is not None:
@@ -845,8 +943,11 @@ def resolve_valid_plate_for_response(
     kapino: str | None,
     cached_plate: str | None = None,
     memo_plate: str | None = None,
+    *,
+    memo_hist_rev: int | None = None,
+    memo_plate_rev: int | None = None,
 ) -> str | None:
-    """Validate and resolve the current plate for *kapino*, stripping displaced/conflicting aliases."""
+    """Validate and resolve the current plate for *kapino*, stripping displaced/invalidated aliases."""
     from app.services.iett_parser import is_utf8_encodable  # noqa: PLC0415
 
     if not isinstance(kapino, str) or not kapino.strip():
@@ -859,17 +960,24 @@ def resolve_valid_plate_for_response(
     if live_pl and is_utf8_encodable(live_pl):
         return live_pl
 
-    # Never resurrect a stale cached plate for a vehicle whose prior plate was explicitly cleared/displaced
-    candidates = (memo_plate,) if clean_k in _plate_invalidated_clean_ks else (cached_plate, memo_plate)
-    for cand in candidates:
+    # Never resurrect any cached or memoized plate for a vehicle whose ownership was invalidated
+    if clean_k in _plate_invalidated_clean_ks:
+        return None
+
+    memo_valid = memo_plate
+    if memo_valid is not None:
+        if memo_hist_rev is not None and _historical_plate_rev.get(clean_k, 0) > memo_hist_rev:
+            memo_valid = None
+        elif memo_plate_rev is not None and (
+            _known_plate_rev.get(clean_k, 0) > memo_plate_rev
+            or _vehicle_plate_floor.get(clean_k, (0, 0, None, 0.0))[0] > memo_plate_rev
+        ):
+            memo_valid = None
+
+    for cand in (cached_plate, memo_valid):
         if isinstance(cand, str) and cand.strip() and is_utf8_encodable(cand):
             clean_p = _CLEAN_ID_RE.sub("", cand.upper())
-            if (
-                clean_p
-                and not _has_conflicting_live_plate_owner(clean_p, clean_k)
-                and not _has_conflicting_historical_plate_owner(clean_p, clean_k)
-                and not _has_conflicting_plate_claimant(clean_p, clean_k)
-            ):
+            if clean_p and is_plate_owner_valid_for_lookup(clean_p, clean_k):
                 return cand
     return None
 
@@ -908,21 +1016,10 @@ def get_fleet_snapshot() -> list[dict[str, Any]]:
 def _sqlite_fallback_alias_valid(
     clean_q: str, canonical_clean: str, bus: dict[str, Any]
 ) -> bool:
-    """Reject stale SQLite plate aliases that contradict an active vehicle's current plate."""
+    """Reject stale or invalidated SQLite plate aliases while preserving direct door matching."""
     if clean_q == canonical_clean:
         return True
-    if _has_conflicting_live_plate_owner(clean_q, canonical_clean):
-        return False
-    if _has_conflicting_historical_plate_owner(clean_q, canonical_clean):
-        return False
-    if _has_conflicting_plate_claimant(clean_q, canonical_clean):
-        return False
-    active_plate = bus.get("plate") or _known_plate_mappings.get(canonical_clean)
-    if isinstance(active_plate, str) and active_plate.strip():
-        clean_active_p = re.sub(r"[^A-Z0-9]", "", active_plate.upper())
-        if clean_active_p and clean_active_p != clean_q:
-            return False
-    return True
+    return is_plate_owner_valid_for_lookup(clean_q, canonical_clean, bus=bus)
 
 
 def find_bus_in_fleet(
@@ -1006,6 +1103,8 @@ async def find_bus_in_fleet_async(
         try:
             from app.services import vehicle_cache
 
+            hist_rev_before = _historical_mapping_rev
+            plate_rev_before = _plate_mapping_rev
             veh = await run_tracked_vehicle_read(vehicle_cache.get_vehicle, clean_q)
             if veh:
                 canonical_clean = veh.get("clean_kapino")
@@ -1013,6 +1112,16 @@ async def find_bus_in_fleet_async(
                     for b in snapshot:
                         k = str(b.get("kapino") or "")
                         if re.sub(r"[^A-Z0-9]", "", k.upper()) == canonical_clean:
+                            if clean_q == canonical_clean:
+                                return b, b.get("kapino")
+                            ram_pl = get_in_memory_plate_by_kapino(canonical_clean)
+                            ram_clean_p = _CLEAN_ID_RE.sub("", ram_pl.upper()) if ram_pl else ""
+                            if ram_clean_p != clean_q and (
+                                _historical_plate_rev.get(canonical_clean, 0) > hist_rev_before
+                                or _vehicle_plate_floor.get(canonical_clean, (0, 0, None, 0.0))[0]
+                                > plate_rev_before
+                            ):
+                                continue
                             if _sqlite_fallback_alias_valid(clean_q, canonical_clean, b):
                                 return b, b.get("kapino")
         except Exception:
@@ -1026,13 +1135,25 @@ async def find_bus_in_fleet_async(
     try:
         from app.services import vehicle_cache
 
+        hist_rev_before = _historical_mapping_rev
+        plate_rev_before = _plate_mapping_rev
         veh = await run_tracked_vehicle_read(vehicle_cache.get_vehicle, clean_q)
         if veh:
             canonical_clean = veh.get("clean_kapino")
             if canonical_clean:
                 bus = _clean_fleet.get(canonical_clean)
-                if bus and _sqlite_fallback_alias_valid(clean_q, canonical_clean, bus):
-                    return bus, bus.get("kapino")
+                if bus:
+                    if clean_q == canonical_clean:
+                        return bus, bus.get("kapino")
+                    ram_pl = get_in_memory_plate_by_kapino(canonical_clean)
+                    ram_clean_p = _CLEAN_ID_RE.sub("", ram_pl.upper()) if ram_pl else ""
+                    if ram_clean_p == clean_q or (
+                        _historical_plate_rev.get(canonical_clean, 0) <= hist_rev_before
+                        and _vehicle_plate_floor.get(canonical_clean, (0, 0, None, 0.0))[0]
+                        <= plate_rev_before
+                    ):
+                        if _sqlite_fallback_alias_valid(clean_q, canonical_clean, bus):
+                            return bus, bus.get("kapino")
     except Exception:
         pass
 
@@ -1120,18 +1241,15 @@ def get_plate_by_kapino(kapino: str) -> str | None:
 
     clean_k = re.sub(r"[^A-Z0-9]", "", kapino.upper())
     if clean_k:
+        if clean_k in _plate_invalidated_clean_ks:
+            return None
         from app.services import vehicle_cache  # noqa: PLC0415
 
         veh = vehicle_cache.get_vehicle(clean_k)
         if veh and veh.get("plate"):
             veh_plate = str(veh["plate"])
             clean_p = _CLEAN_ID_RE.sub("", veh_plate.upper())
-            if (
-                clean_p
-                and not _has_conflicting_live_plate_owner(clean_p, clean_k)
-                and not _has_conflicting_historical_plate_owner(clean_p, clean_k)
-                and not _has_conflicting_plate_claimant(clean_p, clean_k)
-            ):
+            if clean_p and is_plate_owner_valid_for_lookup(clean_p, clean_k):
                 return veh_plate
 
     return None
@@ -1147,6 +1265,8 @@ async def get_plate_by_kapino_async(kapino: str) -> str | None:
 
     clean_k = re.sub(r"[^A-Z0-9]", "", kapino.upper())
     if clean_k:
+        if clean_k in _plate_invalidated_clean_ks:
+            return None
         from app.services import vehicle_cache  # noqa: PLC0415
 
         hist_rev_before = _historical_mapping_rev
@@ -1158,17 +1278,14 @@ async def get_plate_by_kapino_async(kapino: str) -> str | None:
         if (
             _historical_plate_rev.get(clean_k, 0) > hist_rev_before
             or _known_plate_rev.get(clean_k, 0) > plate_rev_before
+            or _vehicle_plate_floor.get(clean_k, (0, 0, None, 0.0))[0] > plate_rev_before
+            or clean_k in _plate_invalidated_clean_ks
         ):
             return None
         if veh and veh.get("plate"):
             veh_plate = str(veh["plate"])
             clean_p = _CLEAN_ID_RE.sub("", veh_plate.upper())
-            if (
-                clean_p
-                and not _has_conflicting_live_plate_owner(clean_p, clean_k)
-                and not _has_conflicting_historical_plate_owner(clean_p, clean_k)
-                and not _has_conflicting_plate_claimant(clean_p, clean_k)
-            ):
+            if clean_p and is_plate_owner_valid_for_lookup(clean_p, clean_k):
                 return veh_plate
 
     return None
@@ -1251,11 +1368,7 @@ async def get_plates_by_kapinos_async(kapinos: list[str]) -> dict[str, str | Non
                 hist_plate = veh.get("plate") if veh else None
                 if isinstance(hist_plate, str) and hist_plate:
                     hist_clean_p = _CLEAN_ID_RE.sub("", hist_plate.upper())
-                    if hist_clean_p and (
-                        _has_conflicting_live_plate_owner(hist_clean_p, clean_k)
-                        or _has_conflicting_historical_plate_owner(hist_clean_p, clean_k)
-                        or _has_conflicting_plate_claimant(hist_clean_p, clean_k)
-                    ):
+                    if not hist_clean_p or not is_plate_owner_valid_for_lookup(hist_clean_p, clean_k):
                         hist_plate = None
                 if hist_plate:
                     for orig_k in orig_keys:
@@ -1292,29 +1405,47 @@ def _reconcile_plate_mapping_capacity(
 ) -> None:
     """Reconcile RAM plate mapping tables to bounded capacity while exempting active fleet owners.
 
-    O(1) no-op during oversized snapshots when every entry belongs to the active fleet;
-    immediately reclaims inactive entries in a single linear pass once fleet membership contracts.
+    Uses O(1) inactive eviction pools to avoid rescanning protected active fleet entries under
+    mixed active + ARAC workloads, with a defensive fallback scan only if pools under-supply.
     """
     active_floor = max(_MAX_KNOWN_PLATE_MAPPINGS, len(_clean_fleet))
-    limit = active_floor - 1 if (reserve_slot and active_floor == _MAX_KNOWN_PLATE_MAPPINGS) else active_floor
+    limit = active_floor - 1 if (reserve_slot and len(_clean_fleet) < _MAX_KNOWN_PLATE_MAPPINGS) else active_floor
     if len(_known_plate_mappings) <= limit:
         return
     overflow = len(_known_plate_mappings) - limit
     target_drop = max(overflow, max(1, _MAX_KNOWN_PLATE_MAPPINGS // 10)) if reserve_slot else overflow
 
-    hist_inactive: list[str] = []
-    other_inactive: list[str] = []
-    for k in _known_plate_mappings:
-        if k == protected_clean_k or k in _clean_fleet:
-            continue
-        if k in _known_plate_is_historical:
-            hist_inactive.append(k)
-            if len(hist_inactive) >= target_drop:
-                break
-        elif len(hist_inactive) + len(other_inactive) < target_drop:
-            other_inactive.append(k)
+    to_evict: list[str] = []
+    for pool in (_inactive_known_hist_ks, _inactive_known_live_ks):
+        while pool and len(to_evict) < target_drop:
+            cand_k = next(iter(pool))
+            if cand_k == protected_clean_k:
+                if len(pool) == 1:
+                    break
+                pool.pop(cand_k, None)
+                pool[cand_k] = None
+                continue
+            pool.pop(cand_k, None)
+            if cand_k in _known_plate_mappings and cand_k not in _clean_fleet:
+                to_evict.append(cand_k)
 
-    to_evict = (hist_inactive + other_inactive)[:target_drop]
+    # Defensive fallback only when external/test direct dict mutations bypassed inactive pools
+    if len(to_evict) < overflow:
+        needed = target_drop - len(to_evict)
+        evict_set = set(to_evict)
+        hist_inactive: list[str] = []
+        other_inactive: list[str] = []
+        for k in _known_plate_mappings:
+            if k == protected_clean_k or k in _clean_fleet or k in evict_set:
+                continue
+            if k in _known_plate_is_historical:
+                hist_inactive.append(k)
+                if len(hist_inactive) >= needed:
+                    break
+            elif len(hist_inactive) + len(other_inactive) < needed:
+                other_inactive.append(k)
+        to_evict.extend((hist_inactive + other_inactive)[:needed])
+
     for old_k in to_evict:
         evicted_pl = _known_plate_mappings.pop(old_k, None)
         _discard_historical_plate_owner(old_k, evicted_pl)
@@ -1323,6 +1454,7 @@ def _reconcile_plate_mapping_capacity(
         _known_plate_obs_ts.pop(old_k, None)
         _known_plate_obs_mono.pop(old_k, None)
         _known_plate_rev.pop(old_k, None)
+        _sync_known_inactive_index(old_k)
         if old_k not in _pending_plate_writes:
             _evict_persisted_plate_entry(old_k)
 
@@ -1339,22 +1471,40 @@ def _reconcile_persisted_plate_capacity(
     *,
     reserve_slot: bool = False,
 ) -> None:
-    """Reconcile persisted write-suppression maps in one linear pass, exempting active/pending owners."""
+    """Reconcile persisted write-suppression maps via O(1) inactive pool, exempting active/pending."""
     protected_count = len(_clean_fleet) + len(_pending_plate_writes)
     active_floor = max(_MAX_KNOWN_PLATE_MAPPINGS, protected_count)
-    limit = active_floor - 1 if (reserve_slot and active_floor == _MAX_KNOWN_PLATE_MAPPINGS) else active_floor
+    limit = active_floor - 1 if (reserve_slot and protected_count < _MAX_KNOWN_PLATE_MAPPINGS) else active_floor
     if len(_persisted_plate_mappings) <= limit:
         return
     overflow = len(_persisted_plate_mappings) - limit
     target_drop = max(overflow, max(1, _MAX_KNOWN_PLATE_MAPPINGS // 10)) if reserve_slot else overflow
 
     evict_candidates: list[str] = []
-    for k in _persisted_plate_mappings:
-        if k == protected_clean_k or k in _clean_fleet or k in _pending_plate_writes:
+    while _inactive_persisted_ks and len(evict_candidates) < target_drop:
+        cand_k = next(iter(_inactive_persisted_ks))
+        if cand_k == protected_clean_k:
+            if len(_inactive_persisted_ks) == 1:
+                break
+            _inactive_persisted_ks.pop(cand_k, None)
+            _inactive_persisted_ks[cand_k] = None
             continue
-        evict_candidates.append(k)
-        if len(evict_candidates) >= target_drop:
-            break
+        _inactive_persisted_ks.pop(cand_k, None)
+        if (
+            cand_k in _persisted_plate_mappings
+            and cand_k not in _clean_fleet
+            and cand_k not in _pending_plate_writes
+        ):
+            evict_candidates.append(cand_k)
+
+    if len(evict_candidates) < overflow:
+        evict_set = set(evict_candidates)
+        for k in _persisted_plate_mappings:
+            if k == protected_clean_k or k in _clean_fleet or k in _pending_plate_writes or k in evict_set:
+                continue
+            evict_candidates.append(k)
+            if len(evict_candidates) >= target_drop:
+                break
 
     for old_k in evict_candidates:
         _evict_persisted_plate_entry(old_k)
@@ -1375,6 +1525,7 @@ def _pop_pending_if_seq(ck: str, plate: str | None, seq: int) -> None:
             cp = _CLEAN_ID_RE.sub("", plate.upper())
             if cp and _pending_plate_owner.get(cp) == ck:
                 _pending_plate_owner.pop(cp, None)
+        _sync_persisted_inactive_index(ck)
 
 
 def _pop_pending_clear_if_seq(pair: tuple[str, str], seq: int) -> None:
@@ -1405,7 +1556,12 @@ def _merge_deferred_plate_clears() -> bool:
 def _schedule_deferred_plate_clear_retry() -> None:
     """Schedule a bounded exponential-backoff retry for retained failed displacement clears."""
     global _plate_persist_retry_timer  # noqa: PLW0603
-    if _plate_persist_closed or not _deferred_plate_clears or _plate_persist_retry_timer is not None:
+    if (
+        _plate_persist_closed
+        or _plate_persist_shutting_down
+        or not _deferred_plate_clears
+        or _plate_persist_retry_timer is not None
+    ):
         return
     try:
         loop = asyncio.get_running_loop()
@@ -1417,7 +1573,7 @@ def _schedule_deferred_plate_clear_retry() -> None:
     def _fire_retry() -> None:
         global _plate_persist_retry_timer  # noqa: PLW0603
         _plate_persist_retry_timer = None
-        if _plate_persist_closed or not _deferred_plate_clears:
+        if _plate_persist_closed or _plate_persist_shutting_down or not _deferred_plate_clears:
             return
         _merge_deferred_plate_clears()
         _schedule_plate_persist()
@@ -1435,7 +1591,16 @@ def _snapshot_pending_plate_batch() -> tuple[
     for pair, clear_seq in sorted(_pending_plate_clears.items(), key=lambda kv: kv[1]):
         target_k, expected_p = pair
         superseded = False
-        if target_k and not expected_p:
+        if target_k.startswith("!") and expected_p:
+            # Displace-others clear is superseded once a newer owner committed this plate
+            # (its SQLite displace_params already cleared every other owner in that transaction)
+            owner_k = _persisted_plate_owner.get(expected_p)
+            superseded = bool(
+                owner_k
+                and _persisted_plate_seq.get(owner_k, 0) > clear_seq
+                and owner_k not in _pending_plate_writes
+            )
+        elif target_k and not expected_p:
             # Door-level clear superseded by a newer committed write for this vehicle
             superseded = (
                 _persisted_plate_seq.get(target_k, 0) > clear_seq
@@ -1503,16 +1668,12 @@ def _record_failed_plate_batch(
             len(clears_batch),
             exc,
         )
-    # Drop only failed write sequences so _persisted_plate_mappings remains un-updated
-    # and subsequent observations retry naturally without busy-spinning flush_plate_writes.
-    for ck, (_, plate, _, seq) in batch:
-        _pop_pending_if_seq(ck, plate, seq)
-
     # Retain failed displacement clears in _deferred_plate_clears for bounded backoff retry
     # and immediate execution on the next successful observation.
     retained_any = False
-    for pair, seq in clears_batch:
-        _pop_pending_clear_if_seq(pair, seq)
+
+    def _retain_clear(pair: tuple[str, str], seq: int) -> None:
+        nonlocal retained_any
         attempts = _plate_clear_retry_counts.get(pair, 0) + 1
         if attempts <= _MAX_PLATE_CLEAR_RETRIES:
             if pair not in _plate_clear_retry_counts:
@@ -1530,7 +1691,22 @@ def _record_failed_plate_batch(
                 pair,
                 attempts,
             )
-    if retained_any and schedule_backoff and not _plate_persist_closed:
+
+    for pair, seq in clears_batch:
+        _pop_pending_clear_if_seq(pair, seq)
+        _retain_clear(pair, seq)
+
+    # Drop failed write sequences so _persisted_plate_mappings remains un-updated and
+    # subsequent observations retry naturally, while retaining implicit cold-owner
+    # displacement intent `(f"!{ck}", clean_p)` at original sequence order.
+    for ck, (_, plate, _, seq) in batch:
+        _pop_pending_if_seq(ck, plate, seq)
+        if plate is not None:
+            clean_p = _CLEAN_ID_RE.sub("", plate.upper())
+            if clean_p and _deferred_plate_clears.get(("", clean_p), 0) < seq:
+                _retain_clear((f"!{ck}", clean_p), seq)
+
+    if retained_any and schedule_backoff and not _plate_persist_closed and not _plate_persist_shutting_down:
         _schedule_deferred_plate_clear_retry()
 
 
@@ -1666,6 +1842,7 @@ def _enqueue_vehicle_persist(entries: list[tuple[str, str | None, str | None]]) 
                 _pending_plate_owner[clean_p] = clean_k
         _plate_persist_seq += 1
         _pending_plate_writes[clean_k] = (door_number, merged_plate, merged_hash, _plate_persist_seq)
+        _sync_persisted_inactive_index(clean_k)
         queued_any = True
 
     if queued_any or _pending_plate_clears:
@@ -1788,9 +1965,10 @@ def record_arac_vehicles_batch(items: list[dict[str, Any]]) -> None:
             if old_hist != arac_plate:
                 _clear_vehicle_plate_in_ram(clean_k)
                 _evict_known_plate_mappings_if_full(clean_k)
-            _plate_invalidated_clean_ks.discard(clean_k)
+            _plate_invalidated_clean_ks.pop(clean_k, None)
             _known_plate_mappings[clean_k] = arac_plate
             _add_historical_plate_owner(clean_k, arac_clean_p)
+            _sync_known_inactive_index(clean_k)
             hist_bus = _clean_fleet.get(clean_k)
             if hist_bus is not None:
                 hist_bus["plate"] = arac_plate
@@ -1844,82 +2022,102 @@ async def flush_plate_writes(timeout: float = 5.0) -> None:
 
 
 async def shutdown_plate_writes(timeout: float = 5.0) -> None:
-    """Stop accepting writes, drain cleanly up to timeout with bounded retry for newly failed clears,
-    and ensure no SQLite worker remains active before connections close.
+    """Stop accepting writes, drain cleanly up to timeout with exclusive retry control for newly
+    failed clears, and ensure no SQLite worker remains active before connections close.
 
     Guarantees no queued batch can reopen SQLite after database connections are closed.
     """
-    global _plate_persist_closed, _plate_persist_task, _active_plate_worker_fut  # noqa: PLW0603
+    global _plate_persist_closed, _plate_persist_shutting_down  # noqa: PLW0603
+    global _plate_persist_task, _active_plate_worker_fut  # noqa: PLW0603
     global _plate_persist_retry_timer  # noqa: PLW0603
 
-    if _plate_persist_retry_timer is not None:
-        _plate_persist_retry_timer.cancel()
-        _plate_persist_retry_timer = None
-
-    deadline = time.monotonic() + max(0.05, timeout)
-    if _deferred_plate_clears and not _plate_persist_closed:
-        _merge_deferred_plate_clears()
-
+    _plate_persist_shutting_down = True
     try:
-        while not _plate_persist_closed:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            await flush_plate_writes(timeout=remaining)
-            if not _deferred_plate_clears:
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            exp = min(max(0, _plate_persist_consecutive_failures - 1), 4)
-            backoff = min(remaining, min(0.5, _PLATE_CLEAR_RETRY_BASE_DELAY * (2**exp)))
-            if backoff > 0:
-                await asyncio.sleep(backoff)
-            if _plate_persist_closed or not _deferred_plate_clears:
-                break
-            _merge_deferred_plate_clears()
-    except asyncio.CancelledError:
-        pass
+        if _plate_persist_retry_timer is not None:
+            _plate_persist_retry_timer.cancel()
+            _plate_persist_retry_timer = None
 
-    unresolved_clears = len(_pending_plate_clears) + len(_deferred_plate_clears)
-    if unresolved_clears > 0:
-        logger.warning(
-            "Shutting down with %d unresolved SQLite plate displacement clear(s) remaining",
-            unresolved_clears,
-        )
+        deadline = time.monotonic() + max(0.05, timeout)
 
-    _plate_persist_closed = True
-    if _plate_persist_retry_timer is not None:
-        _plate_persist_retry_timer.cancel()
-        _plate_persist_retry_timer = None
-    _pending_plate_writes.clear()
-    _pending_plate_owner.clear()
-    _pending_plate_clears.clear()
-    _deferred_plate_clears.clear()
-    _plate_clear_retry_counts.clear()
-
-    # Wait for any in-flight executor worker call to finish BEFORE closing SQLite connections
-    worker_fut = _active_plate_worker_fut
-    if worker_fut is not None and not worker_fut.done():
         try:
-            await worker_fut
-        except Exception:
+            while not _plate_persist_closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if _deferred_plate_clears:
+                    _merge_deferred_plate_clears()
+                if (
+                    _pending_plate_writes
+                    or _pending_plate_clears
+                    or (_plate_persist_task is not None and not _plate_persist_task.done())
+                    or (_active_plate_worker_fut is not None and not _active_plate_worker_fut.done())
+                ):
+                    await flush_plate_writes(timeout=remaining)
+                has_pending_work = bool(
+                    _pending_plate_writes
+                    or _pending_plate_clears
+                    or _deferred_plate_clears
+                    or (_plate_persist_task is not None and not _plate_persist_task.done())
+                    or (_active_plate_worker_fut is not None and not _active_plate_worker_fut.done())
+                )
+                if not has_pending_work:
+                    break
+                if _pending_plate_writes or _pending_plate_clears:
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                exp = min(max(0, _plate_persist_consecutive_failures - 1), 4)
+                backoff = min(remaining, min(0.5, _PLATE_CLEAR_RETRY_BASE_DELAY * (2**exp)))
+                if backoff > 0:
+                    await asyncio.sleep(backoff)
+        except asyncio.CancelledError:
             pass
 
-    task = _plate_persist_task
-    if task is not None and not task.done():
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
-    _plate_persist_task = None
-    _active_plate_worker_fut = None
+        unresolved_clears = len(_pending_plate_clears) + len(_deferred_plate_clears)
+        if unresolved_clears > 0:
+            logger.warning(
+                "Shutting down with %d unresolved SQLite plate displacement clear(s) remaining",
+                unresolved_clears,
+            )
 
-    # Await all tracked background vehicle_cache executor reads BEFORE SQLite closes
-    pending_reads = list(_active_vehicle_read_futs)
-    if pending_reads:
-        await asyncio.gather(*pending_reads, return_exceptions=True)
+        _plate_persist_closed = True
+        if _plate_persist_retry_timer is not None:
+            _plate_persist_retry_timer.cancel()
+            _plate_persist_retry_timer = None
+        cleared_pending = list(_pending_plate_writes.keys())
+        _pending_plate_writes.clear()
+        for ck in cleared_pending:
+            _sync_persisted_inactive_index(ck)
+        _pending_plate_owner.clear()
+        _pending_plate_clears.clear()
+        _deferred_plate_clears.clear()
+        _plate_clear_retry_counts.clear()
+
+        # Wait for any in-flight executor worker call to finish BEFORE closing SQLite connections
+        worker_fut = _active_plate_worker_fut
+        if worker_fut is not None and not worker_fut.done():
+            try:
+                await worker_fut
+            except Exception:
+                pass
+
+        task = _plate_persist_task
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        _plate_persist_task = None
+        _active_plate_worker_fut = None
+
+        # Await all tracked background vehicle_cache executor reads BEFORE SQLite closes
+        pending_reads = list(_active_vehicle_read_futs)
+        if pending_reads:
+            await asyncio.gather(*pending_reads, return_exceptions=True)
+    finally:
+        _plate_persist_shutting_down = False
 
 
 def _can_live_claim_plate_from_owner(
@@ -1960,10 +2158,9 @@ def _can_live_claim_plate_from_owner(
                 candidate_ts, owner_ts, elapsed_seconds=owner_elapsed
             ):
                 return False
-        return True
 
-    # Plate is currently unowned in RAM: check bounded per-plate displacement history so a
-    # delayed pre-displacement observation cannot resurrect ownership after release.
+    # Always enforce bounded per-plate displacement history floor (even when cur_owner
+    # lacks a parseable observation timestamp after a timestamp-less transfer).
     disp = _plate_last_displacement.get(cand_clean_p)
     if disp is None:
         return True
@@ -2197,6 +2394,7 @@ def record_plate_mapping(
         _discard_historical_plate_owner(clean_k, prev_known_plate)
         _known_plate_mappings[clean_k] = norm_p
         _add_historical_plate_owner(clean_k, clean_p)
+        _sync_known_inactive_index(clean_k)
     else:
         _commit_live_plate_observation(
             clean_k,
@@ -2212,6 +2410,9 @@ def record_plate_mapping(
     if existing_bus is not None:
         existing_bus["plate"] = norm_p
         _clean_fleet[clean_k] = existing_bus
+        _inactive_known_hist_ks.pop(clean_k, None)
+        _inactive_known_live_ks.pop(clean_k, None)
+        _inactive_persisted_ks.pop(clean_k, None)
         if not is_historical or not _has_conflicting_live_plate_owner(clean_p, clean_k):
             _plate_fleet[clean_p] = existing_bus
 
@@ -2919,6 +3120,7 @@ def update_fleet(
             new_plate_fleet[clean_pl] = b_dict
 
         # Phase 3 (full snapshot): Commit staged tables atomically in place
+        old_clean_keys = set(_clean_fleet.keys())
         _fleet_update_gen = next_gen
         _fleet.clear()
         _fleet.update(next_fleet)
@@ -2926,6 +3128,13 @@ def update_fleet(
         _clean_fleet.update(new_clean_fleet)
         _plate_fleet.clear()
         _plate_fleet.update(new_plate_fleet)
+        for added_k in new_clean_fleet.keys() - old_clean_keys:
+            _inactive_known_hist_ks.pop(added_k, None)
+            _inactive_known_live_ks.pop(added_k, None)
+            _inactive_persisted_ks.pop(added_k, None)
+        for removed_k in old_clean_keys - new_clean_fleet.keys():
+            _sync_known_inactive_index(removed_k)
+            _sync_persisted_inactive_index(removed_k)
     else:
         # Phase 3 (partial update): Incremental O(k) atomic mutation of affected vehicles
         _fleet_update_gen = next_gen
@@ -2939,6 +3148,9 @@ def update_fleet(
             _fleet[k] = b_dict
             if clean_k:
                 _clean_fleet[clean_k] = b_dict
+                _inactive_known_hist_ks.pop(clean_k, None)
+                _inactive_known_live_ks.pop(clean_k, None)
+                _inactive_persisted_ks.pop(clean_k, None)
             if new_clean_pl:
                 is_hist = (
                     clean_k in _known_plate_is_historical
@@ -2972,7 +3184,7 @@ def update_fleet(
         _trail.pop(k, None)
         clean_exp = _CLEAN_ID_RE.sub("", k.upper())
         if clean_exp and clean_exp not in staged_clean_ks and clean_exp not in _clean_fleet:
-            _clear_vehicle_plate_in_ram(clean_exp)
+            _clear_vehicle_plate_in_ram(clean_exp, mark_invalidated=False)
             _evict_persisted_and_pending_plate(clean_exp)
             _vehicle_plate_floor.pop(clean_exp, None)
 
