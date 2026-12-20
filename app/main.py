@@ -127,7 +127,10 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         connector=connector,
         trace_configs=trace_configs,
         timeout=aiohttp.ClientTimeout(total=20),
-        headers={"User-Agent": settings.user_agent(via_proxy=False)},
+        headers={
+            "User-Agent": settings.user_agent(via_proxy=False),
+            **settings.contact_headers(),
+        },
     )
     set_session(http_session)
     logger.info("HTTP session started")
@@ -268,6 +271,57 @@ _HEALTH_PATHS = frozenset({"/health", "/healthz", "/v1/health"})
 _DOCS_PATHS = frozenset({"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"})
 
 
+def _has_same_origin_browser_signal(request: Request) -> bool:
+    """Verify request carries same-origin Fetch Metadata or a matching same-origin Referer.
+
+    Blocks headerless scripts/scrapers that merely copy X-IETT-Client: iett-pwa while
+    preserving compatibility for older browsers (e.g. Safari <16.4) via same-origin Referer.
+    """
+    from urllib.parse import urlparse  # noqa: PLC0415
+
+    sec_fetch_site = request.headers.get("Sec-Fetch-Site", "").strip().lower()
+    if sec_fetch_site:
+        return sec_fetch_site == "same-origin"
+
+    referer = request.headers.get("Referer", "").strip()
+    if not referer:
+        return False
+    try:
+        parsed = urlparse(referer)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    ref_host = parsed.hostname.lower()
+    req_host = (request.headers.get("Host", "").split(":", 1)[0]).strip().lower()
+    if req_host and ref_host == req_host:
+        return True
+    return ref_host in settings.effective_allowed_referer_hosts
+
+
+def _is_authorized_pwa_api_request(request: Request) -> bool:
+    """Centralized PWA/internal API access check (extensible for scoped consumers in v0.5.0.3)."""
+    expected_token = (settings.internal_api_token or "").strip()
+    if expected_token:
+        supplied_token = request.headers.get("X-IETT-Internal-Token", "")
+        if not hmac.compare_digest(supplied_token, expected_token):
+            return False
+
+    if settings.require_pwa_client_header:
+        if request.headers.get("Sec-Fetch-Mode", "").lower() == "navigate":
+            return False
+        if request.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
+            return False
+        if request.headers.get("X-IETT-Client", "") != "iett-pwa":
+            return False
+        if settings.require_same_origin_browser_signal and not _has_same_origin_browser_signal(
+            request
+        ):
+            return False
+
+    return True
+
+
 @app.middleware("http")
 async def enforce_internal_api_access(request: Request, call_next):
     """Restrict /v1/* to iett-pwa clients, hide docs in prod, and guard /health* via Better Stack + internal IPs."""
@@ -291,21 +345,10 @@ async def enforce_internal_api_access(request: Request, call_next):
             return JSONResponse(status_code=403, content={"detail": "Forbidden"})
         return await call_next(request)
 
-    # 2. API endpoints (/v1/* and /time): require optional shared internal token + iett-pwa client header
+    # 2. API endpoints (/v1/* and /time): require optional shared internal token + iett-pwa client signals
     if path.startswith("/v1/") or path == "/time":
-        expected_token = (settings.internal_api_token or "").strip()
-        if expected_token:
-            supplied_token = request.headers.get("X-IETT-Internal-Token", "")
-            if not hmac.compare_digest(supplied_token, expected_token):
-                return JSONResponse(status_code=403, content={"detail": "Forbidden"})
-
-        if settings.require_pwa_client_header:
-            if request.headers.get("Sec-Fetch-Mode", "").lower() == "navigate":
-                return JSONResponse(status_code=403, content={"detail": "Forbidden"})
-            if request.headers.get("Sec-Fetch-Site", "").lower() == "cross-site":
-                return JSONResponse(status_code=403, content={"detail": "Forbidden"})
-            if request.headers.get("X-IETT-Client", "") != "iett-pwa":
-                return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+        if not _is_authorized_pwa_api_request(request):
+            return JSONResponse(status_code=403, content={"detail": "Forbidden"})
 
     return await call_next(request)
 

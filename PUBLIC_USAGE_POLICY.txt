@@ -1,0 +1,59 @@
+PUBLIC USAGE POLICY — iett-middle / iett.pcislocked.net
+========================================================
+
+Effective Date: 2026-12-20
+Operator Contact: admin@pcislocked.net
+Repository: https://github.com/pcislocked/iett-middle
+Upstream Proxy & Rate-Limit Notice: https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md
+
+1. CURRENT ACCESS STATUS (TEMPORARY LOCKDOWN)
+---------------------------------------------
+Unauthenticated external API access (formerly exposed at iettapi.pcislocked.net)
+has been closed following severe automated scraping across all 811 Istanbul
+transit lines, which degraded service availability and triggered upstream IP
+restrictions.
+
+At this time, the hosted backend at https://iett.pcislocked.net serves only the
+official iett-pwa web application via same-origin requests. Automated clients,
+third-party websites, cron jobs, Cloudflare Workers, Google Apps Scripts, and
+database/server pollers (e.g. pg_net, curl, headless browsers) are blocked.
+
+2. SELF-HOSTING FOR YOUR OWN PROJECTS
+-------------------------------------
+iett-middle is open-source software. If you want to build your own dashboard,
+bot, Home Assistant integration, or transit app:
+  - Deploy your own instance of iett-middle on your own infrastructure.
+  - Respect Istanbul Metropolitan Municipality (IBB) / IETT upstream services:
+    keep caching enabled, enforce outbound rate limits, and never sweep all
+    routes in tight polling loops.
+  - Follow the IBB Open Data CC BY 4.0 license attribution requirements:
+    https://data.ibb.gov.tr/license
+
+3. PROHIBITED BEHAVIOR
+----------------------
+Against hosted instances operated under pcislocked.net:
+  - Bulk route or stop enumeration (e.g. polling dozens/hundreds of routes
+    continuously).
+  - Forging browser/client headers to bypass same-origin access controls.
+  - Using cloud/serverless workers, headless browsers, or rotated IPs to
+    circumvent rate limits.
+  - Republishing hosted endpoints as a public proxy backend for third-party apps.
+
+4. FUTURE CONTROLLED ACCESS / EXCEPTIONS
+----------------------------------------
+This lockdown is a defensive measure while automated abuse detection and scoped
+access controls are being built. Respectful, low-volume community/hobbyist
+projects (single-commuter scripts, small student/personal tools) may be eligible
+for scoped exception keys in a future release (v0.5.0.3+).
+
+5. UPSTREAM OPERATORS & CONTACT
+-------------------------------
+If you represent IETT, Istanbul Metropolitan Municipality (IBB), or a network
+operator and have questions, rate-limit feedback, or takedown/blocking requests
+regarding traffic bearing the iett-middle User-Agent, please contact:
+
+  Email: admin@pcislocked.net
+  GitHub: https://github.com/pcislocked/iett-middle/issues
+
+We respond promptly and can adjust outbound rate limits or pause upstream calls
+immediately upon request.

@@ -36,8 +36,10 @@ _inflight: dict[str, asyncio.Future] = {}
 _hits: dict[str, int] = {}
 _misses: dict[str, int] = {}
 
-MAX_CACHE_SIZE = 10000
+MAX_CACHE_SIZE = 3000
 MAX_STATS_SIZE = 1000
+MAX_BG_REFRESH_TASKS = 16
+MAX_CONCURRENT_BG_REFRESH = 8
 
 
 def _namespace(key: str) -> str:
@@ -139,6 +141,17 @@ class SkipCache(Exception):
 
 
 _bg_tasks: set[asyncio.Task] = set()
+_bg_sem_loop: asyncio.AbstractEventLoop | None = None
+_bg_sem: asyncio.Semaphore | None = None
+
+
+def _get_bg_refresh_sem() -> asyncio.Semaphore:
+    global _bg_sem, _bg_sem_loop  # noqa: PLW0603
+    loop = asyncio.get_running_loop()
+    if _bg_sem is None or _bg_sem_loop is not loop:
+        _bg_sem = asyncio.Semaphore(MAX_CONCURRENT_BG_REFRESH)
+        _bg_sem_loop = loop
+    return _bg_sem
 
 
 async def cancel_background_tasks() -> None:
@@ -176,12 +189,19 @@ async def cache_get_or_fetch(
         if is_fresh:
             return value
 
-        # It's stale. We should return value immediately, but kick off background fetch
+        # It's stale. Return stale value immediately and kick off bounded background refresh
         async with _lock:
             stale_entry = _store.get(key)
             stale_created_at = stale_entry[3] if stale_entry is not None else None
             if key in _inflight:
                 # Already fetching in background
+                return value
+            if len(_bg_tasks) >= MAX_BG_REFRESH_TASKS:
+                logger.debug(
+                    "Skipping background SWR refresh for '%s': %d tasks already active",
+                    key,
+                    len(_bg_tasks),
+                )
                 return value
             fut = asyncio.get_running_loop().create_future()
             fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
@@ -189,7 +209,8 @@ async def cache_get_or_fetch(
 
         async def background_fetch() -> None:
             try:
-                new_value = await fetcher()
+                async with _get_bg_refresh_sem():
+                    new_value = await fetcher()
                 await cache_set(key, new_value, ttl, effective_stale, jitter)
                 entry = _store.get(key)
                 created_at = entry[3] if entry is not None else None
@@ -215,7 +236,15 @@ async def cache_get_or_fetch(
 
         task = asyncio.create_task(background_fetch())
         _bg_tasks.add(task)
-        task.add_done_callback(_bg_tasks.discard)
+
+        def _cleanup_bg_task(done_task: asyncio.Task[Any]) -> None:
+            _bg_tasks.discard(done_task)
+            if _inflight.get(key) is fut:
+                if not fut.done():
+                    fut.cancel()
+                del _inflight[key]
+
+        task.add_done_callback(_cleanup_bg_task)
         return value
 
     return await _coalesced_fetch(

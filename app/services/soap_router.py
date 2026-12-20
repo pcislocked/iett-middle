@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any
 
 import aiohttp
 
@@ -109,24 +108,13 @@ class ProxyEndpoint:
 
 
 class SoapRouteManager:
-    """Manages adaptive direct-first routing and resilient proxy pool for upstream IETT APIs."""
+    """Manages adaptive direct-first routing and resilient proxy pool for IBB SOAP."""
 
-    def __init__(
-        self,
-        *,
-        service_name: str = "SOAP",
-        preserve_user_agent: bool = False,
-        shared_endpoints: dict[str, ProxyEndpoint] | None = None,
-        shared_lock: LazyLock | None = None,
-    ) -> None:
-        self._service_name: str = service_name
-        self._preserve_user_agent: bool = preserve_user_agent
+    def __init__(self) -> None:
         self._direct_healthy: bool = True
         self._last_direct_failure: float = 0.0
-        self._endpoints: dict[str, ProxyEndpoint] = (
-            shared_endpoints if shared_endpoints is not None else {}
-        )
-        self._lock = shared_lock if shared_lock is not None else LazyLock()
+        self._endpoints: dict[str, ProxyEndpoint] = {}
+        self._lock = LazyLock()
 
     @property
     def is_direct_healthy(self) -> bool:
@@ -203,6 +191,18 @@ class SoapRouteManager:
             best_ep, best_wait = min(
                 ready_candidates, key=lambda pair: (pair[1], pair[0].last_call)
             )
+            max_queue_wait = max(0.0, float(settings.soap_proxy_max_queue_wait))
+            if max_queue_wait > 0 and best_wait > max_queue_wait:
+                from app.services.iett_client import IettApiError
+
+                logger.warning(
+                    "SOAP proxy pool congested (best wait %.2fs > cap %.2fs); failing fast without queuing.",
+                    best_wait,
+                    max_queue_wait,
+                )
+                raise IettApiError(
+                    f"SOAP proxy pool congested ({best_wait:.1f}s wait exceeds {max_queue_wait:.1f}s cap)."
+                )
             # Reserve the rate-limit slot atomically under self._lock so concurrent
             # callers cannot observe stale last_call/history and stampede the same proxy.
             scheduled_at = time.monotonic() + best_wait
@@ -225,6 +225,8 @@ class SoapRouteManager:
         if not proxy_urls:
             direct_headers = dict(headers)
             direct_headers.setdefault("User-Agent", settings.user_agent(via_proxy=False))
+            for k, v in settings.contact_headers().items():
+                direct_headers.setdefault(k, v)
             async with session.post(
                 url, data=data, headers=direct_headers, timeout=timeout
             ) as resp:
@@ -252,6 +254,8 @@ class SoapRouteManager:
             )
             direct_headers = dict(headers)
             direct_headers["User-Agent"] = settings.user_agent(via_proxy=False)
+            for k, v in settings.contact_headers().items():
+                direct_headers.setdefault(k, v)
             try:
                 async with session.post(
                     url,
@@ -271,7 +275,7 @@ class SoapRouteManager:
                 direct_exc = exc
                 logger.warning("SOAP direct failed (%s). Attempting proxy pool fallback.", exc)
 
-        # Mode 3: Proxy pool fallback
+        # Mode 3: Proxy pool fallback (bounded attempts to prevent cascading timeouts)
         excluded_urls: set[str] = set()
         last_proxy_exc: Exception | None = None
         proxy_conn_cap = 2.5 if timeout.connect is None else min(2.5, timeout.connect)
@@ -282,8 +286,11 @@ class SoapRouteManager:
             sock_connect=proxy_sock_cap,
             sock_read=timeout.sock_read,
         )
+        max_attempts = max(1, int(settings.soap_proxy_max_attempts))
+        attempts = 0
 
-        while len(excluded_urls) < len(proxy_urls):
+        while len(excluded_urls) < len(proxy_urls) and attempts < max_attempts:
+            attempts += 1
             try:
                 ep, wait_sec = await self._select_available_proxy(proxy_urls, excluded_urls)
             except Exception as select_exc:
@@ -296,6 +303,8 @@ class SoapRouteManager:
 
             proxy_headers = dict(headers)
             proxy_headers["User-Agent"] = settings.user_agent(via_proxy=True)
+            for k, v in settings.contact_headers().items():
+                proxy_headers.setdefault(k, v)
 
             try:
                 async with session.post(
@@ -359,192 +368,6 @@ class SoapRouteManager:
         )
         raise IettApiError(err_msg)
 
-    async def post_response(
-        self,
-        session: aiohttp.ClientSession,
-        url: str,
-        *,
-        data: Any = None,
-        json_body: Any = None,
-        headers: dict[str, str] | None = None,
-        timeout: aiohttp.ClientTimeout | None = None,
-        max_bytes: int = 10 * 1024 * 1024,
-    ) -> tuple[int, str]:
-        """Execute HTTP POST with direct-first priority and resilient TR proxy fallback.
 
-        Returns `(status_code, response_text)` so callers like NTCAPI can handle HTTP 401
-        token refresh while seamlessly routing around direct IP bans (SYN timeout / 403 / 429).
-        """
-        proxy_urls = settings.effective_soap_proxy_urls
-        eff_timeout = timeout or aiohttp.ClientTimeout(total=10.0)
-        base_headers = dict(headers or {})
-        post_kwargs: dict[str, Any] = {}
-        if json_body is not None:
-            post_kwargs["json"] = json_body
-        elif data is not None:
-            post_kwargs["data"] = data
-
-        # Mode 1: No proxies configured — pure direct call
-        if not proxy_urls:
-            direct_headers = dict(base_headers)
-            if not self._preserve_user_agent:
-                direct_headers.setdefault("User-Agent", settings.user_agent(via_proxy=False))
-            async with session.post(
-                url, headers=direct_headers, timeout=eff_timeout, **post_kwargs
-            ) as resp:
-                return resp.status, await read_bounded_text(resp, max_bytes=max_bytes)
-
-        # Mode 2: Direct connection attempt (preferred if healthy or due for periodic probe)
-        direct_exc: Exception | None = None
-        if self.should_probe_direct():
-            is_probe = not self._direct_healthy
-            conn_cap = 1.5 if is_probe else 2.5
-            conn_timeout = (
-                conn_cap if eff_timeout.connect is None else min(conn_cap, eff_timeout.connect)
-            )
-            sock_timeout = (
-                conn_cap
-                if eff_timeout.sock_connect is None
-                else min(conn_cap, eff_timeout.sock_connect)
-            )
-            probe_limit = 3.0 if is_probe else 8.0
-            probe_total = (
-                min(eff_timeout.total, probe_limit)
-                if eff_timeout.total is not None
-                else probe_limit
-            )
-            direct_timeout = aiohttp.ClientTimeout(
-                total=probe_total if is_probe else eff_timeout.total,
-                connect=conn_timeout,
-                sock_connect=sock_timeout,
-                sock_read=eff_timeout.sock_read,
-            )
-            direct_headers = dict(base_headers)
-            if not self._preserve_user_agent:
-                direct_headers["User-Agent"] = settings.user_agent(via_proxy=False)
-            try:
-                async with session.post(
-                    url,
-                    headers=direct_headers,
-                    timeout=direct_timeout,
-                    **post_kwargs,
-                ) as resp:
-                    if resp.status in (403, 429):
-                        text = await read_bounded_text(resp, max_bytes=min(max_bytes, 64 * 1024))
-                        raise aiohttp.ClientResponseError(
-                            request_info=resp.request_info,
-                            history=resp.history,
-                            status=resp.status,
-                            message=f"HTTP {resp.status}: {text[:120]}",
-                        )
-                    text = await read_bounded_text(resp, max_bytes=max_bytes)
-                    if is_probe:
-                        logger.info(
-                            "%s direct connection restored! Resuming direct routing.",
-                            self._service_name,
-                        )
-                        self._direct_healthy = True
-                    return resp.status, text
-            except Exception as exc:
-                self._direct_healthy = False
-                self._last_direct_failure = time.monotonic()
-                direct_exc = exc
-                logger.warning(
-                    "%s direct failed (%s). Attempting proxy pool fallback.",
-                    self._service_name,
-                    exc,
-                )
-
-        # Mode 3: Proxy pool fallback (shared per-gateway spacing/quota with SOAP pool)
-        excluded_urls: set[str] = set()
-        last_proxy_exc: Exception | None = None
-        proxy_conn_cap = 2.5 if eff_timeout.connect is None else min(2.5, eff_timeout.connect)
-        proxy_sock_cap = (
-            2.5 if eff_timeout.sock_connect is None else min(2.5, eff_timeout.sock_connect)
-        )
-        proxy_timeout = aiohttp.ClientTimeout(
-            total=eff_timeout.total,
-            connect=proxy_conn_cap,
-            sock_connect=proxy_sock_cap,
-            sock_read=eff_timeout.sock_read,
-        )
-
-        while len(excluded_urls) < len(proxy_urls):
-            try:
-                ep, wait_sec = await self._select_available_proxy(proxy_urls, excluded_urls)
-            except Exception as select_exc:
-                last_proxy_exc = select_exc
-                break
-
-            if wait_sec > 0:
-                await asyncio.sleep(wait_sec)
-
-            proxy_headers = dict(base_headers)
-            if not self._preserve_user_agent:
-                proxy_headers["User-Agent"] = settings.user_agent(via_proxy=True)
-
-            try:
-                async with session.post(
-                    url,
-                    headers=proxy_headers,
-                    timeout=proxy_timeout,
-                    proxy=ep.url,
-                    **post_kwargs,
-                ) as resp:
-                    if resp.status in (403, 429):
-                        cooldown = ep.mark_failure()
-                        excluded_urls.add(ep.url)
-                        last_proxy_exc = aiohttp.ClientResponseError(
-                            request_info=resp.request_info,
-                            history=resp.history,
-                            status=resp.status,
-                            message=f"HTTP {resp.status}",
-                        )
-                        logger.warning(
-                            "%s proxy %s blocked by upstream (HTTP %s). Cooling down %.0fs; trying next proxy.",
-                            self._service_name,
-                            ep.url,
-                            resp.status,
-                            cooldown,
-                        )
-                        continue
-                    text = await read_bounded_text(resp, max_bytes=max_bytes)
-                    ep.mark_success()
-                    return resp.status, text
-            except Exception as proxy_exc:
-                cooldown = ep.mark_failure()
-                excluded_urls.add(ep.url)
-                last_proxy_exc = proxy_exc
-                logger.warning(
-                    "%s proxy %s failed (%s). Cooling down %.0fs; trying next proxy.",
-                    self._service_name,
-                    ep.url,
-                    proxy_exc,
-                    cooldown,
-                )
-
-        from app.services.iett_client import IettApiError
-
-        err_msg = (
-            f"{self._service_name} upstream unavailable (direct: {direct_exc}, proxies: {last_proxy_exc})"
-            if direct_exc
-            else f"{self._service_name} proxy call failed: {last_proxy_exc}"
-        )
-        raise IettApiError(err_msg)
-
-
-# Global singleton instances sharing the same TR proxy gateway quota & cooldown pool,
-# while tracking direct upstream reachability independently per upstream host.
-soap_router = SoapRouteManager(service_name="SOAP", preserve_user_agent=False)
-ntcapi_router = SoapRouteManager(
-    service_name="NTCAPI",
-    preserve_user_agent=True,
-    shared_endpoints=soap_router._endpoints,
-    shared_lock=soap_router._lock,
-)
-scraper_router = SoapRouteManager(
-    service_name="IETT scraper",
-    preserve_user_agent=True,
-    shared_endpoints=soap_router._endpoints,
-    shared_lock=soap_router._lock,
-)
+# Global singleton instance
+soap_router = SoapRouteManager()
