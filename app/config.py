@@ -19,7 +19,9 @@ class Settings(BaseSettings):
     cache_ttl_fleet: int = 30
     cache_ttl_arrivals: int = 30
     arrivals_force_refresh_cooldown: int = 10
+    arrivals_plate_enrichment_max: int = 3
     cache_ttl_stops: int = 86400
+    cache_ttl_route_metadata: int = 21600
     cache_ttl_schedule: int = 3600
     cache_ttl_announcements: int = 300
     cache_ttl_traffic: int = 30
@@ -32,12 +34,18 @@ class Settings(BaseSettings):
     fleet_manual_refresh_cooldown: int = 10  # minimum gap between POST /v1/fleet/refresh calls
     fleet_trail_minutes: int = 5  # how many minutes of trail to keep per bus
 
-    # ntcapi.iett.istanbul — private IETT API
+    # ntcapi.iett.istanbul — private IETT API (direct-only; never routed via SOAP_PROXY_URLS)
     ntcapi_client_id: str = "pLwqtobYHTBshBWRrEZdSWsngOywQvHa"
     ntcapi_client_secret: str = "JERLUJgaZSygMTqoCtrhrVnvqeVGGVznktlwuOfHqmQTzjnC"
     ntcapi_scope: str = "VLCn2qErUdrr1Ehg0yxWObMW9krFb7RC service"
     ntcapi_ybs_username: str = "netuce"
     ntcapi_ybs_password: str = "n1!t8c7M1"
+    ntcapi_user_agent: str | None = None
+    ntcapi_max_concurrency: int = 4
+    ntcapi_min_interval: float = 0.15
+    ntcapi_max_per_window: int = 30
+    ntcapi_window_seconds: float = 10.0
+    ntcapi_ban_cooldown_seconds: float = 60.0
 
     # data.ibb.gov.tr — IBB Open Data Portal API Key (passed via env IBB_DATA_API_KEY)
     ibb_data_api_key: str | None = None
@@ -111,6 +119,13 @@ class Settings(BaseSettings):
         """Construct User-Agent header with optional proxy notice reference."""
         via = " (via proxy; " if via_proxy else " ("
         return f"iett-middle/{self.app_version}{via}+{self.proxy_notice_url})"
+
+    def ntcapi_effective_user_agent(self) -> str:
+        """Return configured NTCAPI User-Agent override or transparent iett-middle identifier."""
+        custom = (self.ntcapi_user_agent or "").strip()
+        if custom:
+            return custom
+        return self.user_agent(via_proxy=False)
 
     # SOAP Upstream Proxy Pool & Adaptive Routing (Bypasses datacenter geo-blocking safely)
     soap_proxy_urls: str | None = None
