@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import hmac
 import logging
@@ -349,8 +350,6 @@ app.add_middleware(SlowAPIMiddleware)
 
 @app.middleware("http")
 async def add_cache_timestamp_header(request: Request, call_next):
-    import datetime
-
     from app.services.cache import cache_hit_time
 
     container = {}
@@ -447,7 +446,7 @@ def _is_authorized_pwa_api_request(request: Request) -> bool:
 @app.middleware("http")
 async def enforce_internal_api_access(request: Request, call_next):  # noqa: C901, PLR0911
     """Partition PWA vs external API/MCP surfaces, hide prod docs, and guard /health*."""
-    from app.deps import get_real_ip, get_trusted_client_country  # noqa: PLC0415
+    from app.deps import get_client_country, get_real_ip  # noqa: PLC0415
     from app.services import external_policy  # noqa: PLC0415
     from app.services.betterstack_ips import is_health_client_allowed  # noqa: PLC0415
     from app.services.ntcapi_client import request_surface  # noqa: PLC0415
@@ -493,7 +492,7 @@ async def enforce_internal_api_access(request: Request, call_next):  # noqa: C90
             request_surface.set("external")
             request.state.surface = "external"
             client_ip = get_real_ip(request)
-            country = get_trusted_client_country(request)
+            country = get_client_country(request)
 
             principal, deny_status = external_policy.resolve_external_auth(
                 request,
@@ -587,7 +586,11 @@ app.add_middleware(
         "X-IETT-Client",
         "X-Arac-Session-Key",
     ],
-    expose_headers=["X-IETT-Updated-At", "X-IETT-Fleet-Snapshot"],
+    expose_headers=[
+        "X-IETT-Updated-At",
+        "X-IETT-Fleet-Snapshot",
+        "X-IETT-Announcements-Degraded",
+    ],
 )
 
 
@@ -748,6 +751,7 @@ async def health(request: Request):
     fleet_updated = get_fleet_updated_at()
     status_str = "ok" if is_healthy else "degraded"
 
+    from app.services import stop_cache, vehicle_cache  # noqa: PLC0415
     from app.services.telegram_reporter import TelegramReporter  # noqa: PLC0415
 
     watchdog_monitor = getattr(request.app.state, "watchdog", None)
@@ -763,6 +767,18 @@ async def health(request: Request):
         }
     )
 
+    try:
+        vehicle_cache_info = await asyncio.to_thread(vehicle_cache.get_cache_info)
+    except Exception as exc:
+        logger.warning("vehicle_cache.get_cache_info failed: %s", type(exc).__name__)
+        vehicle_cache_info = {"error": type(exc).__name__}
+
+    try:
+        stop_cache_info = await asyncio.to_thread(stop_cache.get_cache_info)
+    except Exception as exc:
+        logger.warning("stop_cache.get_cache_info failed: %s", type(exc).__name__)
+        stop_cache_info = {"error": type(exc).__name__}
+
     return {
         "status": status_str,
         "version": app.version,
@@ -773,6 +789,10 @@ async def health(request: Request):
         },
         "background_tasks": tasks_status,
         "cache": get_cache_stats(),
+        "persistent_caches": {
+            "vehicles": vehicle_cache_info,
+            "stops": stop_cache_info,
+        },
         "watchdog": watchdog_status,
         "mcp": mcp.get_mcp_stats(),
     }

@@ -22,6 +22,8 @@ _write_lock = threading.Lock()
 _initialized = False
 _primary_conn: sqlite3.Connection | None = None
 _is_memory = False
+_active_path: str | None = None
+_fallback_reason: str | None = None
 _all_conns: set[sqlite3.Connection] = set()
 _conn_gen = 0
 
@@ -66,7 +68,7 @@ def _init_vehicle_schema(conn: sqlite3.Connection, *, is_memory: bool) -> None:
 
 
 def get_db_connection() -> sqlite3.Connection:
-    global _primary_conn, _initialized, _is_memory
+    global _primary_conn, _initialized, _is_memory, _active_path, _fallback_reason
     conn = getattr(_local, "conn", None)
     if conn is not None and getattr(_local, "conn_gen", -1) == _conn_gen:
         try:
@@ -87,6 +89,8 @@ def get_db_connection() -> sqlite3.Connection:
         db_target = settings.vehicle_cache_path
         if not _initialized:
             _is_memory = db_target == ":memory:"
+            _active_path = ":memory:" if _is_memory else None
+            _fallback_reason = "configured_memory" if _is_memory else None
 
         new_conn: sqlite3.Connection | None = None
         if _is_memory:
@@ -101,6 +105,7 @@ def get_db_connection() -> sqlite3.Connection:
                 _initialized = True
             if _primary_conn is None:
                 _primary_conn = new_conn
+            _active_path = ":memory:"
         else:
             p = Path(db_target)
             if not p.is_absolute():
@@ -111,6 +116,8 @@ def get_db_connection() -> sqlite3.Connection:
                 if not _initialized:
                     _init_vehicle_schema(new_conn, is_memory=False)
                     _initialized = True
+                    _active_path = str(p)
+                    _fallback_reason = None
                 else:
                     new_conn.execute("PRAGMA synchronous = NORMAL;")
             except Exception as exc:
@@ -127,6 +134,8 @@ def get_db_connection() -> sqlite3.Connection:
                     if not _initialized:
                         _init_vehicle_schema(new_conn, is_memory=False)
                         _initialized = True
+                        _active_path = str(p_tmp)
+                        _fallback_reason = "tmp_fallback"
                     else:
                         new_conn.execute("PRAGMA synchronous = NORMAL;")
                 except Exception as exc2:
@@ -147,6 +156,8 @@ def get_db_connection() -> sqlite3.Connection:
                     if not _initialized:
                         _init_vehicle_schema(new_conn, is_memory=True)
                         _initialized = True
+                        _active_path = ":memory:"
+                        _fallback_reason = "memory_fallback"
                     if _primary_conn is None:
                         _primary_conn = new_conn
 
@@ -158,7 +169,7 @@ def get_db_connection() -> sqlite3.Connection:
 
 def close_connection() -> None:
     """Close and release all active SQLite connections across worker threads."""
-    global _primary_conn, _initialized, _is_memory, _conn_gen
+    global _primary_conn, _initialized, _is_memory, _active_path, _fallback_reason, _conn_gen
     with _init_lock:
         _conn_gen += 1
         conns_to_close = list(_all_conns)
@@ -184,6 +195,26 @@ def close_connection() -> None:
 
         _initialized = False
         _is_memory = False
+        _active_path = None
+        _fallback_reason = None
+
+
+def get_cache_info() -> dict[str, Any]:
+    """Return read-only diagnostics for the persistent vehicle SQLite cache."""
+    conn = get_db_connection()
+    if _is_memory:
+        with _write_lock:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM vehicle_cache;").fetchone()
+    else:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM vehicle_cache;").fetchone()
+    count = int(row["cnt"]) if row is not None else 0
+    return {
+        "configured_path": settings.vehicle_cache_path,
+        "active_path": _active_path or (":memory:" if _is_memory else settings.vehicle_cache_path),
+        "is_memory": _is_memory,
+        "fallback_reason": _fallback_reason,
+        "record_count": count,
+    }
 
 
 def clear_cache() -> None:

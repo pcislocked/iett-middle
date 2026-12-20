@@ -316,6 +316,7 @@ async def suggest_arac_bus(
                         {
                             "doorNumber": _as_str(item.get("doorNumber")) or "",
                             "plate": _as_str(item.get("plate")) or "",
+                            "source": "arac",
                         }
                         for item in items
                         if isinstance(item, dict)
@@ -332,6 +333,7 @@ async def suggest_arac_bus(
         {
             "doorNumber": _as_str(c.get("door_number")) or "",
             "plate": _as_str(c.get("plate")) or "",
+            "source": "cache",
         }
         for c in cached_hits
     ]

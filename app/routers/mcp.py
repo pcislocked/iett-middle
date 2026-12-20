@@ -851,7 +851,7 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
 
     # 3. Auth & M1/M2 country policy (invalid X-API-Key never falls back to anonymous MCP)
     client_ip = deps.get_real_ip(request)
-    country = deps.get_trusted_client_country(request)
+    country = deps.get_client_country(request)
     ua_family = _classify_ua_family(request.headers.get("user-agent", ""))
     ip_hash = external_policy.pseudonymize_ip(client_ip)
 

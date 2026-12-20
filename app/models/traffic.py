@@ -15,3 +15,5 @@ class TrafficSegment(BaseModel):
 class TrafficIndex(BaseModel):
     percent: int
     description: str
+    anatolia_percent: int | None = None
+    europe_percent: int | None = None

@@ -115,14 +115,14 @@ class TestProxyTrustAndSpoofedHeaders:
         untrusted.client = MagicMock(host="172.31.0.99")
         untrusted.headers = {"CF-Connecting-IP": "198.51.100.5", "CF-IPCountry": "TR"}
         assert deps.get_real_ip(untrusted) == "172.31.0.99"
-        assert deps.get_trusted_client_country(untrusted) == "UNKNOWN"
+        assert deps.get_client_country(untrusted) == "UNKNOWN"
 
         # Missing peer is never trusted
         missing_peer = MagicMock()
         missing_peer.client = None
         missing_peer.headers = {"CF-Connecting-IP": "198.51.100.5", "CF-IPCountry": "TR"}
         assert deps.get_real_ip(missing_peer) == "unknown"
-        assert deps.get_trusted_client_country(missing_peer) == "UNKNOWN"
+        assert deps.get_client_country(missing_peer) == "UNKNOWN"
 
         # Trusted peer with malformed CF-Connecting-IP falls back to valid XFF or peer
         malformed = MagicMock()
@@ -133,20 +133,20 @@ class TestProxyTrustAndSpoofedHeaders:
             "CF-IPCountry": "XX",
         }
         assert deps.get_real_ip(malformed) == "172.31.0.36"
-        assert deps.get_trusted_client_country(malformed) == "UNKNOWN"
+        assert deps.get_client_country(malformed) == "UNKNOWN"
 
         # Trusted peer with valid headers
         trusted = MagicMock()
         trusted.client = MagicMock(host="172.31.0.36")
         trusted.headers = {"CF-Connecting-IP": "198.51.100.42", "CF-IPCountry": "tr"}
         assert deps.get_real_ip(trusted) == "198.51.100.42"
-        assert deps.get_trusted_client_country(trusted) == "TR"
+        assert deps.get_client_country(trusted) == "TR"
 
         # Tor code T1 and blank are never treated as TR
         tor = MagicMock()
         tor.client = MagicMock(host="172.31.0.36")
         tor.headers = {"CF-IPCountry": "T1"}
-        assert deps.get_trusted_client_country(tor) == "UNKNOWN"
+        assert deps.get_client_country(tor) == "UNKNOWN"
 
     def test_pwa_internal_token_requires_trusted_pwa_proxy_peer(
         self, monkeypatch: pytest.MonkeyPatch
@@ -666,7 +666,7 @@ class TestCgnatBurstAndLogSuppression:
         assert flt.filter(rec_403) is False
         assert flt.filter(rec_429) is False
         assert flt.filter(rec_200) is True
-        assert rec_200.args is not None and rec_200.args[2] == "/v1/stops/nearby"
+        assert isinstance(rec_200.args, tuple) and rec_200.args[2] == "/v1/stops/nearby"
 
 
 class TestStreamableHttpMcpAndDiscovery:

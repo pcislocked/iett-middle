@@ -49,6 +49,19 @@ class TestTrafficClient:
             with pytest.raises(IettApiError):
                 await tc.get_traffic_segments()
 
+    async def test_get_traffic_index_parses_tkm_json_object(self, tc: TrafficClient) -> None:
+        from app.config import settings
+
+        assert "tkmservices.ibb.gov.tr" in settings.trafik_base
+        url = f"{settings.trafik_base}/TrafficIndex_Sc1_Cont"
+        with aioresponses() as m:
+            m.get(url, payload={"TI": 54, "TI_An": 62, "TI_Av": 51})
+            result = await tc.get_traffic_index()
+        assert result.percent == 54
+        assert result.anatolia_percent == 62
+        assert result.europe_percent == 51
+        assert result.description == "Moderate"
+
     async def test_get_traffic_index_returns_percent_and_description(
         self, tc: TrafficClient
     ) -> None:
