@@ -202,7 +202,11 @@ def close_connection() -> None:
 def get_cache_info() -> dict[str, Any]:
     """Return read-only diagnostics for the persistent vehicle SQLite cache."""
     conn = get_db_connection()
-    if _is_memory:
+    with _init_lock:
+        is_mem = _is_memory
+        active_path = _active_path
+        fallback_reason = _fallback_reason
+    if is_mem:
         with _write_lock:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM vehicle_cache;").fetchone()
     else:
@@ -210,9 +214,9 @@ def get_cache_info() -> dict[str, Any]:
     count = int(row["cnt"]) if row is not None else 0
     return {
         "configured_path": settings.vehicle_cache_path,
-        "active_path": _active_path or (":memory:" if _is_memory else settings.vehicle_cache_path),
-        "is_memory": _is_memory,
-        "fallback_reason": _fallback_reason,
+        "active_path": active_path or (":memory:" if is_mem else settings.vehicle_cache_path),
+        "is_memory": is_mem,
+        "fallback_reason": fallback_reason,
         "record_count": count,
     }
 

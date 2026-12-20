@@ -62,6 +62,19 @@ class TestTrafficClient:
         assert result.europe_percent == 51
         assert result.description == "Moderate"
 
+    async def test_get_traffic_index_ignores_invalid_optional_side_fields(
+        self, tc: TrafficClient
+    ) -> None:
+        from app.config import settings
+
+        url = f"{settings.trafik_base}/TrafficIndex_Sc1_Cont"
+        with aioresponses() as m:
+            m.get(url, payload={"TI": 54, "TI_An": "bad", "TI_Av": 150})
+            result = await tc.get_traffic_index()
+        assert result.percent == 54
+        assert result.anatolia_percent is None
+        assert result.europe_percent is None
+
     async def test_get_traffic_index_returns_percent_and_description(
         self, tc: TrafficClient
     ) -> None:

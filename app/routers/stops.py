@@ -695,6 +695,10 @@ async def fetch_stop_announcements_data(
             return_exceptions=True,
         )
 
+        for res in (global_result, stop_result):
+            if isinstance(res, BaseException) and not isinstance(res, Exception):
+                raise res
+
         if isinstance(stop_result, ExternalNtcApiBudgetError):
             raise stop_result
 
@@ -704,7 +708,7 @@ async def fetch_stop_announcements_data(
             logger.warning(f"Global announcements task failed for stop {dcode}: {global_result}")
             global_ok, global_list = False, []
 
-        if isinstance(stop_result, BaseException):
+        if isinstance(stop_result, Exception):
             logger.warning(f"Mobiett stop announcements failed for stop {dcode}: {stop_result}")
             stop_ok, stop_list = False, []
         else:

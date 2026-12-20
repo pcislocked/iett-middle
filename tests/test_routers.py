@@ -729,6 +729,7 @@ class TestRoutesAnnouncements:
         _store.pop("routes:announcements:500T", None)
         _store.pop("routes:announcements:global", None)
         with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
             patch(
                 "app.routers.routes.fetch_filtered_announcements",
                 AsyncMock(side_effect=RuntimeError("soap down")),
@@ -736,6 +737,66 @@ class TestRoutesAnnouncements:
             patch(
                 "app.routers.routes.get_route_stops",
                 AsyncMock(side_effect=RuntimeError("stops down")),
+            ),
+        ):
+            resp = client.get("/v1/routes/500T/announcements")
+        assert resp.status_code == 502
+        assert "routes:announcements:500T" not in _store
+
+    def test_route_announcements_partial_stop_success_returns_degraded_200(
+        self, client: TestClient
+    ) -> None:
+        from app.services.cache import _store
+
+        _store.pop("routes:announcements:500T", None)
+        stops_payload = [
+            {"direction": "G", "stop_code": "1000"},
+            {"direction": "G", "stop_code": "1001"},
+            {"direction": "G", "stop_code": "1002"},
+        ]
+
+        async def mock_stop_anns(self_obj: object, dcode: str):
+            if dcode == "1001":
+                return [{"HAT": "500T", "BILGI": "Stop traffic notice", "GUNCELLEME_SAATI": "10:00"}]
+            raise RuntimeError("single stop timeout")
+
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch(
+                "app.routers.routes.fetch_filtered_announcements",
+                AsyncMock(side_effect=RuntimeError("soap down")),
+            ),
+            patch(
+                "app.routers.routes.get_route_stops",
+                AsyncMock(return_value=stops_payload),
+            ),
+            patch(
+                "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+                new=mock_stop_anns,
+            ),
+        ):
+            resp = client.get("/v1/routes/500T/announcements")
+
+        assert resp.status_code == 200
+        assert resp.headers.get("X-IETT-Announcements-Degraded") == "true"
+        assert [a["message"] for a in resp.json()] == ["Stop traffic notice"]
+        assert "routes:announcements:500T" not in _store
+
+    def test_route_announcements_returns_502_when_global_fails_and_no_stops_checked(
+        self, client: TestClient
+    ) -> None:
+        from app.services.cache import _store
+
+        _store.pop("routes:announcements:500T", None)
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch(
+                "app.routers.routes.fetch_filtered_announcements",
+                AsyncMock(side_effect=RuntimeError("soap down")),
+            ),
+            patch(
+                "app.routers.routes.get_route_stops",
+                AsyncMock(return_value=[]),
             ),
         ):
             resp = client.get("/v1/routes/500T/announcements")
@@ -2280,6 +2341,36 @@ class TestStopAnnouncements:
         r = client.get("/v1/stops/260211/announcements")
         assert r.status_code == 502
         assert "stops:announcements:260211" not in _store
+
+    @pytest.mark.asyncio()
+    async def test_stop_announcements_propagates_cancelled_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import asyncio
+
+        from app.routers.stops import fetch_stop_announcements_data
+        from app.services.cache import _store
+
+        async def mock_get_routes(*args, **kwargs):
+            return ["135T"]
+
+        async def mock_fetch_filtered(*args, **kwargs):
+            return []
+
+        async def mock_cancelled(*args, **kwargs):
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr("app.routers.stops.get_routes_at_stop", mock_get_routes)
+        monkeypatch.setattr("app.routers.routes.fetch_filtered_announcements", mock_fetch_filtered)
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+            mock_cancelled,
+        )
+        monkeypatch.setattr("app.routers.stops.get_session", lambda: None)
+        _store.clear()
+
+        with pytest.raises(asyncio.CancelledError):
+            await fetch_stop_announcements_data("260211")
 
     def test_health_exposes_persistent_caches_diagnostics(self, client: TestClient) -> None:
         r = client.get("/health")

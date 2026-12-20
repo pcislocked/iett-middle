@@ -460,3 +460,16 @@ async def test_soap_router_concurrent_selection_reserves_slots_and_no_double_cou
 
         with pytest.raises(IettApiError, match="SOAP proxy pool rate limit exceeded"):
             await router._select_available_proxy([DUMMY_PROXY_1, DUMMY_PROXY_2], set())
+
+
+def test_retry_delay_clamps_extreme_values_and_strips_whitespace() -> None:
+    from email.utils import formatdate
+
+    from app.services.soap_router import _MAX_THROTTLE_SECONDS, _MIN_THROTTLE_SECONDS, _retry_delay
+
+    assert _retry_delay(" 120 ") == 120.0
+    assert _retry_delay("999999") == _MAX_THROTTLE_SECONDS
+    assert _retry_delay("0") == _MIN_THROTTLE_SECONDS
+    assert _retry_delay(formatdate(time.time() + 86400, usegmt=True)) == _MAX_THROTTLE_SECONDS
+    assert _retry_delay(formatdate(time.time() - 600, usegmt=True)) == _MIN_THROTTLE_SECONDS
+    assert _retry_delay("invalid-header") == 60.0

@@ -704,14 +704,14 @@ async def fetch_route_announcements_data(
 
         # 2. Get stops for the route to pull stop-specific announcements
         stops = []
-        stop_ok = True
+        stops_lookup_ok = True
         try:
             stops = await asyncio.wait_for(get_route_stops(hat_kodu), timeout=3.0)
         except ExternalNtcApiBudgetError:
             raise
         except Exception as exc:
             logger.warning("Failed to get route stops for announcements enrichment: %s", exc)
-            stop_ok = False
+            stops_lookup_ok = False
 
         stops_to_check = []
         if stops:
@@ -726,6 +726,8 @@ async def fetch_route_announcements_data(
 
         # 3. Pull from mobiett ybs API concurrently
         stop_anns = []
+        stop_any_ok = False
+        stop_complete = stops_lookup_ok
         if stops_to_check:
             session = get_session()
             m_client = MobiettClient(session)
@@ -741,11 +743,10 @@ async def fetch_route_announcements_data(
                     return False, []
 
             results = await asyncio.gather(*[_fetch_stop(code) for code in stops_to_check])
-            any_stop_ok = False
             any_stop_failed = False
             for ok, res_list in results:
                 if ok:
-                    any_stop_ok = True
+                    stop_any_ok = True
                 else:
                     any_stop_failed = True
                 for item in res_list:
@@ -764,10 +765,10 @@ async def fetch_route_announcements_data(
                                             "message": sub_msg,
                                         }
                                     )
-            if not any_stop_ok or any_stop_failed:
-                stop_ok = False
+            if any_stop_failed:
+                stop_complete = False
 
-        if not global_ok and not stop_ok:
+        if not global_ok and not stop_any_ok:
             raise HTTPException(502, detail="Hat duyuruları alınamadı.")
 
         # 4. Merge and deduplicate
@@ -780,7 +781,7 @@ async def fetch_route_announcements_data(
                 seen_messages.add(msg)
                 final_anns.append(ann)
 
-        if not global_ok or not stop_ok:
+        if not global_ok or not stop_complete:
             raise SkipCache({"_degraded": True, "items": final_anns})
 
         return final_anns

@@ -66,7 +66,7 @@ class TrafficClient:
             LookupError,
             RecursionError,
         ) as exc:
-            raise IettApiError("Traffic API GET failed") from exc
+            raise IettApiError(f"Traffic API GET failed ({type(exc).__name__})") from exc
 
     async def get_traffic_index(self) -> TrafficIndex:
         """City-wide congestion percentage (plus Anatolian/European breakdown when provided)."""

@@ -37,17 +37,25 @@ class _UpstreamThrottled(aiohttp.ClientError):
     """The SOAP gateway explicitly asked us to slow down."""
 
 
+_MIN_THROTTLE_SECONDS = 1.0
+_MAX_THROTTLE_SECONDS = 300.0
+
+
 def _retry_delay(header: str | None) -> float:
-    """Parse Retry-After delay seconds or HTTP date, defaulting to one minute."""
+    """Parse Retry-After delay seconds or HTTP date, clamped to [1s, 300s], defaulting to 60s."""
     if isinstance(header, str):
-        try:
-            if header.isascii() and header.isdecimal():
-                return float(int(header))
-            retry_at = parsedate_to_datetime(header)
-            if retry_at.tzinfo is not None:
-                return max(0.0, retry_at.timestamp() - time.time())
-        except (ValueError, TypeError, OverflowError, OSError):
-            pass
+        cleaned = header.strip()
+        if cleaned:
+            try:
+                if cleaned.isascii() and cleaned.isdecimal():
+                    raw_delay = float(int(cleaned))
+                    return min(_MAX_THROTTLE_SECONDS, max(_MIN_THROTTLE_SECONDS, raw_delay))
+                retry_at = parsedate_to_datetime(cleaned)
+                if retry_at.tzinfo is not None:
+                    raw_delay = retry_at.timestamp() - time.time()
+                    return min(_MAX_THROTTLE_SECONDS, max(_MIN_THROTTLE_SECONDS, raw_delay))
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
     return 60.0
 
 
@@ -250,6 +258,11 @@ class SoapRouteManager:
         if throttled:
             delay = _retry_delay(resp.headers.get("Retry-After"))
             self._throttled_until = max(self._throttled_until, time.monotonic() + delay)
+            logger.warning(
+                "SOAP upstream throttled (HTTP %s); pausing shared SOAP calls for %.1fs.",
+                resp.status,
+                delay,
+            )
             raise _UpstreamThrottled("SOAP upstream rate limit exceeded")
         resp.raise_for_status()
         return await read_bounded_text(resp)
