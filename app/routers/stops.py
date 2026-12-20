@@ -273,7 +273,7 @@ async def fetch_nearby_stops_data(
 
 
 @router.get("/nearby", response_model=list[NearbyStop])
-@limiter.limit("60/minute")
+@limiter.limit("240/minute")
 async def nearby_stops(
     request: Request,
     lat: float = Query(..., ge=-90, le=90),
@@ -522,7 +522,7 @@ async def fetch_stop_arrivals_data(
 
 
 @router.get("/{dcode}/arrivals", response_model=list[Arrival])
-@limiter.limit("240/minute")
+@limiter.limit("600/minute")
 async def get_arrivals(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
@@ -571,7 +571,7 @@ async def get_routes_at_stop(dcode: str) -> list[str]:
 
 
 @router.get("/{dcode}/routes", response_model=list[str])
-@limiter.limit("240/minute")
+@limiter.limit("600/minute")
 async def get_routes_at_stop_endpoint(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
@@ -580,7 +580,7 @@ async def get_routes_at_stop_endpoint(
 
 
 @router.get("/{dcode}", response_model=StopDetail)
-@limiter.limit("600/minute")
+@limiter.limit("1200/minute")
 async def get_stop_detail(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
@@ -742,7 +742,7 @@ async def fetch_stop_announcements_data(dcode: str) -> list[Announcement]:
 
 
 @router.get("/{dcode}/announcements", response_model=list[Announcement])
-@limiter.limit("240/minute")
+@limiter.limit("600/minute")
 async def get_stop_announcements(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
@@ -770,7 +770,7 @@ def _has_stop_info_fields(info: dict[str, Any] | None) -> bool:
 
 
 @router.get("/{dcode}/info", response_model=StopInfo)
-@limiter.limit("240/minute")
+@limiter.limit("600/minute")
 async def get_stop_info(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),

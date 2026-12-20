@@ -85,7 +85,7 @@ def get_rate_limit_key(request: Request) -> str:
 
 
 # Parameterized endpoints share one bucket per principal or anonymous IP.
-limiter = Limiter(key_func=get_rate_limit_key, default_limits=["600/minute"], key_style="endpoint")
+limiter = Limiter(key_func=get_rate_limit_key, default_limits=["1200/minute"], key_style="endpoint")
 
 _MAX_TRACKED_CARDINALITY_IPS = 4096
 _route_buses_cardinality: OrderedDict[str, dict[str, float]] = OrderedDict()
