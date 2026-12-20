@@ -20,6 +20,8 @@ _write_lock = threading.Lock()
 _initialized = False
 _primary_conn: sqlite3.Connection | None = None
 _is_memory = False
+_active_path: str | None = None
+_is_fallback = False
 _all_conns: set[sqlite3.Connection] = set()
 _conn_gen = 0
 
@@ -85,7 +87,7 @@ def _init_stop_schema(conn: sqlite3.Connection, *, is_memory: bool) -> None:
 
 
 def get_db_connection() -> sqlite3.Connection:
-    global _primary_conn, _initialized, _is_memory
+    global _primary_conn, _initialized, _is_memory, _active_path, _is_fallback
     conn = getattr(_local, "conn", None)
     if conn is not None and getattr(_local, "conn_gen", -1) == _conn_gen:
         try:
@@ -117,6 +119,8 @@ def get_db_connection() -> sqlite3.Connection:
             new_conn = _open_stop_conn(uri_target, uri=True)
             if not _initialized:
                 _init_stop_schema(new_conn, is_memory=True)
+                _active_path = ":memory:"
+                _is_fallback = db_target != ":memory:"
                 _initialized = True
             if _primary_conn is None:
                 _primary_conn = new_conn
@@ -129,6 +133,8 @@ def get_db_connection() -> sqlite3.Connection:
                 new_conn = _open_stop_conn(str(p), uri=False)
                 if not _initialized:
                     _init_stop_schema(new_conn, is_memory=False)
+                    _active_path = str(p)
+                    _is_fallback = False
                     _initialized = True
                 else:
                     new_conn.execute("PRAGMA synchronous = NORMAL;")
@@ -145,6 +151,8 @@ def get_db_connection() -> sqlite3.Connection:
                     new_conn = _open_stop_conn(str(p_tmp), uri=False)
                     if not _initialized:
                         _init_stop_schema(new_conn, is_memory=False)
+                        _active_path = str(p_tmp)
+                        _is_fallback = True
                         _initialized = True
                     else:
                         new_conn.execute("PRAGMA synchronous = NORMAL;")
@@ -165,6 +173,8 @@ def get_db_connection() -> sqlite3.Connection:
                     )
                     if not _initialized:
                         _init_stop_schema(new_conn, is_memory=True)
+                        _active_path = ":memory:"
+                        _is_fallback = True
                         _initialized = True
                     if _primary_conn is None:
                         _primary_conn = new_conn
@@ -177,7 +187,7 @@ def get_db_connection() -> sqlite3.Connection:
 
 def close_connection() -> None:
     """Close and release all active SQLite connections across worker threads."""
-    global _primary_conn, _initialized, _is_memory, _conn_gen
+    global _primary_conn, _initialized, _is_memory, _active_path, _is_fallback, _conn_gen
     with _init_lock:
         _conn_gen += 1
         conns_to_close = list(_all_conns)
@@ -203,6 +213,36 @@ def close_connection() -> None:
 
         _initialized = False
         _is_memory = False
+        _active_path = None
+        _is_fallback = False
+
+
+def get_cache_info() -> dict[str, Any]:
+    """Return read-only diagnostics for the persistent stop SQLite cache."""
+    try:
+        conn = get_db_connection()
+        if _is_memory:
+            with _write_lock:
+                row = conn.execute("SELECT COUNT(*) AS cnt FROM stop_cache;").fetchone()
+        else:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM stop_cache;").fetchone()
+        count = int(row["cnt"]) if row else 0
+        return {
+            "backend": "memory" if _is_memory else "sqlite",
+            "configured_path": settings.stop_cache_path,
+            "active_path": _active_path or (":memory:" if _is_memory else settings.stop_cache_path),
+            "is_fallback": _is_fallback,
+            "count": count,
+        }
+    except Exception as exc:
+        logger.warning("Failed to inspect stop_cache info: %s", exc)
+        return {
+            "backend": "error",
+            "configured_path": settings.stop_cache_path,
+            "active_path": _active_path,
+            "is_fallback": True,
+            "count": 0,
+        }
 
 
 def clear_cache() -> None:

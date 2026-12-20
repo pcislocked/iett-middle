@@ -32,8 +32,13 @@ class TrafficClient:
 
     async def _get_json(self, path: str) -> list | dict | int | float | str:
         url = f"{settings.trafik_base}/{path}"
+        last_exc: Exception | None = None
         try:
-            async with self._session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            async with self._session.get(
+                url,
+                headers={"User-Agent": settings.user_agent(via_proxy=False)},
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
                 resp.raise_for_status()
                 text = await read_bounded_text(resp)
             return await asyncio.to_thread(json.loads, text)
@@ -44,7 +49,37 @@ class TrafficClient:
             LookupError,
             RecursionError,
         ) as exc:
-            raise IettApiError("Traffic API GET failed") from exc
+            last_exc = exc
+
+        # Optional proxy fallback when direct trafic.ibb.gov.tr fails (e.g. datacenter IP block)
+        proxy_urls = settings.effective_soap_proxy_urls
+        if proxy_urls:
+            for proxy_url in proxy_urls[:2]:
+                try:
+                    async with self._session.get(
+                        url,
+                        proxy=proxy_url,
+                        headers={"User-Agent": settings.user_agent(via_proxy=True)},
+                        timeout=aiohttp.ClientTimeout(total=15),
+                    ) as resp:
+                        resp.raise_for_status()
+                        text = await read_bounded_text(resp)
+                    return await asyncio.to_thread(json.loads, text)
+                except (
+                    aiohttp.ClientError,
+                    asyncio.TimeoutError,
+                    ValueError,
+                    LookupError,
+                    RecursionError,
+                ) as proxy_exc:
+                    last_exc = proxy_exc
+                    logger.warning(
+                        "Traffic API proxy fallback failed for %s: %s",
+                        path,
+                        type(proxy_exc).__name__,
+                    )
+
+        raise IettApiError("Traffic API GET failed") from last_exc
 
     async def get_traffic_index(self) -> TrafficIndex:
         """City-wide congestion percentage."""

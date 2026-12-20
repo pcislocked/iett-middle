@@ -7,7 +7,7 @@ import logging
 import time
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Path, Query, Request
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from app.config import settings
 from app.deps import get_session, limiter, record_stops_batch
@@ -522,24 +522,40 @@ def fix_encoding(text: str | None) -> str | None:
     return text
 
 
-async def fetch_filtered_announcements(route_list: set[str]) -> list[dict]:
+_global_anns_negative_until: float = 0.0
+
+
+async def fetch_filtered_announcements(
+    route_list: set[str],
+    *,
+    raise_on_error: bool = False,
+) -> list[dict]:
+    global _global_anns_negative_until
     route_list = {_normalize_hat_kodu(r) for r in route_list if r.strip()}
     if not route_list:
         return []
 
     key = "routes:announcements:global"
 
+    if raise_on_error and time.monotonic() < _global_anns_negative_until:
+        raise IettApiError("Global announcements upstream recently failed")
+
     async def _fetch() -> list[dict[str, Any]]:
+        global _global_anns_negative_until
         client = IettClient(get_session())
         try:
             announcements = await asyncio.wait_for(client.get_announcements(), timeout=3.0)
         except (IettApiError, asyncio.TimeoutError) as exc:
+            if raise_on_error:
+                raise IettApiError(f"Global announcements fetch failed: {exc}") from exc
             logger.warning(
                 "IETT API failed for global announcements, applying 300s negative cache: %s",
                 exc,
             )
+            _global_anns_negative_until = time.monotonic() + 300.0
             await cache_set(key, [], 300)
             raise SkipCache([])
+        _global_anns_negative_until = 0.0
         return [a.model_dump() for a in announcements]
 
     all_anns = await cache_get_or_fetch(
@@ -584,6 +600,7 @@ async def get_batch_announcements(
 @limiter.limit("60/minute")
 async def get_route_announcements(
     request: Request,
+    response: Response,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
 ):
     """Active disruption and traffic announcements for a specific route.
@@ -596,18 +613,23 @@ async def get_route_announcements(
     """
     hat_kodu = _normalize_hat_kodu(hat_kodu)
     key = f"routes:announcements:{hat_kodu}"
+    partial_degraded = False
 
     async def _fetch():
+        nonlocal partial_degraded
         route_list = {hat_kodu}
+        global_failed = False
+        stops_failed = False
 
         # 1. Get global announcements for the route
         try:
             global_anns = await asyncio.wait_for(
-                fetch_filtered_announcements(route_list), timeout=3.0
+                fetch_filtered_announcements(route_list, raise_on_error=True), timeout=3.0
             )
         except Exception as exc:
             logger.warning("Failed to fetch global announcements for route %s: %s", hat_kodu, exc)
             global_anns = []
+            global_failed = True
 
         # 2. Get stops for the route to pull stop-specific announcements
         stops = []
@@ -615,6 +637,7 @@ async def get_route_announcements(
             stops = await asyncio.wait_for(get_route_stops(hat_kodu), timeout=3.0)
         except Exception as exc:
             logger.warning("Failed to get route stops for announcements enrichment: %s", exc)
+            stops_failed = True
 
         stops_to_check = []
         if stops:
@@ -639,14 +662,17 @@ async def get_route_announcements(
             m_client = MobiettClient(session)
 
             async def _fetch_stop(dcode: str):
-                try:
-                    return await m_client.get_stop_announcements(dcode)
-                except Exception as exc:
-                    logger.warning("Failed to fetch stop announcements for %s: %s", dcode, exc)
-                    return []
+                return await m_client.get_stop_announcements(dcode)
 
-            results = await asyncio.gather(*[_fetch_stop(code) for code in stops_to_check])
-            for res_list in results:
+            results = await asyncio.gather(
+                *[_fetch_stop(code) for code in stops_to_check], return_exceptions=True
+            )
+            failed_stop_fetches = 0
+            for code, res_list in zip(stops_to_check, results):
+                if isinstance(res_list, BaseException):
+                    failed_stop_fetches += 1
+                    logger.warning("Failed to fetch stop announcements for %s: %s", code, res_list)
+                    continue
                 for item in res_list:
                     if item.get("HAT") == hat_kodu:
                         msg = fix_encoding(item.get("BILGI", ""))
@@ -664,6 +690,8 @@ async def get_route_announcements(
                                             "message": sub_msg,
                                         }
                                     )
+            if failed_stop_fetches == len(stops_to_check):
+                stops_failed = True
 
         # 4. Merge and deduplicate
         seen_messages = set()
@@ -676,15 +704,28 @@ async def get_route_announcements(
                 seen_messages.add(msg)
                 final_anns.append(ann)
 
+        if global_failed and (stops_failed or not final_anns):
+            raise HTTPException(
+                status_code=502,
+                detail="Hat duyuruları alınırken geçici bir hata oluştu.",
+            )
+
+        if global_failed or stops_failed:
+            partial_degraded = True
+            raise SkipCache(final_anns)
+
         return final_anns
 
-    return await cache_get_or_fetch(
+    data = await cache_get_or_fetch(
         key,
         settings.cache_ttl_announcements,
         _fetch,
         stale_ttl=settings.cache_stale_ttl,
         jitter=True,
     )
+    if partial_degraded:
+        response.headers["X-IETT-Announcements-Degraded"] = "partial"
+    return data
 
 
 @router.get("/{hat_kodu}/info", response_model=RouteInfo)

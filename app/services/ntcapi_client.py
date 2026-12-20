@@ -38,6 +38,12 @@ _token_expiry: float = 0.0  # unix timestamp
 _token_lock = LazyLock()
 
 
+def _ntcapi_user_agent() -> str:
+    """Resolve User-Agent for ntcapi calls (standardized default with optional override)."""
+    custom = (settings.ntcapi_user_agent or "").strip()
+    return custom if custom else settings.user_agent(via_proxy=False)
+
+
 def _normalize_kapino(raw: Any) -> str:
     k = str(raw or "").strip()
     m = re.match(r"^([A-Za-z]{1,2})(\d+)$", k)
@@ -68,7 +74,7 @@ async def _ensure_token(session: aiohttp.ClientSession) -> str:
             async with session.post(
                 _TOKEN_URL,
                 json=payload,
-                headers={"User-Agent": "okhttp/5.0.0-alpha.11"},
+                headers={"User-Agent": _ntcapi_user_agent()},
                 timeout=aiohttp.ClientTimeout(total=8.0, connect=3.0, sock_connect=3.0),
             ) as resp:
                 if resp.status != 200:
@@ -138,7 +144,7 @@ async def _call_service(
             json=body,
             headers={
                 "Authorization": f"Bearer {token}",
-                "User-Agent": "okhttp/5.0.0-alpha.11",
+                "User-Agent": _ntcapi_user_agent(),
             },
             timeout=aiohttp.ClientTimeout(total=8.0, connect=3.0, sock_connect=3.0),
         ) as resp:

@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     cache_ttl_schedule: int = 3600
     cache_ttl_announcements: int = 300
     cache_ttl_traffic: int = 30
+    cache_stale_ttl_traffic: int = 600
     cache_ttl_search: int = 300
     cache_stale_ttl: int = 60
 
@@ -38,6 +39,7 @@ class Settings(BaseSettings):
     ntcapi_scope: str = "VLCn2qErUdrr1Ehg0yxWObMW9krFb7RC service"
     ntcapi_ybs_username: str = "netuce"
     ntcapi_ybs_password: str = "n1!t8c7M1"
+    ntcapi_user_agent: str | None = None
 
     # data.ibb.gov.tr — IBB Open Data Portal API Key (passed via env IBB_DATA_API_KEY)
     ibb_data_api_key: str | None = None

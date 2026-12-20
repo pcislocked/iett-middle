@@ -10,7 +10,7 @@ import re
 import time
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Path, Query, Request
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from app.config import settings
 from app.deps import (
@@ -618,6 +618,7 @@ async def get_stop_detail(
 @limiter.limit("60/minute")
 async def get_stop_announcements(
     request: Request,
+    response: Response,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
 ) -> list[Announcement]:
     dcode = dcode.strip()
@@ -630,46 +631,54 @@ async def get_stop_announcements(
       2) **Stop Traffic:** Stop-specific real-time traffic/congestion notices (e.g., "TRAFİK YOĞUNLUĞU").
     """
     key = f"stops:announcements:{dcode}"
+    partial_degraded = False
 
     async def _fetch() -> list[dict[str, Any]]:
+        nonlocal partial_degraded
         from app.routers.routes import fetch_filtered_announcements
+        from app.services.cache import SkipCache
         from app.services.mobiett_client import MobiettClient
 
         session = get_session()
         mobiett_client = MobiettClient(session)
 
         async def _fetch_global_anns() -> list[dict[str, Any]]:
+            routes_failed = False
             try:
                 route_codes = await asyncio.wait_for(get_routes_at_stop(dcode), timeout=2.5)
             except HTTPException as exc:
                 logger.warning(f"Failed to fetch routes for stop {dcode}: {exc.detail}")
                 route_codes = []
+                routes_failed = True
             except Exception as exc:
                 logger.warning(f"Unexpected error fetching routes for stop {dcode}: {exc}")
                 route_codes = []
+                routes_failed = True
 
-            try:
-                return await asyncio.wait_for(
-                    fetch_filtered_announcements(set(route_codes)), timeout=2.5
-                )
-            except Exception as e:
-                logger.warning(f"Global announcements failed for stop {dcode}: {e}")
-                return []
+            res = await asyncio.wait_for(
+                fetch_filtered_announcements(set(route_codes), raise_on_error=True),
+                timeout=2.5,
+            )
+            if routes_failed and not res:
+                raise IettApiError(f"Failed to resolve routes for stop {dcode}")
+            return res
 
         # Fetch global announcements (routes + SOAP) concurrently with Mobiett stop-specific announcements
-        try:
-            global_anns, stop_anns = await asyncio.gather(
-                _fetch_global_anns(),
-                mobiett_client.get_stop_announcements(dcode),
-                return_exceptions=True,
-            )
+        global_anns, stop_anns = await asyncio.gather(
+            _fetch_global_anns(),
+            mobiett_client.get_stop_announcements(dcode),
+            return_exceptions=True,
+        )
 
-            global_list: list[dict[str, Any]] = global_anns if isinstance(global_anns, list) else []
-            stop_list: list[Any] = stop_anns if isinstance(stop_anns, list) else []
+        global_failed = isinstance(global_anns, BaseException)
+        stop_failed = isinstance(stop_anns, BaseException)
+        if global_failed:
+            logger.warning("Global announcements failed for stop %s: %s", dcode, global_anns)
+        if stop_failed:
+            logger.warning("Mobiett stop announcements failed for stop %s: %s", dcode, stop_anns)
 
-        except Exception as e:
-            logger.error(f"Error fetching combined announcements for stop {dcode}: {e}")
-            global_list, stop_list = [], []
+        global_list: list[dict[str, Any]] = global_anns if isinstance(global_anns, list) else []
+        stop_list: list[Any] = stop_anns if isinstance(stop_anns, list) else []
 
         # 3. Merge and deduplicate
         combined: list[dict[str, Any]] = []
@@ -707,11 +716,23 @@ async def get_stop_announcements(
                 )
                 seen.add(key_tuple)
 
+        if (global_failed and stop_failed) or ((global_failed or stop_failed) and not combined):
+            raise HTTPException(
+                status_code=502,
+                detail="Duyurular yüklenirken geçici bir hata oluştu.",
+            )
+
+        if global_failed or stop_failed:
+            partial_degraded = True
+            raise SkipCache(combined)
+
         return combined
 
     announcements_data = await cache_get_or_fetch(
         key, 300, _fetch, stale_ttl=settings.cache_stale_ttl, jitter=True
     )
+    if partial_degraded:
+        response.headers["X-IETT-Announcements-Degraded"] = "partial"
     return [Announcement.model_validate(a) for a in announcements_data]
 
 

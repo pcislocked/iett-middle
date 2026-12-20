@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 import sys
@@ -260,7 +261,11 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
-    expose_headers=["X-IETT-Updated-At", "X-IETT-Fleet-Snapshot"],
+    expose_headers=[
+        "X-IETT-Updated-At",
+        "X-IETT-Fleet-Snapshot",
+        "X-IETT-Announcements-Degraded",
+    ],
 )
 
 
@@ -326,7 +331,13 @@ async def health(request: Request):
     fleet_updated = get_fleet_updated_at()
     status_str = "ok" if is_healthy else "degraded"
 
+    from app.services import stop_cache, vehicle_cache  # noqa: PLC0415
     from app.services.telegram_reporter import TelegramReporter  # noqa: PLC0415
+
+    vehicle_cache_info, stop_cache_info = await asyncio.gather(
+        asyncio.to_thread(vehicle_cache.get_cache_info),
+        asyncio.to_thread(stop_cache.get_cache_info),
+    )
 
     watchdog_monitor = getattr(request.app.state, "watchdog", None)
     watchdog_status = (
@@ -351,6 +362,10 @@ async def health(request: Request):
         },
         "background_tasks": tasks_status,
         "cache": get_cache_stats(),
+        "persistent_caches": {
+            "vehicles": vehicle_cache_info,
+            "stops": stop_cache_info,
+        },
         "watchdog": watchdog_status,
     }
 
