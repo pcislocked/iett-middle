@@ -356,6 +356,10 @@ def _sanitize_canonical_arrival(arr: CanonicalArrival) -> CanonicalArrival | Non
         if not valid_coord:
             arr["lat"] = None
             arr["lon"] = None
+    route_code = str(arr.get("route_code") or "").strip()
+    eta_raw = str(arr.get("eta_raw") or "").strip()
+    if not route_code and not eta_raw:
+        return None
     # Enforce the full Arrival response contract BEFORE inserting into cache so malformed
     # upstream fields (e.g. numeric son_konum_saati) can never poison the cache with HTTP 500s.
     try:

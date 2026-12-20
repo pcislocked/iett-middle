@@ -70,10 +70,10 @@ def from_ntcapi_ybs(item: dict[str, Any]) -> CanonicalArrival:
     """
     lat, lon = _parse_son_konum(item.get("son_konum"))
     return CanonicalArrival(
-        route_code=str(item.get("hatkodu") or ""),
-        destination=clean_destination(item.get("hattip") or item.get("hatadi") or ""),
+        route_code=_safe_text(item.get("hatkodu")),
+        destination=clean_destination(_safe_text(item.get("hattip")) or _safe_text(item.get("hatadi"))),
         eta_minutes=_safe_int(item.get("dakika")),
-        eta_raw=str(item.get("saat") or ""),
+        eta_raw=_safe_text(item.get("saat")),
         kapino=_normalize_kapino(item.get("kapino")),
         plate=None,  # enriched by caller from fleet store
         lat=lat,
@@ -116,6 +116,25 @@ def from_iett_html(item: dict[str, Any]) -> CanonicalArrival:
 # ---------------------------------------------------------------------------
 # Helpers (module-private)
 # ---------------------------------------------------------------------------
+
+
+def _safe_text(value: Any) -> str:
+    """Convert a string or bounded finite non-zero scalar to stripped text, else ''."""
+    import math
+
+    if value is None or isinstance(value, bool):
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, int):
+        if value == 0 or not (-10_000_000 <= value <= 10_000_000):
+            return ""
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or value == 0.0 or not (-10_000_000 <= value <= 10_000_000):
+            return ""
+        return str(int(value)) if value.is_integer() else str(value)
+    return ""
 
 
 def _safe_int(value: Any) -> int | None:
@@ -232,9 +251,11 @@ def _parse_son_konum(value: Any) -> tuple[float | None, float | None]:
 
 
 def _normalize_kapino(raw: Any) -> str | None:
-    """Ensure kapino follows the X-ZZZZ pattern if applicable."""
-    k = str(raw or "").strip()
-    if not k:
+    """Ensure kapino is a valid alphanumeric string following the X-ZZZZ pattern if applicable."""
+    if not isinstance(raw, str):
+        return None
+    k = raw.strip()
+    if not k or not re.sub(r"[^A-Z0-9]", "", k.upper()):
         return None
     m = re.match(r"^([A-Za-z]{1,2})(\d+)$", k)
     if m:

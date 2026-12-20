@@ -171,10 +171,18 @@ class AracClient:
         try:
             async with self._session.post(url, **kwargs) as resp:
                 try:
-                    text = await read_bounded_text(resp)
+                    text = await read_bounded_text(
+                        resp,
+                        errors="replace" if resp.status >= 400 else "strict",
+                    )
                 except ResponseTooLargeError as exc:
                     raise AracApiError(
                         f"ARAC {path} response exceeded size limit",
+                        status_code=502,
+                    ) from exc
+                except UnicodeDecodeError as exc:
+                    raise AracApiError(
+                        f"ARAC {path} returned invalid UTF-8 bytes",
                         status_code=502,
                     ) from exc
                 if resp.status >= 400:

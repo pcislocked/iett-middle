@@ -193,7 +193,7 @@ class IettClient:
                 timeout=timeout,
             ) as resp:
                 resp.raise_for_status()
-                return await read_bounded_text(resp)
+                return await read_bounded_text(resp, errors="strict")
         except Exception as exc:
             raise IettApiError(f"GET {url} failed: {exc}") from exc
 

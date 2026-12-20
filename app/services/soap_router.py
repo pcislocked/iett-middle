@@ -362,7 +362,7 @@ class SoapRouteManager:
             self._throttled_until = max(self._throttled_until, time.monotonic() + delay)
             raise _UpstreamThrottled("SOAP upstream rate limit exceeded")
         resp.raise_for_status()
-        return await read_bounded_text(resp)
+        return await read_bounded_text(resp, errors="strict")
 
     async def post(
         self,

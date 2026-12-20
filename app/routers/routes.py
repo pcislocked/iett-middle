@@ -350,10 +350,7 @@ async def get_route_buses(
                     )
                     for i, b in enumerate(reconciled):
                         if not b.plate and b.kapino:
-                            pl = (
-                                get_in_memory_plate_by_kapino(b.kapino)
-                                or plate_memo.get(b.kapino)
-                            )
+                            pl = get_in_memory_plate_by_kapino(b.kapino)
                             if pl:
                                 reconciled[i] = b.model_copy(update={"plate": pl})
                     return reconciled

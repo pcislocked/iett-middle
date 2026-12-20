@@ -343,12 +343,13 @@ async def health(request: Request):
     fleet_updated = get_fleet_updated_at()
     status_str = "ok" if is_healthy else "degraded"
 
+    from app.deps import run_tracked_stop_read, run_tracked_vehicle_read  # noqa: PLC0415
     from app.services import stop_cache, vehicle_cache  # noqa: PLC0415
     from app.services.telegram_reporter import TelegramReporter  # noqa: PLC0415
 
     vehicle_cache_info, stop_cache_info = await asyncio.gather(
-        asyncio.to_thread(vehicle_cache.get_cache_info),
-        asyncio.to_thread(stop_cache.get_cache_info),
+        run_tracked_vehicle_read(vehicle_cache.get_cache_info),
+        run_tracked_stop_read(stop_cache.get_cache_info),
     )
 
     watchdog_monitor = getattr(request.app.state, "watchdog", None)

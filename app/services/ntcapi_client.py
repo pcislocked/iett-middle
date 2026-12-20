@@ -225,14 +225,29 @@ async def get_stop_arrivals(
                 stack.extend(cur)
         return True
 
-    import math
+    def _validate_arrival_scalar(val: Any) -> tuple[bool, str]:
+        """Validate one arrival route/time scalar without overflowing on huge integers.
 
-    def _nonblank_scalar(val: Any) -> bool:
+        Returns (is_valid_type_and_bounds, usable_text). Numeric 0 and whitespace-only
+        strings are valid-but-empty so at least one usable route or time value is required.
+        """
+        if val is None:
+            return (True, "")
+        if isinstance(val, bool):
+            return (False, "")
         if isinstance(val, str):
-            return bool(val.strip())
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            return math.isfinite(val)
-        return False
+            return (True, val.strip())
+        if isinstance(val, int):
+            if not (-10_000_000 <= val <= 10_000_000):
+                return (False, "")
+            return (True, "" if val == 0 else str(val))
+        if isinstance(val, float):
+            if not math.isfinite(val) or not (-10_000_000 <= val <= 10_000_000):
+                return (False, "")
+            if val == 0.0:
+                return (True, "")
+            return (True, str(int(val)) if val.is_integer() else str(val))
+        return (False, "")
 
     valid: list[dict[str, Any]] = []
     saw_corrupt = False
@@ -248,9 +263,17 @@ async def get_stop_arrivals(
             saw_corrupt = True
             logger.warning("ntcapi: rejecting arrival item with invalid UTF-8 for stop %s", dcode)
             continue
-        if not (_nonblank_scalar(item.get("hatkodu")) or _nonblank_scalar(item.get("saat"))):
+        hk_ok, hk_str = _validate_arrival_scalar(item.get("hatkodu"))
+        saat_ok, saat_str = _validate_arrival_scalar(item.get("saat"))
+        if not hk_ok or not saat_ok:
             saw_corrupt = True
-            logger.warning("ntcapi: skipping arrival item with no valid scalar route/time: %r", item)
+            logger.warning(
+                "ntcapi: skipping arrival item with malformed route/time scalar: %r", item
+            )
+            continue
+        if not (hk_str or saat_str):
+            saw_corrupt = True
+            logger.warning("ntcapi: skipping arrival item with no usable route/time: %r", item)
             continue
         valid.append(item)
     if raw and not valid and saw_corrupt:
@@ -310,39 +333,55 @@ async def get_bus_location(
     }
 
 
-def _parse_strict_sequence(raw: Any) -> int | None:
-    """Parse a bounded finite integral route-stop sequence, rejecting inf/nan/oversized values."""
+def _parse_bounded_integral(
+    raw: Any,
+    *,
+    min_value: int = -10_000_000,
+    max_value: int = 10_000_000,
+    default_on_empty: int | None = None,
+) -> int | None:
+    """Parse an exact integral sequence number within [min_value, max_value].
+
+    Accepts ints, finite integral floats (e.g. 2.0), and ASCII integral strings (e.g. "2", "2.0").
+    Rejects booleans, fractional values (e.g. "4.9", -0.5, "100000.9"), non-finite floats, and
+    overflowing integers without silently truncating.
+    """
     if raw is None:
-        return 0
+        return default_on_empty
     if isinstance(raw, bool):
         return None
     if isinstance(raw, int):
-        return raw if -10_000_000 <= raw <= 10_000_000 else None
+        return raw if min_value <= raw <= max_value else None
     if isinstance(raw, float):
         if not math.isfinite(raw) or not raw.is_integer():
             return None
         val = int(raw)
-        return val if -10_000_000 <= val <= 10_000_000 else None
+        return val if min_value <= val <= max_value else None
     if isinstance(raw, str):
         s = raw.strip()
         if not s:
-            return 0
-        if len(s) > 18:
+            return default_on_empty
+        if len(s) > 18 or not s.isascii():
             return None
         if re.fullmatch(r"[+-]?\d+", s):
             try:
                 val = int(s)
-                return val if -10_000_000 <= val <= 10_000_000 else None
+                return val if min_value <= val <= max_value else None
             except ValueError:
                 return None
         if re.fullmatch(r"[+-]?\d+\.0+", s):
             try:
                 val = int(s.split(".", 1)[0])
-                return val if -10_000_000 <= val <= 10_000_000 else None
+                return val if min_value <= val <= max_value else None
             except ValueError:
                 return None
         return None
     return None
+
+
+def _parse_strict_sequence(raw: Any) -> int | None:
+    """Parse a bounded finite integral route-stop sequence, rejecting inf/nan/oversized values."""
+    return _parse_bounded_integral(raw, default_on_empty=0)
 
 
 def _parse_valid_stop_coord(raw_lat: Any, raw_lon: Any) -> tuple[float | None, float | None]:
@@ -594,8 +633,6 @@ async def get_route_buses_ybs(
     raw: list[dict] = await _call_service(session, "ybs", payload)
     if not isinstance(raw, list):
         return []
-    import math
-
     from app.services.iett_parser import is_valid_bus_position, is_valid_coordinates
 
     positions: list[BusPosition] = []
@@ -616,27 +653,9 @@ async def get_route_buses_ybs(
                     direction_letter = p
                     break
             seq = item.get("H_GOREV_DURAK_GECIS_SIRANO")
-            stop_seq: int | None = None
-            if seq is not None and not isinstance(seq, bool):
-                try:
-                    if isinstance(seq, int):
-                        if 0 <= seq <= 100_000:
-                            stop_seq = seq
-                    elif isinstance(seq, float):
-                        if math.isfinite(seq):
-                            iv = int(seq)
-                            if 0 <= iv <= 100_000:
-                                stop_seq = iv
-                    elif isinstance(seq, str):
-                        s_seq = seq.strip()
-                        if s_seq and len(s_seq) <= 12:
-                            fv = float(s_seq)
-                            if math.isfinite(fv):
-                                iv = int(fv)
-                                if 0 <= iv <= 100_000:
-                                    stop_seq = iv
-                except (ValueError, TypeError, OverflowError):
-                    stop_seq = None
+            stop_seq = _parse_bounded_integral(
+                seq, min_value=0, max_value=100_000, default_on_empty=None
+            )
             last_seen_raw = item.get("SISTEMSAATI")
             bus = BusPosition(
                 kapino=kapino,

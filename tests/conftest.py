@@ -23,6 +23,7 @@ from app.services import stop_cache, vehicle_cache
 from app.services.cache import _inflight, _store
 
 settings.vehicle_cache_path = ":memory:"
+settings.stop_cache_path = ":memory:"
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +34,7 @@ def clear_cache():
     vehicle_cache.reopen_connection()
     stop_cache.reopen_connection()
     vehicle_cache.clear_cache()
+    stop_cache.clear_cache()
     deps.clear_fleet_store()
     deps.clear_stop_store()
 

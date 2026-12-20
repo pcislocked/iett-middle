@@ -91,6 +91,7 @@ _fleet_refresh_task: asyncio.Task | None = None
 # kapino (upper) → last known route_code (survives when bus parks / goes offline)
 _kapino_last_route: dict[str, str] = {}
 _kapino_updated_at: dict[str, float] = {}
+_kapino_obs_mono: dict[str, float] = {}
 _fleet_update_gen: int = 0
 _full_snapshot_gen: int = 0
 _kapino_update_gen: dict[str, int] = {}
@@ -100,8 +101,10 @@ _CLEAN_ID_RE = re.compile(r"[^A-Z0-9]")
 _known_plate_mappings: dict[str, str] = {}
 _known_plate_mappings_gen: dict[str, int] = {}
 _known_plate_obs_ts: dict[str, str] = {}
+_known_plate_obs_mono: dict[str, float] = {}
 _known_plate_rev: dict[str, int] = {}
 _known_plate_is_historical: set[str] = set()
+_live_plate_owner: dict[str, str] = {}
 _plate_mapping_rev: int = 0
 _persisted_plate_mappings: dict[str, str] = {}
 # clean_kapino -> (door_number, plate_or_none, hash_value_or_none, seq)
@@ -164,14 +167,97 @@ def clear_fleet_store() -> None:
     _trail.clear()
     _kapino_last_route.clear()
     _kapino_updated_at.clear()
+    _kapino_obs_mono.clear()
     _kapino_update_gen.clear()
     _known_plate_mappings.clear()
     _known_plate_mappings_gen.clear()
     _known_plate_obs_ts.clear()
+    _known_plate_obs_mono.clear()
     _known_plate_rev.clear()
     _known_plate_is_historical.clear()
+    _live_plate_owner.clear()
     _persisted_plate_mappings.clear()
     _pending_plate_writes.clear()
+
+
+def _has_conflicting_live_plate_owner(clean_p: str, clean_k: str) -> bool:
+    """Return True if *clean_p* is currently owned by a different live (non-historical) vehicle."""
+    if not clean_p:
+        return False
+    owner_k = _live_plate_owner.get(clean_p)
+    if owner_k and owner_k != clean_k:
+        return True
+    indexed = _plate_fleet.get(clean_p)
+    if indexed is not None:
+        idx_k = _CLEAN_ID_RE.sub("", str(indexed.get("kapino") or "").upper())
+        if idx_k and idx_k != clean_k and idx_k not in _known_plate_is_historical:
+            return True
+    return False
+
+
+def _release_live_plate_owner(old_plate: Any, clean_k: str, new_clean_p: str = "") -> None:
+    """Release reverse live ownership for *old_plate* if it still belongs to *clean_k*."""
+    if not isinstance(old_plate, str) or not old_plate:
+        return
+    old_clean_p = _CLEAN_ID_RE.sub("", old_plate.upper())
+    if (
+        old_clean_p
+        and old_clean_p != new_clean_p
+        and _live_plate_owner.get(old_clean_p) == clean_k
+    ):
+        _live_plate_owner.pop(old_clean_p, None)
+
+
+def _evict_conflicting_historical_owners(clean_p: str, live_clean_k: str) -> None:
+    """Remove any historical fallback alias on another vehicle that conflicts with a live plate."""
+    if not clean_p:
+        return
+    to_clear: list[str] = []
+    for hist_k in _known_plate_is_historical:
+        if hist_k == live_clean_k:
+            continue
+        hist_pl = _known_plate_mappings.get(hist_k)
+        if hist_pl and _CLEAN_ID_RE.sub("", hist_pl.upper()) == clean_p:
+            to_clear.append(hist_k)
+    for hist_k in to_clear:
+        _known_plate_is_historical.discard(hist_k)
+        _known_plate_mappings.pop(hist_k, None)
+        hist_bus = _clean_fleet.get(hist_k)
+        if hist_bus is not None:
+            cur_pl = hist_bus.get("plate")
+            if cur_pl and _CLEAN_ID_RE.sub("", str(cur_pl).upper()) == clean_p:
+                hist_bus["plate"] = None
+    indexed = _plate_fleet.get(clean_p)
+    if indexed is not None:
+        idx_k = _CLEAN_ID_RE.sub("", str(indexed.get("kapino") or "").upper())
+        if idx_k and idx_k != live_clean_k and idx_k in to_clear:
+            _plate_fleet.pop(clean_p, None)
+
+
+def _get_position_elapsed_seconds(k: str, now: float) -> float | None:
+    obs_mono = _kapino_obs_mono.get(k)
+    upd_mono = _kapino_updated_at.get(k)
+    if obs_mono is not None and upd_mono is not None:
+        ref = min(obs_mono, upd_mono)
+    elif obs_mono is not None:
+        ref = obs_mono
+    elif upd_mono is not None:
+        ref = upd_mono
+    else:
+        return None
+    return max(0.0, now - ref)
+
+
+def _get_plate_elapsed_seconds(clean_k: str, now: float) -> float | None:
+    obs_mono = _known_plate_obs_mono.get(clean_k)
+    if obs_mono is not None:
+        return max(0.0, now - obs_mono)
+    bus = _clean_fleet.get(clean_k)
+    if bus is not None:
+        k = str(bus.get("kapino") or "")
+        if k:
+            return _get_position_elapsed_seconds(k, now)
+    return None
 
 
 def get_fleet_snapshot() -> list[dict[str, Any]]:
@@ -185,6 +271,8 @@ def _sqlite_fallback_alias_valid(
     """Reject stale SQLite plate aliases that contradict an active vehicle's current plate."""
     if clean_q == canonical_clean:
         return True
+    if _has_conflicting_live_plate_owner(clean_q, canonical_clean):
+        return False
     active_plate = bus.get("plate")
     if isinstance(active_plate, str) and active_plate.strip():
         clean_active_p = re.sub(r"[^A-Z0-9]", "", active_plate.upper())
@@ -399,7 +487,10 @@ def get_plate_by_kapino(kapino: str) -> str | None:
 
         veh = vehicle_cache.get_vehicle(clean_k)
         if veh and veh.get("plate"):
-            return veh["plate"]
+            veh_plate = str(veh["plate"])
+            clean_p = _CLEAN_ID_RE.sub("", veh_plate.upper())
+            if clean_p and not _has_conflicting_live_plate_owner(clean_p, clean_k):
+                return veh_plate
 
     return None
 
@@ -425,7 +516,10 @@ async def get_plate_by_kapino_async(kapino: str) -> str | None:
 
         veh = await run_tracked_vehicle_read(vehicle_cache.get_vehicle, clean_k)
         if veh and veh.get("plate"):
-            return veh["plate"]
+            veh_plate = str(veh["plate"])
+            clean_p = _CLEAN_ID_RE.sub("", veh_plate.upper())
+            if clean_p and not _has_conflicting_live_plate_owner(clean_p, clean_k):
+                return veh_plate
 
     return None
 
@@ -484,7 +578,12 @@ async def get_plates_by_kapinos_async(kapinos: list[str]) -> dict[str, str | Non
                     or _known_plate_mappings.get(clean_k)
                 )
                 veh = rows.get(clean_k)
-                plate = str(live_after) if live_after else (veh.get("plate") if veh else None)
+                hist_plate = veh.get("plate") if veh else None
+                if isinstance(hist_plate, str) and hist_plate:
+                    hist_clean_p = _CLEAN_ID_RE.sub("", hist_plate.upper())
+                    if hist_clean_p and _has_conflicting_live_plate_owner(hist_clean_p, clean_k):
+                        hist_plate = None
+                plate = str(live_after) if live_after else hist_plate
                 if plate:
                     for orig_k in orig_keys:
                         result[orig_k] = plate
@@ -665,8 +764,13 @@ def record_arac_vehicles_batch(items: list[dict[str, Any]]) -> None:
             if norm_p and is_utf8_encodable(norm_p) and re.sub(r"[^A-Z0-9]", "", norm_p.upper()):
                 arac_plate = norm_p
 
-        # Authoritative RAM plate always takes precedence over ARAC's potentially stale plate
-        live_plate = _clean_fleet.get(clean_k, {}).get("plate") or _known_plate_mappings.get(clean_k)
+        # Authoritative live RAM plate takes precedence over ARAC's potentially stale plate,
+        # but historical SQLite fallback mappings must never override fresher ARAC plate data.
+        live_plate = (
+            None
+            if clean_k in _known_plate_is_historical
+            else (_clean_fleet.get(clean_k, {}).get("plate") or _known_plate_mappings.get(clean_k))
+        )
         if isinstance(live_plate, str) and live_plate:
             # Only pass plate if SQLite needs alignment with live_plate; otherwise keep hash-only
             plate_to_write = (
@@ -759,15 +863,18 @@ def _resolve_accepted_plate(
     candidate_plate: str | None,
     *,
     candidate_ts: Any,
+    expected_gen: int | None = None,
     expected_plate_rev: int | None = None,
     existing_bus: dict[str, Any] | None = None,
     candidate_is_historical: bool = False,
+    now: float | None = None,
 ) -> tuple[str | None, bool]:
     """Unified plate acceptance policy shared across fleet and arrival producers.
 
     Returns (effective_plate, accept_candidate).
-    Historical SQLite fallback plates never overwrite live plates and are always
-    superseded by genuine live plate observations independently of position order.
+    Historical SQLite fallback plates never overwrite live plates, never claim a plate
+    currently owned by another live vehicle, and are always superseded by genuine live
+    plate observations independently of position order.
     """
     current_plate_raw = (
         (existing_bus.get("plate") if existing_bus is not None else None)
@@ -778,6 +885,10 @@ def _resolve_accepted_plate(
     )
 
     if not candidate_plate:
+        return (current_plate, False)
+
+    cand_clean_p = _CLEAN_ID_RE.sub("", candidate_plate.upper())
+    if candidate_is_historical and _has_conflicting_live_plate_owner(cand_clean_p, clean_k):
         return (current_plate, False)
 
     if current_plate is None:
@@ -791,22 +902,30 @@ def _resolve_accepted_plate(
         # Any genuine live plate observation supersedes a historical fallback plate
         return (candidate_plate, True)
 
+    now_mono = time.monotonic() if now is None else now
+    plate_elapsed = _get_plate_elapsed_seconds(clean_k, now_mono)
     cur_obs_ts = _known_plate_obs_ts.get(clean_k)
     if cur_obs_ts is not None and candidate_ts is not None:
-        if _is_strictly_older_observation(candidate_ts, cur_obs_ts):
+        if _is_strictly_older_observation(candidate_ts, cur_obs_ts, elapsed_seconds=plate_elapsed):
             return (current_plate, False)
 
+    concurrent_plate_update = False
     if expected_plate_rev is not None:
-        cur_rev = _known_plate_rev.get(clean_k, 0)
-        if cur_rev > expected_plate_rev:
-            cand_parsed = _parse_observation_ts(candidate_ts)
-            cur_parsed = _parse_observation_ts(cur_obs_ts)
-            # Without a strictly newer parseable timestamp, a concurrent request started
-            # before the newer plate revision must never overwrite the accepted plate.
-            if cand_parsed is None or cur_parsed is None:
-                return (current_plate, False)
-            if not _is_strictly_older_observation(cur_obs_ts, candidate_ts):
-                return (current_plate, False)
+        concurrent_plate_update = _known_plate_rev.get(clean_k, 0) > expected_plate_rev
+    elif expected_gen is not None:
+        concurrent_plate_update = _known_plate_mappings_gen.get(clean_k, 0) > expected_gen
+
+    if concurrent_plate_update:
+        cand_parsed = _parse_observation_ts(candidate_ts)
+        cur_parsed = _parse_observation_ts(cur_obs_ts)
+        # Without a strictly newer parseable timestamp, a concurrent request started
+        # before the newer plate revision must never overwrite the accepted plate.
+        if cand_parsed is None or cur_parsed is None:
+            return (current_plate, False)
+        if not _is_strictly_newer_observation(
+            candidate_ts, cur_obs_ts, elapsed_seconds=plate_elapsed
+        ):
+            return (current_plate, False)
 
     return (candidate_plate, True)
 
@@ -836,9 +955,8 @@ def record_plate_mapping(
 ) -> str | None:
     """Validate and record a known kapino <-> plate pair into in-memory fleet and persistent cache.
 
-    Tracks accepted observation timestamps, historical fallback provenance, and independent
-    mapping revisions per normalized vehicle so historical fallbacks never suppress newer
-    live observations and concurrent lookups never overwrite newer plates.
+    Enforces independent plate acceptance ordering via `_resolve_accepted_plate()`, preferring
+    authoritative live plate ownership over historical fallbacks while preserving removed-bus guards.
     """
     global _plate_mapping_rev  # noqa: PLW0603
     from app.services.iett_parser import is_utf8_encodable  # noqa: PLC0415
@@ -858,43 +976,22 @@ def record_plate_mapping(
     existing_bus = _fleet.get(kapino) or _clean_fleet.get(clean_k)
     canonical_k = str(existing_bus.get("kapino") or kapino) if existing_bus is not None else kapino
 
-    if expected_gen is not None:
-        if existing_bus is None and _full_snapshot_gen > expected_gen:
-            return None
-        prev_gen = max(
-            _kapino_update_gen.get(canonical_k, 0),
-            _known_plate_mappings_gen.get(clean_k, 0),
-        )
-        superseded = prev_gen > expected_gen
-    else:
-        superseded = False
+    if expected_gen is not None and existing_bus is None and _full_snapshot_gen > expected_gen:
+        return None
 
-    if (
-        not superseded
-        and existing_bus is not None
-        and observation_ts is not None
-        and _is_strictly_older_observation(observation_ts, existing_bus.get("last_seen"))
-    ):
-        superseded = True
+    if is_historical and _has_conflicting_live_plate_owner(clean_p, clean_k):
+        return None
 
-    if superseded:
-        accepted_existing = (
-            (existing_bus.get("plate") if existing_bus is not None else None)
-            or _known_plate_mappings.get(clean_k)
-        )
-        if isinstance(accepted_existing, str) and accepted_existing:
-            if is_historical or clean_k not in _known_plate_is_historical:
-                return accepted_existing
-        if existing_bus is None:
-            return None
-
+    now = time.monotonic()
     effective_plate, accept_candidate = _resolve_accepted_plate(
         clean_k,
         norm_p,
         candidate_ts=observation_ts,
+        expected_gen=expected_gen,
         expected_plate_rev=expected_plate_rev,
         existing_bus=existing_bus,
         candidate_is_historical=is_historical,
+        now=now,
     )
     if not accept_candidate:
         return effective_plate
@@ -905,9 +1002,11 @@ def record_plate_mapping(
     ):
         # Evict oldest 10% insertion-ordered entries to guarantee bounded memory
         for old_k in list(_known_plate_mappings.keys())[: _MAX_KNOWN_PLATE_MAPPINGS // 10]:
-            _known_plate_mappings.pop(old_k, None)
+            evicted_pl = _known_plate_mappings.pop(old_k, None)
+            _release_live_plate_owner(evicted_pl, old_k)
             _known_plate_mappings_gen.pop(old_k, None)
             _known_plate_obs_ts.pop(old_k, None)
+            _known_plate_obs_mono.pop(old_k, None)
             _known_plate_rev.pop(old_k, None)
             _known_plate_is_historical.discard(old_k)
             _persisted_plate_mappings.pop(old_k, None)
@@ -923,24 +1022,34 @@ def record_plate_mapping(
         # or writing back to SQLite, so any live poll/arrival immediately supersedes it.
         _known_plate_is_historical.add(clean_k)
     else:
+        plate_elapsed = _get_plate_elapsed_seconds(clean_k, now)
+        _release_live_plate_owner(prev_known_plate, clean_k, clean_p)
+        _release_live_plate_owner(prev_bus_plate, clean_k, clean_p)
+        _evict_conflicting_historical_owners(clean_p, clean_k)
         _known_plate_is_historical.discard(clean_k)
+        _live_plate_owner[clean_p] = clean_k
         _plate_mapping_rev += 1
         _known_plate_mappings_gen[clean_k] = _fleet_update_gen
         _known_plate_rev[clean_k] = _plate_mapping_rev
         if isinstance(observation_ts, str) and observation_ts.strip() and is_utf8_encodable(observation_ts):
             prev_ts = _known_plate_obs_ts.get(clean_k)
-            if prev_ts is None or not _is_strictly_older_observation(observation_ts, prev_ts):
+            if prev_ts is None or not _is_strictly_older_observation(
+                observation_ts, prev_ts, elapsed_seconds=plate_elapsed
+            ):
                 _known_plate_obs_ts[clean_k] = observation_ts.strip()
+                _known_plate_obs_mono[clean_k] = now
         elif prev_known_plate != norm_p:
             # Clear obsolete timestamp from a prior plate when accepting a different timestamp-less live plate
             _known_plate_obs_ts.pop(clean_k, None)
+            _known_plate_obs_mono.pop(clean_k, None)
 
     # Only mutate in-memory fleet dicts if the bus is already present with valid coordinates;
     # never insert coordinate-less partial dicts into _fleet (which would break BusPosition validation).
     if existing_bus is not None:
         existing_bus["plate"] = norm_p
         _clean_fleet[clean_k] = existing_bus
-        _plate_fleet[clean_p] = existing_bus
+        if not is_historical or not _has_conflicting_live_plate_owner(clean_p, clean_k):
+            _plate_fleet[clean_p] = existing_bus
 
     if not is_historical:
         _enqueue_plate_persist([(canonical_k, norm_p)])
@@ -1078,20 +1187,26 @@ def _parse_observation_ts(raw: Any) -> tuple[str, float] | None:
     return None
 
 
-def _is_strictly_older_observation(candidate_ts: Any, current_ts: Any) -> bool:
-    """Return True if candidate_ts is strictly older than current_ts across dates, offsets, and midnight rollover."""
-    if candidate_ts == current_ts:
-        return False
+def _observation_time_diff_seconds(
+    candidate_ts: Any,
+    current_ts: Any,
+    *,
+    elapsed_seconds: float | None = None,
+) -> float | None:
+    """Return estimated (candidate - current) seconds, unwrapping time-only rollover via elapsed_seconds."""
+    elapsed = max(0.0, float(elapsed_seconds)) if elapsed_seconds is not None else 0.0
+    if candidate_ts == current_ts and elapsed == 0.0:
+        return 0.0
     cand = _parse_observation_ts(candidate_ts)
     cur = _parse_observation_ts(current_ts)
     if cand is None or cur is None:
-        return False
+        return None
 
     c_kind, c_val = cand
     cur_kind, cur_val = cur
 
     if c_kind == "epoch" and cur_kind == "epoch":
-        return c_val < cur_val
+        return c_val - cur_val
 
     try:
         # Convert epoch side to Istanbul time-of-day seconds when comparing against time-only strings
@@ -1109,13 +1224,42 @@ def _is_strictly_older_observation(candidate_ts: Any, current_ts: Any) -> bool:
         else:
             cur_tod = cur_val
     except (OverflowError, OSError, ValueError):
-        return False
+        return None
 
-    # Circular signed difference handling midnight rollover explicitly (12h half-circle):
-    # e.g. cur=00:01 (60s), cand=23:59 (86340s) -> delta = 120s in (0, 43200) -> candidate IS older.
-    # e.g. cur=23:59 (86340s), cand=00:01 (60s) -> delta = 86280s -> candidate is NEWER (False).
-    delta = (cur_tod - c_tod) % 86400.0
-    return 0.0 < delta < 12 * 3600.0
+    # Center the 24h modular window around `elapsed` (expected wall-clock advancement since current_ts).
+    # For short intervals (elapsed ~ 0), this matches the 12h midnight-rollover half-circle;
+    # after prolonged outages (e.g. 16h gap from 06:00 -> 22:00 / 23:00 / 02:00 / 05:00), it unwraps
+    # cleanly onto the forward timeline so fresh post-outage observations are always accepted.
+    shifted = (c_tod - cur_tod - elapsed + 43200.0) % 86400.0
+    if shifted == 0.0 and elapsed == 0.0:
+        return 0.0
+    return elapsed + (shifted - 43200.0)
+
+
+def _is_strictly_older_observation(
+    candidate_ts: Any,
+    current_ts: Any,
+    *,
+    elapsed_seconds: float | None = None,
+) -> bool:
+    """Return True if candidate_ts is strictly older than current_ts across dates, rollover, and outages."""
+    diff = _observation_time_diff_seconds(
+        candidate_ts, current_ts, elapsed_seconds=elapsed_seconds
+    )
+    return diff is not None and diff < 0.0
+
+
+def _is_strictly_newer_observation(
+    candidate_ts: Any,
+    current_ts: Any,
+    *,
+    elapsed_seconds: float | None = None,
+) -> bool:
+    """Return True if candidate_ts is strictly newer than current_ts across dates, rollover, and outages."""
+    diff = _observation_time_diff_seconds(
+        candidate_ts, current_ts, elapsed_seconds=elapsed_seconds
+    )
+    return diff is not None and diff > 0.0
 
 
 def reconcile_partial_fleet_buses(
@@ -1237,6 +1381,7 @@ def update_fleet(
     staged_updates: dict[str, dict[str, Any]] = {}
     staged_gens: dict[str, int] = {}
     staged_updated_at: dict[str, float] = {}
+    staged_obs_mono: dict[str, float] = {}
     staged_last_route: dict[str, str] = {}
     trail_appends: list[tuple[str, dict[str, Any]]] = []
     ensure_trail_keys: list[str] = []
@@ -1244,6 +1389,7 @@ def update_fleet(
 
     for clean_k, (k, b, norm_cand_plate, cand_plate_ts) in winning_by_clean.items():
         prev = _fleet.get(k) or _clean_fleet.get(clean_k)
+        pos_elapsed = _get_position_elapsed_seconds(k, now) if prev is not None else None
 
         if not is_full_snapshot:
             if prev is None and expected_gen is not None and _full_snapshot_gen > expected_gen:
@@ -1251,17 +1397,21 @@ def update_fleet(
             if prev is not None:
                 prev_gen = _kapino_update_gen.get(k, 0)
                 superseded_by_gen = expected_gen is not None and prev_gen > expected_gen
-                older_ts = _is_strictly_older_observation(b.last_seen, prev.get("last_seen"))
+                older_ts = _is_strictly_older_observation(
+                    b.last_seen, prev.get("last_seen"), elapsed_seconds=pos_elapsed
+                )
                 if superseded_by_gen or older_ts:
                     eff_p, accept_p = _resolve_accepted_plate(
                         clean_k,
                         norm_cand_plate,
                         candidate_ts=cand_plate_ts,
+                        expected_gen=expected_gen,
                         expected_plate_rev=expected_plate_rev,
                         existing_bus=prev,
+                        now=now,
                     )
                     if accept_p and eff_p and (
-                        not prev.get("plate") or clean_k in _known_plate_is_historical
+                        eff_p != prev.get("plate") or clean_k in _known_plate_is_historical
                     ):
                         updated_prev = dict(prev)
                         updated_prev["plate"] = eff_p
@@ -1272,23 +1422,29 @@ def update_fleet(
             # Even for full snapshots, preserve strictly newer OR intervening concurrent
             # observations when the incoming snapshot cannot establish that it is newer.
             if prev is not None:
-                older_ts = _is_strictly_older_observation(b.last_seen, prev.get("last_seen"))
+                older_ts = _is_strictly_older_observation(
+                    b.last_seen, prev.get("last_seen"), elapsed_seconds=pos_elapsed
+                )
                 prev_gen = _kapino_update_gen.get(k, 0)
                 superseded_by_gen = (
                     expected_gen is not None
                     and prev_gen > expected_gen
-                    and not _is_strictly_older_observation(prev.get("last_seen"), b.last_seen)
+                    and not _is_strictly_newer_observation(
+                        b.last_seen, prev.get("last_seen"), elapsed_seconds=pos_elapsed
+                    )
                 )
                 if older_ts or superseded_by_gen:
                     eff_p, accept_p = _resolve_accepted_plate(
                         clean_k,
                         norm_cand_plate,
                         candidate_ts=cand_plate_ts,
+                        expected_gen=expected_gen,
                         expected_plate_rev=expected_plate_rev,
                         existing_bus=prev,
+                        now=now,
                     )
                     if accept_p and eff_p and (
-                        not prev.get("plate") or clean_k in _known_plate_is_historical
+                        eff_p != prev.get("plate") or clean_k in _known_plate_is_historical
                     ):
                         updated_prev = dict(prev)
                         updated_prev["plate"] = eff_p
@@ -1327,8 +1483,10 @@ def update_fleet(
             clean_k,
             norm_cand_plate,
             candidate_ts=cand_plate_ts,
+            expected_gen=expected_gen,
             expected_plate_rev=expected_plate_rev,
             existing_bus=prev,
+            now=now,
         )
         dumped["plate"] = eff_plate
 
@@ -1394,6 +1552,7 @@ def update_fleet(
 
         staged_updates[k] = dumped
         staged_gens[k] = next_gen
+        staged_obs_mono[k] = now
         if accept_plate and eff_plate:
             accepted_plate_updates.append((k, eff_plate, cand_plate_ts))
         if b.route_code:
@@ -1411,6 +1570,12 @@ def update_fleet(
         else []
     )
 
+    accepted_live_clean_ks = {
+        _CLEAN_ID_RE.sub("", k.upper())
+        for k, norm_p, _ in accepted_plate_updates
+        if norm_p
+    }
+
     if is_full_snapshot:
         next_fleet = dict(_fleet)
         next_fleet.update(staged_updates)
@@ -1427,6 +1592,7 @@ def update_fleet(
 
         new_clean_fleet: dict[str, dict[str, Any]] = {}
         new_plate_fleet: dict[str, dict[str, Any]] = {}
+        historical_candidates: list[tuple[str, str, dict[str, Any]]] = []
         for k, b_dict in next_fleet.items():
             clean_k = _CLEAN_ID_RE.sub("", k.upper())
             if clean_k:
@@ -1435,7 +1601,27 @@ def update_fleet(
             if pl:
                 clean_pl = _CLEAN_ID_RE.sub("", str(pl).upper())
                 if clean_pl:
-                    new_plate_fleet[clean_pl] = b_dict
+                    is_hist = (
+                        clean_k in _known_plate_is_historical
+                        and clean_k not in accepted_live_clean_ks
+                    )
+                    if is_hist:
+                        historical_candidates.append((clean_k, clean_pl, b_dict))
+                    else:
+                        new_plate_fleet[clean_pl] = b_dict
+
+        # Authoritative live plate ownership always takes precedence over historical aliases
+        for clean_k, clean_pl, b_dict in historical_candidates:
+            if clean_pl in new_plate_fleet or _has_conflicting_live_plate_owner(clean_pl, clean_k):
+                updated_hist = dict(b_dict)
+                updated_hist["plate"] = None
+                next_fleet[str(updated_hist.get("kapino") or clean_k)] = updated_hist
+                if clean_k:
+                    new_clean_fleet[clean_k] = updated_hist
+                    _known_plate_is_historical.discard(clean_k)
+                    _known_plate_mappings.pop(clean_k, None)
+                continue
+            new_plate_fleet[clean_pl] = b_dict
 
         # Phase 3 (full snapshot): Commit staged tables atomically in place
         _fleet_update_gen = next_gen
@@ -1459,10 +1645,16 @@ def update_fleet(
             if clean_k:
                 _clean_fleet[clean_k] = b_dict
             if new_clean_pl:
-                _plate_fleet[new_clean_pl] = b_dict
+                is_hist = (
+                    clean_k in _known_plate_is_historical
+                    and clean_k not in accepted_live_clean_ks
+                )
+                if not is_hist or not _has_conflicting_live_plate_owner(new_clean_pl, clean_k):
+                    _plate_fleet[new_clean_pl] = b_dict
 
     _kapino_update_gen.update(staged_gens)
     _kapino_updated_at.update(staged_updated_at)
+    _kapino_obs_mono.update(staged_obs_mono)
     _kapino_last_route.update(staged_last_route)
 
     for k in ensure_trail_keys:
@@ -1474,14 +1666,17 @@ def update_fleet(
         _trail[k].append(pt)
     for k in expired:
         _kapino_updated_at.pop(k, None)
+        _kapino_obs_mono.pop(k, None)
         _kapino_update_gen.pop(k, None)
         _kapino_last_route.pop(k.upper(), None)
         _trail.pop(k, None)
         clean_exp = _CLEAN_ID_RE.sub("", k.upper())
         if clean_exp:
-            _known_plate_mappings.pop(clean_exp, None)
+            exp_pl = _known_plate_mappings.pop(clean_exp, None)
+            _release_live_plate_owner(exp_pl, clean_exp)
             _known_plate_mappings_gen.pop(clean_exp, None)
             _known_plate_obs_ts.pop(clean_exp, None)
+            _known_plate_obs_mono.pop(clean_exp, None)
             _known_plate_rev.pop(clean_exp, None)
             _known_plate_is_historical.discard(clean_exp)
             _persisted_plate_mappings.pop(clean_exp, None)
@@ -1500,17 +1695,25 @@ def update_fleet(
         clean_p = _CLEAN_ID_RE.sub("", norm_p.upper())
         if clean_k and clean_p:
             prev_known = _known_plate_mappings.get(clean_k)
+            plate_elapsed = _get_plate_elapsed_seconds(clean_k, now)
+            _release_live_plate_owner(prev_known, clean_k, clean_p)
+            _evict_conflicting_historical_owners(clean_p, clean_k)
             _known_plate_is_historical.discard(clean_k)
+            _live_plate_owner[clean_p] = clean_k
             _plate_mapping_rev += 1
             _known_plate_mappings[clean_k] = norm_p
             _known_plate_mappings_gen[clean_k] = next_gen
             _known_plate_rev[clean_k] = _plate_mapping_rev
             if isinstance(obs_ts, str) and obs_ts.strip():
                 prev_ts = _known_plate_obs_ts.get(clean_k)
-                if prev_ts is None or not _is_strictly_older_observation(obs_ts, prev_ts):
+                if prev_ts is None or not _is_strictly_older_observation(
+                    obs_ts, prev_ts, elapsed_seconds=plate_elapsed
+                ):
                     _known_plate_obs_ts[clean_k] = obs_ts.strip()
+                    _known_plate_obs_mono[clean_k] = now
             elif prev_known != norm_p:
                 _known_plate_obs_ts.pop(clean_k, None)
+                _known_plate_obs_mono.pop(clean_k, None)
             if (
                 _persisted_plate_mappings.get(clean_k) != norm_p
                 or clean_k in _pending_plate_writes

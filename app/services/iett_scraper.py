@@ -89,7 +89,7 @@ async def _fetch_official_footnotes(
             if resp.status != 200:
                 logger.warning("IETT scraper HTTP %s for %s", resp.status, hat_kodu)
                 return {}
-            html = await read_bounded_text(resp)
+            html = await read_bounded_text(resp, errors="strict")
     except Exception as exc:
         logger.warning("IETT scraper network error for %s: %s", hat_kodu, exc)
         return {}
@@ -251,12 +251,14 @@ async def fetch_official_announcements(
     close_session_at_end = False
     if session is None:
         connector = aiohttp.TCPConnector(resolver=aiohttp.ThreadedResolver())
-        session = aiohttp.ClientSession(connector=connector)
+        active_session = aiohttp.ClientSession(connector=connector)
         close_session_at_end = True
+    else:
+        active_session = session
 
     try:
         timeout = aiohttp.ClientTimeout(total=10)
-        async with session.post(
+        async with active_session.post(
             IETT_ANNOUNCEMENT_URL,
             data=payload,
             headers=headers,
@@ -265,7 +267,7 @@ async def fetch_official_announcements(
             if resp.status != 200:
                 logger.warning("iett.istanbul announcements returned HTTP %s", resp.status)
                 return {"page": page, "total_items": 0, "items": []}
-            html = await read_bounded_text(resp)
+            html = await read_bounded_text(resp, errors="strict")
 
         return await asyncio.to_thread(_parse_official_announcements_html, html, page)
     except Exception as exc:
@@ -273,4 +275,4 @@ async def fetch_official_announcements(
         return {"page": page, "total_items": 0, "items": []}
     finally:
         if close_session_at_end:
-            await session.close()
+            await active_session.close()
