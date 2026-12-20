@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any, Literal, TypedDict, cast
 
-from fastapi import APIRouter, HTTPException, Path, Request
+from fastapi import APIRouter, HTTPException, Path, Request, Response
 
 from app.deps import (
     _clean_fleet,
@@ -52,21 +52,17 @@ class FleetRefreshCooldownResponse(TypedDict):
 FleetRefreshResponse = FleetRefreshQueuedResponse | FleetRefreshCooldownResponse
 
 
-def _snapshot_with_trails() -> list[dict[str, Any]]:
-    return [{**b, "trail": get_trail(cast(str, b["kapino"]))} for b in get_fleet_snapshot()]
-
-
 @router.get("", response_model=list[BusPositionWithTrail])
 @limiter.limit("30/minute")
-async def get_fleet(request: Request) -> list[dict[str, Any]]:
+async def get_fleet(request: Request, response: Response) -> list[dict[str, Any]]:
     """All active Istanbul buses with 5-minute position trails.
 
     Served from the in-memory store.  Triggers a background refresh when data
     is ≥30 s stale (stale-while-revalidate); returns 503 only before the very
     first snapshot is available.
 
-    Additionally, fleet is forcibly refreshed at least every 15 minutes to prevent
-    stale FILO data (some IBB SOAP responses can be 6+ hours old).
+    X-IETT-Fleet-Snapshot is partial until the first full poll. Later route
+    updates do not advance X-IETT-Updated-At, the last full poll timestamp.
     """
 
     await ensure_fleet_fresh()
@@ -76,7 +72,11 @@ async def get_fleet(request: Request) -> list[dict[str, Any]]:
             503,
             detail="Fleet data not yet available; initial poll in progress — retry in a moment",
         )
-    return _snapshot_with_trails()
+    updated = get_fleet_updated_at()
+    response.headers["X-IETT-Fleet-Snapshot"] = "full" if updated else "partial"
+    if updated:
+        response.headers["X-IETT-Updated-At"] = updated.isoformat()
+    return [{**b, "trail": get_trail(cast(str, b["kapino"]))} for b in snapshot]
 
 
 @router.get("/meta", tags=["fleet"])

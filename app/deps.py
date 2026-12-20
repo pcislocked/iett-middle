@@ -92,6 +92,8 @@ _known_plate_mappings: dict[str, str] = {}
 
 def clear_fleet_store() -> None:
     """Clear all in-memory fleet state (used for test teardown)."""
+    global _fleet_updated_at, _fleet_updated_at_mono
+    _fleet_updated_at = _fleet_updated_at_mono = None
     _fleet.clear()
     _clean_fleet.clear()
     _plate_fleet.clear()
@@ -194,11 +196,11 @@ def get_buses_near_stop(dcode: str) -> list[dict[str, Any]]:
     return [b for b in get_fleet_snapshot() if b.get("nearest_stop") == dcode]
 
 
-async def ensure_fleet_fresh(max_age_seconds: int = 30) -> None:
+async def ensure_fleet_fresh(max_age_seconds: int = 30) -> asyncio.Task[None] | None:
     """Trigger a background fleet refresh if data is absent or older than max_age_seconds.
 
-    Returns immediately — caller gets the current (possibly stale) snapshot;
-    the next request after the refresh completes will see fresh data.
+    Returns the shared task immediately, or None when already fresh.
+    Request handlers can keep serving the current (possibly stale) snapshot.
     Concurrent calls are deduplicated: at most one refresh task runs at a time.
     """
     global _fleet_refresh_task  # noqa: PLW0603
@@ -210,11 +212,12 @@ async def ensure_fleet_fresh(max_age_seconds: int = 30) -> None:
 
     # Debounce: don't start a second refresh while one is already in flight
     if _fleet_refresh_task is not None and not _fleet_refresh_task.done():
-        return
+        return _fleet_refresh_task
 
     from app.services.fleet_poller import refresh_fleet_once  # noqa: PLC0415
 
     _fleet_refresh_task = asyncio.create_task(refresh_fleet_once())
+    return _fleet_refresh_task
 
 
 async def cancel_fleet_refresh_task() -> None:

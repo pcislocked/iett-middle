@@ -145,6 +145,28 @@ def client() -> TestClient:
 
 
 class TestFleetRoot:
+    def test_partial_then_full_snapshot_headers(self, client: TestClient) -> None:
+        from app.deps import update_fleet
+
+        bus = BusPosition(**_bus())
+        with patch("app.routers.fleet.ensure_fleet_fresh", AsyncMock()):
+            update_fleet([bus], is_full_snapshot=False)
+            partial = client.get("/v1/fleet")
+            assert partial.status_code == 200
+            assert partial.headers["X-IETT-Fleet-Snapshot"] == "partial"
+            assert "X-IETT-Updated-At" not in partial.headers
+            assert client.get("/v1/fleet/meta").json()["updated_at"] is None
+
+            update_fleet([bus])
+            timestamp = client.get("/v1/fleet/meta").json()["updated_at"]
+            update_fleet([BusPosition(**_bus("B-002"))], is_full_snapshot=False)
+            full = client.get("/v1/fleet", headers={"Origin": "https://example.org"})
+            assert full.status_code == 200
+            assert len(full.json()) == 2
+            assert full.headers["X-IETT-Fleet-Snapshot"] == "full"
+            assert full.headers["X-IETT-Updated-At"] == timestamp
+            assert "X-IETT-Fleet-Snapshot" in full.headers["access-control-expose-headers"]
+
     def test_503_when_empty(self, client: TestClient) -> None:
         with patch("app.routers.fleet.get_fleet_snapshot", return_value=[]):
             resp = client.get("/v1/fleet")

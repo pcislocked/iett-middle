@@ -260,7 +260,7 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
-    expose_headers=["X-IETT-Updated-At"],
+    expose_headers=["X-IETT-Updated-At", "X-IETT-Fleet-Snapshot"],
 )
 
 

@@ -26,6 +26,15 @@ class TestRefreshFleetOnce:
 
         mock_update.assert_called_once_with(mock_buses)
 
+    async def test_empty_result_does_not_replace_snapshot(self) -> None:
+        with (
+            patch("app.deps.get_session"),
+            patch("app.services.iett_client.IettClient.get_all_buses", return_value=[]),
+            patch("app.deps.update_fleet") as update,
+        ):
+            await refresh_fleet_once()
+        update.assert_not_called()
+
     async def test_iett_api_error_is_swallowed(self) -> None:
         mock_client = AsyncMock()
         mock_client.get_all_buses.side_effect = IettApiError("service down")
@@ -48,6 +57,24 @@ class TestRefreshFleetOnce:
 
 
 class TestRefreshFleetForever:
+    async def test_cold_failure_retries_then_resumes_periodic_interval(self) -> None:
+        from app.models.bus import BusPosition
+
+        bus = BusPosition(kapino="A-001", latitude=41, longitude=29, last_seen="now")
+        with (
+            patch("app.deps.get_session"),
+            patch(
+                "app.services.iett_client.IettClient.get_all_buses",
+                side_effect=[IettApiError("unavailable"), [], [bus]],
+            ) as fetch,
+            patch("asyncio.sleep", side_effect=[None, None, asyncio.CancelledError]) as sleep,
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await refresh_fleet_forever(900)
+
+        assert fetch.await_count == 3
+        assert [call.args[0] for call in sleep.await_args_list] == [30, 30, 900]
+
     async def test_schedules_refresh_and_cancels_cleanly(self) -> None:
         calls = {"count": 0}
 
@@ -84,7 +111,8 @@ class TestRefreshFleetForever:
             patch("app.services.fleet_poller.asyncio.sleep", side_effect=fake_sleep),
         ):
             with pytest.raises(asyncio.CancelledError):
-                await refresh_fleet_forever(9_999)
+                with patch("app.deps.get_fleet_updated_at", return_value=MagicMock()):
+                    await refresh_fleet_forever(9_999)
 
         assert calls["count"] == 1
         assert sleep_args == [900]

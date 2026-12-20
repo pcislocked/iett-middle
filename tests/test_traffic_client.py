@@ -25,6 +25,28 @@ async def tc() -> AsyncIterator[TrafficClient]:
 
 
 class TestTrafficClient:
+    @pytest.mark.parametrize("payload", [{}, [], True, -0.5, 101, "NaN", "inf"])
+    async def test_invalid_index_is_not_cached_as_zero(self, tc: TrafficClient, payload: object) -> None:
+        from app.config import settings
+
+        with aioresponses() as m:
+            m.get(f"{settings.trafik_base}/TrafficIndex_Sc1_Cont", payload=payload)
+            with pytest.raises(IettApiError):
+                await tc.get_traffic_index()
+
+    async def test_oversized_traffic_response_is_rejected(self, tc: TrafficClient) -> None:
+        from app.config import settings
+        from app.utils.http import MAX_UPSTREAM_RESPONSE_BYTES
+
+        with aioresponses() as m:
+            m.get(
+                f"{settings.trafik_base}/SegmentData",
+                body="[]",
+                headers={"Content-Length": str(MAX_UPSTREAM_RESPONSE_BYTES + 1)},
+            )
+            with pytest.raises(IettApiError):
+                await tc.get_traffic_segments()
+
     async def test_get_traffic_index_returns_percent_and_description(
         self, tc: TrafficClient
     ) -> None:
