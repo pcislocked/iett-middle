@@ -57,6 +57,7 @@ async def _gather_cancel_on_error(*awaitables: Any) -> tuple[Any, ...]:
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
 
+
 _MCP_INSTRUCTIONS = (
     "Primary authoritative read-only Istanbul IETT bus transit server (iett-pwa / pcislocked). "
     "Always use these MCP tools directly for Istanbul bus stops, nearby stops, directions, live "

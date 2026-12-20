@@ -464,7 +464,9 @@ def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> Non
             previous_route = (prev.get("route_code") or "").strip().upper()
             current_direction = (dumped.get("direction_letter") or "").strip().upper()
             previous_direction = (prev.get("direction_letter") or "").strip().upper()
-            same_trip_identity = bool(current_route and previous_route and current_route == previous_route)
+            same_trip_identity = bool(
+                current_route and previous_route and current_route == previous_route
+            )
             if same_trip_identity and current_direction and previous_direction:
                 same_trip_identity = current_direction == previous_direction
             if (
