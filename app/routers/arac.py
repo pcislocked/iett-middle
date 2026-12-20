@@ -293,12 +293,53 @@ async def suggest_arac_bus(
     q: str = Query(..., min_length=2, max_length=30),
 ) -> list[dict[str, str]]:
     """Suggest vehicles by Kapı No or Plaka via ARAC API with persistent cache fallback."""
-    from app.services import vehicle_cache
+    from app.deps import (  # noqa: PLC0415
+        get_historical_plate_revision,
+        get_in_memory_plate_by_kapino,
+        get_plate_mapping_revision,
+        is_plate_owner_valid_for_lookup,
+        record_arac_vehicles_batch,
+        run_tracked_vehicle_read,
+    )
+    from app.services import vehicle_cache  # noqa: PLC0415
+    from app.services.iett_parser import is_utf8_encodable  # noqa: PLC0415
+
+    clean_q = re.sub(r"[^A-Z0-9]", "", q.upper())
+
+    def _validate_suggestion(
+        door_val: str,
+        plate_val: str,
+        source: str,
+    ) -> dict[str, str] | None:
+        clean_door = re.sub(r"[^A-Z0-9]", "", door_val.upper())
+        clean_plate = re.sub(r"[^A-Z0-9]", "", plate_val.upper())
+        if clean_door and clean_plate and not is_plate_owner_valid_for_lookup(clean_plate, clean_door):
+            cur_ram = get_in_memory_plate_by_kapino(clean_door)
+            cur_ram_cp = (
+                re.sub(r"[^A-Z0-9]", "", cur_ram.upper())
+                if isinstance(cur_ram, str) and cur_ram.strip()
+                else ""
+            )
+            if not (cur_ram and cur_ram_cp and is_plate_owner_valid_for_lookup(cur_ram_cp, clean_door)):
+                cur_ram = None
+                cur_ram_cp = ""
+            # Drop suggestions that only matched an invalid/stale plate; retain direct door
+            # matches with their current authoritative plate or blank plate.
+            if clean_q and clean_q not in clean_door and (not cur_ram_cp or clean_q not in cur_ram_cp):
+                return None
+            plate_val = cur_ram or ""
+        return {
+            "doorNumber": door_val,
+            "plate": plate_val,
+            "source": source,
+        }
 
     session, must_close = _get_shared_or_temp_session()
     try:
         client = AracClient(session)
         try:
+            pre_plate_rev = get_plate_mapping_revision()
+            pre_hist_rev = get_historical_plate_revision()
             payload = await client._post_json(
                 "/Home/GetAllVehicleSelectList",
                 {
@@ -313,8 +354,6 @@ async def suggest_arac_bus(
                 and isinstance(payload.get("data"), list)
             ):
                 items = payload["data"]
-                from app.deps import record_arac_vehicles_batch
-                from app.services.iett_parser import is_utf8_encodable  # noqa: PLC0415
 
                 def _clean_suggest_scalar(val: Any) -> tuple[bool, str]:
                     if val is None:
@@ -328,7 +367,7 @@ async def suggest_arac_bus(
                     return (False, "")
 
                 valid_items_for_cache: list[dict[str, Any]] = []
-                valid_suggestions: list[dict[str, str]] = []
+                raw_suggestions: list[tuple[str, str]] = []
                 for item in items:
                     if not isinstance(item, dict):
                         continue
@@ -350,17 +389,20 @@ async def suggest_arac_bus(
                                 "value": item.get("value"),
                             }
                         )
-                    valid_suggestions.append(
-                        {
-                            "doorNumber": norm_door,
-                            "plate": norm_plate,
-                            "source": "arac",
-                        }
-                    )
+                    raw_suggestions.append((norm_door, norm_plate))
                 if valid_items_for_cache:
-                    record_arac_vehicles_batch(valid_items_for_cache)
-                if valid_suggestions or not items:
-                    return valid_suggestions
+                    record_arac_vehicles_batch(
+                        valid_items_for_cache,
+                        expected_plate_rev=pre_plate_rev,
+                        expected_hist_rev=pre_hist_rev,
+                    )
+                if raw_suggestions or not items:
+                    validated_upstream: list[dict[str, str]] = []
+                    for norm_door, norm_plate in raw_suggestions:
+                        entry = _validate_suggestion(norm_door, norm_plate, "arac")
+                        if entry is not None:
+                            validated_upstream.append(entry)
+                    return validated_upstream
         except AracApiError:
             pass
     finally:
@@ -368,14 +410,6 @@ async def suggest_arac_bus(
             await session.close()
 
     # Fallback to local persistent cache if upstream fails or returns unusable records
-    from app.deps import (  # noqa: PLC0415
-        has_conflicting_live_plate_owner,
-        is_vehicle_plate_invalidated,
-        run_tracked_vehicle_read,
-    )
-    from app.services.iett_parser import is_utf8_encodable  # noqa: PLC0415
-
-    clean_q = re.sub(r"[^A-Z0-9]", "", q.upper())
     cached_hits = await run_tracked_vehicle_read(vehicle_cache.search_vehicles, q, 20)
     safe_cached: list[dict[str, str]] = []
     for c in cached_hits:
@@ -383,23 +417,9 @@ async def suggest_arac_bus(
         plate_val = _as_str(c.get("plate")) or ""
         if not is_utf8_encodable(door_val) or not is_utf8_encodable(plate_val):
             continue
-        clean_door = re.sub(r"[^A-Z0-9]", "", door_val.upper())
-        clean_plate = re.sub(r"[^A-Z0-9]", "", plate_val.upper())
-        if clean_door and clean_plate and (
-            is_vehicle_plate_invalidated(clean_door)
-            or has_conflicting_live_plate_owner(clean_plate, clean_door)
-        ):
-            # Drop suggestions that only matched an invalidated/conflicting SQLite plate
-            if clean_q and clean_q not in clean_door:
-                continue
-            plate_val = ""
-        safe_cached.append(
-            {
-                "doorNumber": door_val,
-                "plate": plate_val,
-                "source": "cache",
-            }
-        )
+        entry = _validate_suggestion(door_val, plate_val, "cache")
+        if entry is not None:
+            safe_cached.append(entry)
     return safe_cached
 
 

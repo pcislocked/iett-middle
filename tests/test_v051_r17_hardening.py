@@ -123,7 +123,8 @@ class TestR17Hardening:
             is_full_snapshot=False,
         )
         await deps.flush_plate_writes(timeout=3.0)
-        assert ("!C467", "34CLD01") in deps._deferred_plate_clears
+        assert deps.PlateClearOp("displace_other", "C467", "34CLD01") in deps._deferred_plate_clears
+        assert deps.PlateClearOp("door_not_plate", "C467", "34CLD01") in deps._deferred_plate_clears
 
         # 3. SQLite recovers and B changes to Q
         deps.update_fleet(
@@ -186,9 +187,10 @@ class TestR17Hardening:
         assert committed_seq >= 2
         stale_seq = committed_seq - 1
         assert stale_seq >= 1
-        deps._deferred_plate_clears[("!C467", "34CLD01")] = stale_seq
+        stale_op = deps.PlateClearOp("displace_other", "C467", "34CLD01")
+        deps._set_clear_op(deps._deferred_plate_clears, stale_op, stale_seq)
         deps._merge_deferred_plate_clears()
-        assert ("!C467", "34CLD01") in deps._pending_plate_clears
+        assert stale_op in deps._pending_plate_clears
         deps._schedule_plate_persist()
         await deps.flush_plate_writes(timeout=3.0)
         assert (vehicle_cache.get_vehicle("C-468") or {}).get("plate") == "34 CLD 01"
@@ -356,28 +358,25 @@ class TestR17Hardening:
         _store.clear()
 
         monkeypatch.setattr(stops_router, "get_session", lambda: MagicMock())
-        monkeypatch.setattr(
-            ntcapi_client,
-            "get_stop_arrivals",
-            AsyncMock(
-                return_value=[
-                    {
-                        "hatkodu": "500T",
-                        "hatadi": "TUZLA - CEVİZLİBAĞ",
-                        "kapino": "C-466",
-                        "dakika": 3,
-                        "saat": "10:05",
-                    },
-                    {
-                        "hatkodu": "14M",
-                        "hatadi": "KADIKÖY - YENİCAMİ",
-                        "kapino": "C-999",
-                        "dakika": 5,
-                        "saat": "10:07",
-                    },
-                ]
-            ),
+        get_stop_arrivals_mock = AsyncMock(
+            return_value=[
+                {
+                    "hatkodu": "500T",
+                    "hatadi": "TUZLA - CEVİZLİBAĞ",
+                    "kapino": "C-466",
+                    "dakika": 3,
+                    "saat": "10:05",
+                },
+                {
+                    "hatkodu": "14M",
+                    "hatadi": "KADIKÖY - YENİCAMİ",
+                    "kapino": "C-999",
+                    "dakika": 5,
+                    "saat": "10:07",
+                },
+            ]
         )
+        monkeypatch.setattr(ntcapi_client, "get_stop_arrivals", get_stop_arrivals_mock)
 
         async def _sibling_bus_loc(kapino: str, session: Any) -> dict[str, Any] | None:
             # While sibling C-999 is being resolved, C-466 loses a plate collision and clears in SQLite
@@ -408,14 +407,15 @@ class TestR17Hardening:
         monkeypatch.setattr(ntcapi_client, "get_bus_location", _sibling_bus_loc)
 
         # First call (populates cache)
-        arrivals_1 = await stops_router.get_arrivals(_make_request(), "301341")
+        arrivals_1 = await stops_router.get_arrivals(_make_request(), "301341", via=None, force=False)
         a_466_1 = next(a for a in arrivals_1 if a.kapino == "C-466")
         assert a_466_1.plate is None
 
-        # Second call (served from cache) must ALSO keep plate None
-        arrivals_2 = await stops_router.get_arrivals(_make_request(), "301341")
+        # Second call (served from cache) must ALSO keep plate None without re-fetching upstream
+        arrivals_2 = await stops_router.get_arrivals(_make_request(), "301341", via=None, force=False)
         a_466_2 = next(a for a in arrivals_2 if a.kapino == "C-466")
         assert a_466_2.plate is None
+        assert get_stop_arrivals_mock.await_count == 1
 
     @pytest.mark.asyncio
     async def test_shutdown_recovers_after_two_transient_clear_failures(

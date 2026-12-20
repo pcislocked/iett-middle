@@ -7,10 +7,19 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, NamedTuple
 
 from app.config import settings
+
+
+class PlateClearOp(NamedTuple):
+    """Typed transactional SQLite plate-clear operation."""
+
+    scope: Literal["door", "targeted", "wildcard", "displace_other", "door_not_plate"]
+    kapino: str = ""
+    plate: str = ""
 
 logger = logging.getLogger(__name__)
 
@@ -422,7 +431,7 @@ def upsert_vehicle(
 def upsert_vehicles_batch(
     items: list[dict[str, Any]],
     *,
-    plate_clears: list[tuple[str, str]] | None = None,
+    plate_clears: Sequence[PlateClearOp | tuple[str, str]] | None = None,
 ) -> None:
     if not items and not plate_clears:
         return
@@ -491,8 +500,24 @@ def upsert_vehicles_batch(
     targeted_clears: list[tuple[float, str, str]] = []
     wildcard_clears: list[tuple[float, str]] = []
     displace_other_clears: list[tuple[float, str, str]] = []
+    door_not_plate_clears: list[tuple[float, str, str]] = []
     if plate_clears:
-        for target_k, expected_p in plate_clears:
+        for clear_item in plate_clears:
+            if isinstance(clear_item, PlateClearOp):
+                clean_k = _clean_str(clear_item.kapino) if clear_item.kapino else ""
+                clean_p = _clean_str(clear_item.plate) if clear_item.plate else ""
+                if clear_item.scope == "door" and clean_k:
+                    door_clears.append((now, clean_k))
+                elif clear_item.scope == "targeted" and clean_k and clean_p:
+                    targeted_clears.append((now, clean_k, clean_p))
+                elif clear_item.scope == "wildcard" and clean_p:
+                    wildcard_clears.append((now, clean_p))
+                elif clear_item.scope == "displace_other" and clean_k and clean_p:
+                    displace_other_clears.append((now, clean_p, clean_k))
+                elif clear_item.scope == "door_not_plate" and clean_k and clean_p:
+                    door_not_plate_clears.append((now, clean_k, clean_p))
+                continue
+            target_k, expected_p = clear_item
             if isinstance(target_k, str) and target_k.startswith("!"):
                 clean_excl_k = _clean_str(target_k[1:])
                 clean_target_p = _clean_str(expected_p) if expected_p else ""
@@ -514,6 +539,7 @@ def upsert_vehicles_batch(
         and not targeted_clears
         and not wildcard_clears
         and not displace_other_clears
+        and not door_not_plate_clears
     ):
         return
 
@@ -555,6 +581,15 @@ def upsert_vehicles_batch(
                 """,
                 displace_other_clears,
             )
+        if door_not_plate_clears:
+            conn.executemany(
+                """
+                UPDATE vehicle_cache
+                SET plate = NULL, clean_plate = NULL, updated_at = ?
+                WHERE clean_kapino = ? AND clean_plate IS NOT NULL AND clean_plate != ?;
+                """,
+                door_not_plate_clears,
+            )
         if displace_params:
             conn.executemany(
                 """
@@ -583,67 +618,135 @@ def upsert_vehicles_batch(
             )
 
 
+def _find_ambiguous_clean_plates(
+    conn: sqlite3.Connection,
+    clean_plates: Sequence[str],
+) -> set[str]:
+    """Return clean_plate values owned by more than one vehicle row (legacy duplicate aliases)."""
+    unique = list(dict.fromkeys(p for p in clean_plates if p))
+    if not unique:
+        return set()
+    ambiguous: set[str] = set()
+    for i in range(0, len(unique), 500):
+        chunk = unique[i : i + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT clean_plate
+            FROM vehicle_cache
+            WHERE clean_plate IN ({placeholders})
+            GROUP BY clean_plate
+            HAVING COUNT(*) > 1;
+            """,
+            chunk,
+        ).fetchall()
+        for r in rows:
+            cp = r[0]
+            if isinstance(cp, str) and cp:
+                ambiguous.add(cp)
+    return ambiguous
+
+
 def get_vehicle(query: str) -> dict[str, Any] | None:
     clean_q = _clean_str(query)
     if not clean_q:
         return None
 
     conn = get_db_connection()
-    if _is_memory:
-        with _write_lock:
-            row = conn.execute(
-                """
-                SELECT clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
-                FROM vehicle_cache
-                WHERE clean_kapino = ? OR clean_plate = ?
-                LIMIT 1;
-                """,
-                (clean_q, clean_q),
-            ).fetchone()
-    else:
-        row = conn.execute(
+
+    def _query_once() -> dict[str, Any] | None:
+        # 1. Exact door-number match takes precedence; preserve hash metadata while
+        # stripping ambiguous legacy duplicate plates until a verified claim resolves them.
+        door_row = conn.execute(
             """
             SELECT clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
             FROM vehicle_cache
-            WHERE clean_kapino = ? OR clean_plate = ?
+            WHERE clean_kapino = ?
             LIMIT 1;
             """,
-            (clean_q, clean_q),
+            (clean_q,),
         ).fetchone()
+        if door_row is not None:
+            d = dict(door_row)
+            cp = d.get("clean_plate")
+            if isinstance(cp, str) and cp:
+                dup = conn.execute(
+                    """
+                    SELECT 1
+                    FROM vehicle_cache
+                    WHERE clean_plate = ? AND clean_kapino != ?
+                    LIMIT 1;
+                    """,
+                    (cp, clean_q),
+                ).fetchone()
+                if dup is not None:
+                    d["plate"] = None
+                    d["clean_plate"] = None
+            return d
 
-    if row:
-        return dict(row)
-    return None
+        # 2. Reverse plate lookup: reject ambiguous legacy duplicate owners (COUNT > 1)
+        plate_rows = conn.execute(
+            """
+            SELECT clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
+            FROM vehicle_cache
+            WHERE clean_plate = ?
+            LIMIT 2;
+            """,
+            (clean_q,),
+        ).fetchall()
+        if len(plate_rows) == 1:
+            return dict(plate_rows[0])
+        return None
+
+    if _is_memory:
+        with _write_lock:
+            return _query_once()
+    return _query_once()
 
 
 def get_vehicles_by_clean_kapinos(clean_kapinos: list[str]) -> dict[str, dict[str, Any]]:
-    """Fetch multiple vehicle rows by normalized clean_kapino in a single SQLite query."""
+    """Fetch multiple vehicle rows by normalized clean_kapino in a single batched SQLite lookup."""
     cleaned = list(dict.fromkeys(_clean_str(k) for k in clean_kapinos if _clean_str(k)))
     if not cleaned:
         return {}
 
     conn = get_db_connection()
-    out: dict[str, dict[str, Any]] = {}
-    # SQLite default SQLITE_MAX_VARIABLE_NUMBER is 999; chunk conservatively at 500
-    for i in range(0, len(cleaned), 500):
-        chunk = cleaned[i : i + 500]
-        placeholders = ",".join("?" for _ in chunk)
-        sql = (
-            "SELECT clean_kapino, door_number, plate, clean_plate, hash_value, "
-            "hash_updated_at, updated_at "
-            f"FROM vehicle_cache WHERE clean_kapino IN ({placeholders});"
-        )
-        if _is_memory:
-            with _write_lock:
-                rows = conn.execute(sql, chunk).fetchall()
-        else:
+
+    def _query_batch() -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        # SQLite default SQLITE_MAX_VARIABLE_NUMBER is 999; chunk conservatively at 500
+        for i in range(0, len(cleaned), 500):
+            chunk = cleaned[i : i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            sql = (
+                "SELECT clean_kapino, door_number, plate, clean_plate, hash_value, "
+                "hash_updated_at, updated_at "
+                f"FROM vehicle_cache WHERE clean_kapino IN ({placeholders});"
+            )
             rows = conn.execute(sql, chunk).fetchall()
-        for row in rows:
-            d = dict(row)
-            ck = d.get("clean_kapino")
-            if ck:
-                out[str(ck)] = d
-    return out
+            for row in rows:
+                d = dict(row)
+                ck = d.get("clean_kapino")
+                if ck:
+                    out[str(ck)] = d
+        plates_present = [
+            str(d["clean_plate"])
+            for d in out.values()
+            if isinstance(d.get("clean_plate"), str) and d.get("clean_plate")
+        ]
+        if plates_present:
+            ambiguous = _find_ambiguous_clean_plates(conn, plates_present)
+            if ambiguous:
+                for d in out.values():
+                    if d.get("clean_plate") in ambiguous:
+                        d["plate"] = None
+                        d["clean_plate"] = None
+        return out
+
+    if _is_memory:
+        with _write_lock:
+            return _query_batch()
+    return _query_batch()
 
 
 def get_hash(query: str, max_age: float = 600.0) -> str | None:  # noqa: ARG001
@@ -656,26 +759,14 @@ def get_hash(query: str, max_age: float = 600.0) -> str | None:  # noqa: ARG001
 
 def search_vehicles(query: str, limit: int = 10) -> list[dict[str, Any]]:
     clean_q = _clean_str(query)
-    if not clean_q:
+    if not clean_q or limit <= 0:
         return []
 
     conn = get_db_connection()
     like_pattern = f"%{clean_q}%"
-    if _is_memory:
-        with _write_lock:
-            rows = conn.execute(
-                """
-                SELECT clean_kapino, door_number, plate, clean_plate, hash_value, updated_at
-                FROM vehicle_cache
-                WHERE clean_kapino LIKE ? OR clean_plate LIKE ?
-                ORDER BY
-                    CASE WHEN clean_kapino = ? OR clean_plate = ? THEN 0 ELSE 1 END,
-                    updated_at DESC
-                LIMIT ?;
-                """,
-                (like_pattern, like_pattern, clean_q, clean_q, limit),
-            ).fetchall()
-    else:
+    fetch_limit = min(max(limit * 3, limit + 20), 200)
+
+    def _query_search() -> list[dict[str, Any]]:
         rows = conn.execute(
             """
             SELECT clean_kapino, door_number, plate, clean_plate, hash_value, updated_at
@@ -686,7 +777,32 @@ def search_vehicles(query: str, limit: int = 10) -> list[dict[str, Any]]:
                 updated_at DESC
             LIMIT ?;
             """,
-            (like_pattern, like_pattern, clean_q, clean_q, limit),
+            (like_pattern, like_pattern, clean_q, clean_q, fetch_limit),
         ).fetchall()
+        dicts = [dict(r) for r in rows]
+        plates_present = [
+            str(d["clean_plate"])
+            for d in dicts
+            if isinstance(d.get("clean_plate"), str) and d.get("clean_plate")
+        ]
+        ambiguous = _find_ambiguous_clean_plates(conn, plates_present) if plates_present else set()
+        if not ambiguous:
+            return dicts[:limit]
+        safe: list[dict[str, Any]] = []
+        for d in dicts:
+            cp = d.get("clean_plate")
+            if isinstance(cp, str) and cp in ambiguous:
+                ck = str(d.get("clean_kapino") or "")
+                if clean_q not in ck:
+                    continue
+                d["plate"] = None
+                d["clean_plate"] = None
+            safe.append(d)
+            if len(safe) >= limit:
+                break
+        return safe
 
-    return [dict(r) for r in rows]
+    if _is_memory:
+        with _write_lock:
+            return _query_search()
+    return _query_search()

@@ -252,7 +252,11 @@ class TestV051R16Hardening:
             await deps.flush_plate_writes(timeout=3.0)
 
             # 5. Also simulate an explicit stale wildcard clear surviving into deferred recovery
-            deps._deferred_plate_clears[("", "34WLD01")] = 1
+            deps._set_clear_op(
+                deps._deferred_plate_clears,
+                deps.PlateClearOp("wildcard", "", "34WLD01"),
+                1,
+            )
             deps._merge_deferred_plate_clears()
             deps._schedule_plate_persist()
             await deps.flush_plate_writes(timeout=3.0)

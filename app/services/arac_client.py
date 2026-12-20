@@ -236,6 +236,18 @@ class AracClient:
         from app.deps import run_tracked_vehicle_read  # noqa: PLC0415
 
         async def _query_and_match(query_str: str) -> tuple[str | None, bool]:
+            from app.deps import (  # noqa: PLC0415
+                find_bus_in_fleet_async,
+                get_historical_plate_revision,
+                get_plate_mapping_revision,
+                has_any_plate_owner,
+                is_plate_owner_valid_for_lookup,
+                persist_arac_vehicles_batch,
+            )
+
+            pre_plate_rev = get_plate_mapping_revision()
+            pre_hist_rev = get_historical_plate_revision()
+
             payload = await self._post_json(
                 "/Home/GetAllVehicleSelectList",
                 {
@@ -263,16 +275,13 @@ class AracClient:
                     payload=payload,
                 )
 
-            # Populate / update persistent cache via coordinated ordered persister
-            # (preserves authoritative active fleet plates while still updating ARAC hashes).
-            from app.deps import (  # noqa: PLC0415
-                find_bus_in_fleet_async,
-                has_any_plate_owner,
-                is_plate_owner_valid_for_lookup,
-                persist_arac_vehicles_batch,
+            # Populate / update persistent cache via coordinated ordered persister,
+            # rejecting stale plate claims observed before intervening ownership changes.
+            await persist_arac_vehicles_batch(
+                items,
+                expected_plate_rev=pre_plate_rev,
+                expected_hist_rev=pre_hist_rev,
             )
-
-            await persist_arac_vehicles_batch(items)
 
             def _item_str(rec: dict[str, Any], key: str) -> str:
                 raw = rec.get(key)

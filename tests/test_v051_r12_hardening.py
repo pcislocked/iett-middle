@@ -669,7 +669,8 @@ class TestV051R12Hardening:
         r0 = client.get("/v1/arac/suggest?q=999")
         assert r0.status_code == 200
         assert r0.json() == [{"doorNumber": "C-999", "plate": "34 LIVE 99", "source": "arac"}]
-        # Reset SQLite back to fallback value before testing failure modes
+        # Reset RAM + SQLite back to fallback value before testing failure modes
+        deps.clear_fleet_store()
         vehicle_cache.clear_cache()
         vehicle_cache.upsert_vehicle("C-999", plate="34 FALL 99")
 

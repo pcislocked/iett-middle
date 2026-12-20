@@ -75,6 +75,7 @@ def _validate_announcement_href(href: str) -> tuple[str, str]:
         or href.startswith(("#", "//"))
         or "\\" in href
         or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in href)
+        or _BAD_PERCENT_ESCAPE_RE.search(href)
     ):
         return "", ""
 
@@ -387,11 +388,18 @@ def _parse_official_announcements_html(
             raise IettApiError("Malformed IETT official announcements rows")
         if page == 0 and total_items > 0 and not items:
             raise IettApiError("Contradictory IETT official announcements payload: totalItems > 0 with no rows")
-        if total_el is None and not items:
+        if not items:
             visible_lower = _extract_visible_text_lower(soup)
-            if (
-                _contains_html_error_marker(visible_lower)
-                or len(visible_lower) > 200
+            if _contains_html_error_marker(visible_lower):
+                raise IettApiError("Unrecognized IETT official announcements HTML payload")
+            if total_el is None:
+                if (
+                    len(visible_lower) > 200
+                    or not any(m in visible_lower for m in _ANNOUNCEMENTS_EMPTY_MARKERS)
+                ):
+                    raise IettApiError("Unrecognized IETT official announcements HTML payload")
+            elif visible_lower and (
+                len(visible_lower) > 200
                 or not any(m in visible_lower for m in _ANNOUNCEMENTS_EMPTY_MARKERS)
             ):
                 raise IettApiError("Unrecognized IETT official announcements HTML payload")
