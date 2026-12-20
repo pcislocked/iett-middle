@@ -91,7 +91,10 @@ async def _ensure_token(session: aiohttp.ClientSession) -> str:
                     raise NtcApiError(f"Token response is not a JSON object: {type(data).__name__}")
                 access_token = data.get("access_token")
                 if not isinstance(access_token, str) or not access_token:
-                    raise NtcApiError(f"Token response missing access_token: {data}")
+                    keys_summary = sorted(str(k) for k in data.keys())[:10]
+                    raise NtcApiError(
+                        f"Token response missing access_token (keys={keys_summary})"
+                    )
 
                 raw_expires_in = data.get("expires_in")
                 raw_expire_date = data.get("expire_date")

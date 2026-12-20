@@ -376,15 +376,35 @@ _STATION_EMPTY_MARKERS = (
     "veri bulunamadı",
     "veri bulunamadi",
 )
-_STATION_HEADER_KEYWORDS = (
-    "otobüs",
-    "otobus",
-    "varış",
-    "varis",
-    "hat",
-    "durak",
-    "süre",
-    "sure",
+_STATION_HEADER_PHRASES = (
+    "duraktan geçen otobüsler",
+    "duraktan gecen otobusler",
+    "varış süresi",
+    "varis suresi",
+    "hat kodu",
+    "yaklaşan otobüsler",
+    "yaklasan otobusler",
+    "yaklaşan araçlar",
+    "yaklasan araclar",
+)
+_STATION_ERROR_MARKERS = (
+    "hata",
+    "alınamadı",
+    "alinamadi",
+    "ulaşılamadı",
+    "ulasilamadi",
+    "error",
+    "unavailable",
+    "bad gateway",
+    "timeout",
+    "timed out",
+    "bakım",
+    "bakim",
+    "500",
+    "502",
+    "503",
+    "504",
+    "404",
 )
 
 
@@ -394,12 +414,15 @@ def _is_legitimate_empty_station_html(
     """Return True only when a recognized station HTML widget is genuinely empty or has an empty-state message."""
     from bs4 import Comment, NavigableString  # noqa: PLC0415
 
-    # Inspect recognized header elements so error text inside .content-header is never ignored
+    # Recognize ONLY explicit legitimate IETT station header labels (never error text like "Hata" or "Durak bilgisi alınamadı")
     valid_header_nodes: set[int] = set()
     if allow_station_header:
         for hdr in soup.select(".content-header"):
-            hdr_txt = hdr.get_text(" ", strip=True).lower()
-            if not hdr_txt or any(kw in hdr_txt for kw in _STATION_HEADER_KEYWORDS):
+            hdr_txt = " ".join(hdr.get_text(" ", strip=True).lower().split())
+            if not hdr_txt or (
+                not any(err in hdr_txt for err in _STATION_ERROR_MARKERS)
+                and any(phrase in hdr_txt for phrase in _STATION_HEADER_PHRASES)
+            ):
                 valid_header_nodes.add(id(hdr))
 
     parts: list[str] = []
@@ -763,7 +786,11 @@ def parse_route_stops_html(
     if soup.select("div.line-pass-item"):
         raise SoapPayloadError("Malformed div.line-pass-item markup in GetStationForRoute HTML")
     if soup.select_one("div.line-pass, div.line-pass-list, div.line-pass-header") is not None:
-        return []
+        if _is_legitimate_empty_station_html(soup, allow_station_header=False):
+            return []
+        raise SoapPayloadError(
+            "Non-empty error or unrecognized content inside GetStationForRoute HTML"
+        )
     raise SoapPayloadError("Unrecognized GetStationForRoute HTML payload (missing route stop markup)")
 
 

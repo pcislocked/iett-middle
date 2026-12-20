@@ -310,7 +310,10 @@ class AracClient:
                 if fresh_veh:
                     ck = fresh_veh.get("clean_kapino")
                     if isinstance(ck, str) and ck:
-                        revalidated_target_door = ck
+                        # Apply bidirectional door-to-plate and plate-to-door validation to
+                        # SQLite-derived plate aliases before selecting their hashes.
+                        if ck == clean_target or is_plate_owner_valid_for_lookup(clean_target, ck):
+                            revalidated_target_door = ck
 
             if revalidated_target_door:
                 for item in items:

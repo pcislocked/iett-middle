@@ -278,6 +278,8 @@ def _parse_official_announcements_html(
         elif strict:
             raise IettApiError("Empty totalItems in IETT announcements HTML")
 
+    from urllib.parse import urlsplit  # noqa: PLC0415
+
     rows = soup.select("a.mini-news-row")
 
     items: list[dict[str, str]] = []
@@ -288,22 +290,27 @@ def _parse_official_announcements_html(
 
         title = info_el.get_text(strip=True) if info_el else ""
         date_str = date_el.get_text(strip=True) if date_el else ""
-        item_id = href.rstrip("/").split("/")[-1] if "/" in href else href
 
-        has_safe_href = False
-        if href.startswith("/"):
-            url = f"{IETT_BASE_URL}{href}"
-            has_safe_href = bool(item_id)
-        elif href.startswith(("https://", "http://")):
-            url = href
-            has_safe_href = bool(item_id)
-        elif href and not href.lower().startswith(("javascript:", "data:", "vbscript:")):
-            url = f"{IETT_BASE_URL}/{href}"
-            has_safe_href = bool(item_id)
-        else:
-            url = IETT_BASE_URL
+        url = ""
+        item_id = ""
+        if href and not href.startswith(("#", "//")) and "\\" not in href:
+            parsed = urlsplit(href)
+            scheme = parsed.scheme.lower()
+            if scheme in ("http", "https"):
+                if parsed.netloc and any(ch.isalnum() for ch in parsed.netloc):
+                    path_part = parsed.path.rstrip("/")
+                    cand_id = path_part.split("/")[-1] if path_part else ""
+                    if cand_id and any(ch.isalnum() for ch in cand_id):
+                        url = href
+                        item_id = cand_id
+            elif scheme == "" and not parsed.netloc:
+                path_part = parsed.path.rstrip("/")
+                cand_id = path_part.split("/")[-1] if path_part else ""
+                if cand_id and any(ch.isalnum() for ch in cand_id):
+                    url = f"{IETT_BASE_URL}{href}" if href.startswith("/") else f"{IETT_BASE_URL}/{href}"
+                    item_id = cand_id
 
-        if title and has_safe_href:
+        if title and url and item_id:
             items.append(
                 {
                     "id": item_id,
