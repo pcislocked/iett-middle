@@ -488,7 +488,11 @@ class IettClient:
         elif json_valid and isinstance(json_res, StopDetail):
             detail = json_res
 
+        from app.services.ntcapi_client import ExternalNtcApiBudgetError  # noqa: PLC0415
+
         if isinstance(json_res, Exception) and isinstance(soap_res, Exception):
+            if isinstance(json_res, ExternalNtcApiBudgetError):
+                raise json_res
             logger.error(f"get_stop_detail failed for {dcode}: SOAP={soap_res}, JSON={json_res}")
             raise IettApiError(f"Both SOAP and JSON failed for stop {dcode}") from json_res
 
@@ -521,10 +525,14 @@ class IettClient:
 
     async def get_all_routes(self) -> list[RouteSearchResult]:
         """Fetch full Istanbul route catalog (~850 routes) for normalized in-memory search."""
+        from app.services.ntcapi_client import ExternalNtcApiBudgetError  # noqa: PLC0415
+
         try:
             res = await self.mobiett._post_service(
                 "mainGetLine_basic_search", {"HATYONETIM.HAT.HAT_KODU": "%"}
             )
+        except ExternalNtcApiBudgetError:
+            raise
         except Exception as exc:
             raise IettApiError(f"Mobiett get_all_routes failed: {exc}") from exc
 
@@ -547,6 +555,8 @@ class IettClient:
 
     async def search_routes(self, query: str) -> list[RouteSearchResult]:
         """Search routes by name or code. Returns hat_kodu + name."""
+        from app.services.ntcapi_client import ExternalNtcApiBudgetError  # noqa: PLC0415
+
         query = turkish_upper(query.strip())
         if not query.endswith("%"):
             query = query + "%"
@@ -559,6 +569,8 @@ class IettClient:
                 res = await self.mobiett._post_service(
                     "mainGetLine_basic_search", {"HATYONETIM.HAT.HAT_ADI": query}
                 )
+        except ExternalNtcApiBudgetError:
+            raise
         except Exception as exc:
             raise IettApiError(f"Mobiett search_routes failed: {exc}") from exc
 
@@ -632,7 +644,7 @@ class IettClient:
             f'<GetPlanlananSeferSaati_json xmlns="http://tempuri.org/"><HatKodu>{safe_hat}</HatKodu></GetPlanlananSeferSaati_json>',
             '"http://tempuri.org/GetPlanlananSeferSaati_json"',
         )
-        return parse_route_schedule_xml(xml)
+        return await asyncio.to_thread(parse_route_schedule_xml, xml)
 
     async def get_announcements(self, hat_kodu: str | None = None) -> list[Announcement]:
         """Active disruption announcements. Optionally filter by route."""
@@ -641,7 +653,7 @@ class IettClient:
             '<GetDuyurular_json xmlns="http://tempuri.org/"/>',
             '"http://tempuri.org/GetDuyurular_json"',
         )
-        announcements = parse_announcements_xml(xml)
+        announcements = await asyncio.to_thread(parse_announcements_xml, xml)
         if hat_kodu:
             hat_upper = hat_kodu.upper().strip()
             announcements = [a for a in announcements if a.route_code.upper().strip() == hat_upper]

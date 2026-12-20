@@ -47,7 +47,7 @@ def _load_llms_txt() -> str:
 
 _LLMS_TXT_CONTENT = _load_llms_txt()
 
-_rate_limit_warn_last: float = 0.0
+_rate_limit_warn_last: float | None = None
 _rate_limit_warn_suppressed: int = 0
 
 
@@ -56,7 +56,11 @@ def _log_throttled_rate_limit(method: str, path: str, client_key: str, detail: s
     global _rate_limit_warn_last, _rate_limit_warn_suppressed  # noqa: PLW0603
     now = time.monotonic()
     interval = max(0.0, float(settings.rate_limit_log_interval_seconds))
-    if interval > 0 and (now - _rate_limit_warn_last) < interval:
+    if (
+        _rate_limit_warn_last is not None
+        and interval > 0
+        and (now - _rate_limit_warn_last) < interval
+    ):
         _rate_limit_warn_suppressed += 1
         return
     suppressed = _rate_limit_warn_suppressed
@@ -185,6 +189,22 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     app.state.start_time = time.time()
     _configure_high_volume_log_suppression()
     init_external_policy()
+    if settings.enable_external_api_surface and settings.environment.lower() == "production":
+        if (
+            not (settings.internal_api_token or "").strip()
+            or not settings.trusted_proxy_ips.strip()
+        ):
+            logger.error(
+                "Unsafe hosted external configuration: ENABLE_EXTERNAL_API_SURFACE=true in "
+                "production requires explicit INTERNAL_API_TOKEN and TRUSTED_PROXY_IPS. "
+                "Failing closed on external protected access."
+            )
+            from app.services.external_policy import (  # noqa: PLC0415
+                ExternalPolicy,
+                set_external_policy_for_tests,
+            )
+
+            set_external_policy_for_tests(ExternalPolicy(True, False, (), ()))
 
     connector = aiohttp.TCPConnector(
         resolver=aiohttp.ThreadedResolver() if sys.platform == "win32" else None,
@@ -297,8 +317,23 @@ def _rate_limit_handler(request: Request, exc: RateLimitExceeded):
     return _rate_limit_exceeded_handler(request, exc)
 
 
+def _external_budget_handler(request: Request, exc: Exception):  # noqa: ARG001
+    from app.services.external_policy import build_rate_limit_429_response  # noqa: PLC0415
+
+    return build_rate_limit_429_response(
+        retry_after=60,
+        message=(
+            "External live-data upstream budget is temporarily exhausted to protect PWA "
+            "reliability. Wait 60 seconds before retrying."
+        ),
+    )
+
+
+from app.services.ntcapi_client import ExternalNtcApiBudgetError  # noqa: E402
+
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_handler)  # pyright: ignore[reportArgumentType]
+app.add_exception_handler(ExternalNtcApiBudgetError, _external_budget_handler)
 app.add_middleware(SlowAPIMiddleware)
 
 
@@ -372,8 +407,10 @@ def _is_authorized_pwa_api_request(request: Request) -> bool:
         return False
 
     expected_token = (settings.internal_api_token or "").strip()
+    peer_host = request.client.host if request.client else None
+    if settings.trusted_pwa_proxy_ips.strip() and not is_trusted_pwa_proxy_peer(peer_host):
+        return False
     if expected_token:
-        peer_host = request.client.host if request.client else None
         if not is_trusted_pwa_proxy_peer(peer_host):
             return False
         supplied_token = request.headers.get("X-IETT-Internal-Token", "")
@@ -471,6 +508,25 @@ async def enforce_internal_api_access(request: Request, call_next):  # noqa: C90
             if not external_policy.is_path_allowed_for_principal(principal, path, canonical_routes):
                 return external_policy.build_generic_403_response()
 
+            if canonical_routes:
+                from app.deps import check_routes_cardinality  # noqa: PLC0415
+
+                if not check_routes_cardinality(
+                    principal.principal_id,
+                    canonical_routes,
+                    limit=principal.distinct_routes_5m,
+                ):
+                    _log_throttled_rate_limit(
+                        request.method,
+                        path,
+                        principal.principal_id,
+                        f"{principal.distinct_routes_5m} distinct routes/5m",
+                    )
+                    return external_policy.build_rate_limit_429_response(
+                        retry_after=60,
+                        message="Too many distinct routes queried in a short window. Wait before retrying.",
+                    )
+
             if not external_policy.check_principal_rpm(principal.principal_id, principal.rpm):
                 _log_throttled_rate_limit(
                     request.method, path, principal.principal_id, f"{principal.rpm}/minute"
@@ -492,10 +548,24 @@ async def enforce_internal_api_access(request: Request, call_next):  # noqa: C90
         request_surface.reset(surface_token)
 
 
-# Register CORSMiddleware last so it executes outermost and attaches CORS headers even on 429s.
-# Default allow_origins is empty (same-origin via iett-pwa nginx proxy; no public wildcard CORS).
+class _RestOnlyCORSMiddleware:
+    """Apply global REST CORS while letting /mcp manage its own strict Origin/preflight policy."""
+
+    def __init__(self, app_asgi: Any, **cors_kwargs: Any) -> None:
+        self._app = app_asgi
+        self._cors = CORSMiddleware(app_asgi, **cors_kwargs)
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") == "http" and scope.get("path") == "/mcp":
+            await self._app(scope, receive, send)
+            return
+        await self._cors(scope, receive, send)
+
+
+# Register REST-only CORSMiddleware outermost so CORS headers attach to REST 429s
+# without intercepting /mcp browser preflight requests.
 app.add_middleware(
-    CORSMiddleware,
+    _RestOnlyCORSMiddleware,  # pyright: ignore[reportArgumentType]
     allow_origins=settings.effective_cors_allow_origins,
     allow_methods=["GET", "POST"],
     allow_headers=[
@@ -519,7 +589,7 @@ app.include_router(announcements.router, prefix="/v1/announcements", tags=["anno
 app.include_router(mcp.router, tags=["mcp"])
 
 
-@app.get("/llms.txt", include_in_schema=False)
+@app.api_route("/llms.txt", methods=["GET", "HEAD"], include_in_schema=False)
 @limiter.limit("60/minute")
 async def get_llms_txt(request: Request) -> PlainTextResponse:
     """Serve canonical LLM/agent discovery and usage guide (zero upstream calls)."""
@@ -535,6 +605,7 @@ async def get_llms_txt(request: Request) -> PlainTextResponse:
 
 
 @app.get("/v1/policy", tags=["system"])
+@app.head("/v1/policy", tags=["system"], include_in_schema=False)
 @limiter.limit("60/minute")
 async def get_usage_policy(request: Request) -> JSONResponse:
     """Return static machine-readable external access and MCP usage policy."""
@@ -659,7 +730,7 @@ async def health(request: Request):
     }
 
 
-@app.get("/", include_in_schema=False)
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 @limiter.limit("60/minute")
 async def root(request: Request):
     base = settings.external_public_base_url.rstrip("/")

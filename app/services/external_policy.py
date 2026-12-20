@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import logging
@@ -149,10 +150,22 @@ class _Grace(_Rule):
 
     def build(self) -> LegacyGraceRule:
         networks = tuple(ipaddress.ip_network(cidr) for cidr in self.allowed_cidrs)
-        if not (self.user_agent_exact or self.user_agent_prefix or networks) or any(
-            net.prefixlen == 0 for net in networks
-        ):
-            raise ValueError("Legacy grace requires a client identifier")
+        if any(net.prefixlen == 0 for net in networks):
+            raise ValueError("Legacy grace forbids wildcard CIDRs")
+        has_ua = bool(self.user_agent_exact or self.user_agent_prefix)
+        has_net = bool(networks)
+        has_geo = bool(self.allowed_countries)
+        has_scope = bool(self.allowed_routes or self.allowed_paths)
+        # Require conjunctive multi-signal matching: verified network/geo constraint plus
+        # an independent client identifier (UA) or narrow route/path scope alongside CIDR.
+        if not (has_net or has_geo):
+            raise ValueError("Legacy grace requires a network or country constraint")
+        if has_ua:
+            pass
+        elif not (has_net and has_scope):
+            raise ValueError(
+                "Legacy grace without User-Agent requires both CIDR and route/path scope"
+            )
         deprecated = self.deprecated_at or min(datetime.now(UTC), self.expires_at)
         if deprecated > self.expires_at:
             raise ValueError("Deprecation after sunset")
@@ -468,5 +481,6 @@ def apply_legacy_deprecation_headers(headers: MutableHeaders, principal: Externa
 
 
 def pseudonymize_ip(client_ip: str) -> str:
-    key = (settings.external_log_hmac_secret or "").encode() or _ephemeral_key
-    return hmac.digest(key, client_ip.encode(), "sha256").hex()[:12]
+    pepper = (settings.external_log_pseudonym_pepper or "").encode("utf-8") or _ephemeral_key
+    key = hashlib.sha256(pepper).digest()[:32]
+    return hashlib.blake2b(client_ip.encode("utf-8"), key=key, digest_size=6).hexdigest()

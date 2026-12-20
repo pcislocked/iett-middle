@@ -40,3 +40,9 @@ coverage.json
 data/*.db
 data/*.db-shm
 data/*.db-wal
+
+# Private external access policy files (retain published example)
+external_policy.json
+external_policy.*.json
+data/external_policy*.json
+!external_policy.example.json

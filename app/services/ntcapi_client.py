@@ -448,7 +448,11 @@ async def _call_service(
                 else:
                     raw_body = await read_bounded_text(resp, max_bytes=_MAX_SERVICE_BODY_BYTES)
                     try:
-                        parsed = json.loads(raw_body)
+                        parsed = (
+                            await asyncio.to_thread(json.loads, raw_body)
+                            if len(raw_body) > 32768
+                            else json.loads(raw_body)
+                        )
                     except ValueError as exc:
                         raise NtcApiError(
                             f"Service call '{alias}' returned invalid JSON: {exc}"
@@ -621,6 +625,11 @@ async def get_route_metadata(
         _call_service(session, "mainGetLine_basic", payload_d),
         return_exceptions=True,
     )
+
+    if isinstance(raw_g, ExternalNtcApiBudgetError):
+        raise raw_g
+    if isinstance(raw_d, ExternalNtcApiBudgetError):
+        raise raw_d
 
     if isinstance(raw_g, Exception) and isinstance(raw_d, Exception):
         logger.error(f"ntcapi: Both route metadata calls failed: G={raw_g}, D={raw_d}")
@@ -813,6 +822,8 @@ async def get_global_notices(session: aiohttp.ClientSession) -> list[dict[str, A
             items = res.get("data")
             return items if isinstance(items, list) else []
         return []
+    except ExternalNtcApiBudgetError:
+        raise
     except Exception as e:
         logger.warning(f"ntcapi: Failed to fetch global notices: {e}", exc_info=True)
         raise

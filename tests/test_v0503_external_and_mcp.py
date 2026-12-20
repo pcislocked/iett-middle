@@ -624,7 +624,7 @@ class TestCgnatBurstAndLogSuppression:
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         monkeypatch.setattr(settings, "rate_limit_log_interval_seconds", 60.0)
-        monkeypatch.setattr(main, "_rate_limit_warn_last", 0.0)
+        monkeypatch.setattr(main, "_rate_limit_warn_last", None)
         monkeypatch.setattr(main, "_rate_limit_warn_suppressed", 0)
 
         with caplog.at_level(logging.WARNING, logger="app.main"):
@@ -720,11 +720,51 @@ class TestStreamableHttpMcpAndDiscovery:
             ).status_code
             == 403
         )
-        assert client.options("/mcp", headers={"Origin": "https://evil.example"}).status_code == 403
-        opt_ok = client.options("/mcp", headers={"Origin": "https://allowed.example"})
+        # Real browser CORS preflight (with Access-Control-Request-Method/Headers) must bypass global REST CORS
+        assert (
+            client.options(
+                "/mcp",
+                headers={
+                    "Origin": "https://evil.example",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "content-type, mcp-protocol-version, x-api-key",
+                },
+            ).status_code
+            == 403
+        )
+        opt_ok = client.options(
+            "/mcp",
+            headers={
+                "Origin": "https://allowed.example",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type, mcp-protocol-version, x-api-key",
+            },
+        )
         assert opt_ok.status_code == 204
         assert opt_ok.headers["access-control-allow-origin"] == "https://allowed.example"
         assert "MCP-Protocol-Version" in opt_ok.headers["access-control-allow-headers"]
+        assert "X-API-Key" in opt_ok.headers["access-control-allow-headers"]
+
+        # REST CORS remains closed even when MCP allowed origins are set
+        rest_preflight = client.options(
+            "/v1/time",
+            headers={
+                "Origin": "https://allowed.example",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert "access-control-allow-origin" not in {k.lower() for k in rest_preflight.headers}
+
+        # Empty Origin and bad Origin on GET/DELETE rejected with 403
+        assert (
+            client.post(
+                "/mcp",
+                headers={"Origin": "", "Content-Type": "application/json"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            ).status_code
+            == 403
+        )
+        assert client.get("/mcp", headers={"Origin": "https://evil.example"}).status_code == 403
 
         # Header checks: protocol version, content-type, accept, body size
         hdrs = {
@@ -754,6 +794,26 @@ class TestStreamableHttpMcpAndDiscovery:
             ).status_code
             == 406
         )
+        # Accept rejecting JSON via q=0 must return 406
+        assert (
+            client.post(
+                "/mcp",
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json;q=0, text/event-stream",
+                },
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+            ).status_code
+            == 406
+        )
+        # Explicit null id rejected per MCP 2025-06-18
+        null_id = client.post(
+            "/mcp",
+            headers=hdrs,
+            json={"jsonrpc": "2.0", "id": None, "method": "ping"},
+        )
+        assert null_id.status_code == 400
+        assert null_id.json()["error"]["code"] == -32600
         monkeypatch.setattr(settings, "mcp_max_body_bytes", 1024)
         assert (
             client.post("/mcp", headers=hdrs, content=("{" + " " * 1100 + "}")).status_code == 413
@@ -1145,3 +1205,331 @@ class TestStreamableHttpMcpAndDiscovery:
             assert budget_resp.status_code == 200
             assert budget_resp.json()["result"]["isError"] is True
             assert "budget" in budget_resp.json()["result"]["content"][0]["text"].lower()
+
+
+class TestAstraReviewRegressionFixes:
+    @pytest.mark.asyncio
+    async def test_all_ntcapi_http_dispatches_share_governor(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.services.mobiett_client import MobiettClient
+
+        monkeypatch.setattr(settings, "ntcapi_max_per_window", 10)
+        monkeypatch.setattr(settings, "external_ntcapi_max_per_window", 2)
+        monkeypatch.setattr(settings, "ntcapi_min_interval", 0.0)
+        ntcapi_client._token = "tok-shared"
+        ntcapi_client._token_expiry = time.monotonic() + 3600
+
+        class _OkResp:
+            status = 200
+            headers: dict[str, str] = {}
+
+            def __init__(self, body: bytes) -> None:
+                self._buf = [body]
+
+            @property
+            def content(self):
+                return self
+
+            async def read(self, _n: int = -1) -> bytes:
+                return self._buf.pop(0) if self._buf else b""
+
+            def get_encoding(self) -> str:
+                return "utf-8"
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return None
+
+        session = MagicMock()
+        session.post = MagicMock(side_effect=lambda *a, **kw: _OkResp(b"{}"))
+        mobiett = MobiettClient(session)
+
+        tok = ntcapi_client.request_surface.set("external")
+        try:
+            # 1 dispatch via ntcapi_client + 1 dispatch via MobiettClient = 2 (external cap)
+            await ntcapi_client.get_stop_arrivals("301341", session)
+            await mobiett.get_stop_announcements("301341")
+            # 3rd dispatch via MobiettClient MUST fail fast with ExternalNtcApiBudgetError
+            with pytest.raises(ntcapi_client.ExternalNtcApiBudgetError):
+                await mobiett.get_stop_announcements("301342")
+        finally:
+            ntcapi_client.request_surface.reset(tok)
+
+        assert session.post.call_count == 2
+        assert ntcapi_client.get_governor_status()["external_in_window_requests"] == 2
+
+    @pytest.mark.asyncio
+    async def test_real_route_fetch_external_leader_pwa_recovery(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.routers import routes as routes_router
+
+        monkeypatch.setattr(settings, "ntcapi_max_per_window", 10)
+        monkeypatch.setattr(settings, "external_ntcapi_max_per_window", 1)
+        monkeypatch.setattr(settings, "ntcapi_min_interval", 0.0)
+        ntcapi_client._token = "tok-live"
+        ntcapi_client._token_expiry = time.monotonic() + 3600
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fake_meta(hat_kodu: str, session):
+            if ntcapi_client.request_surface.get() == "external":
+                started.set()
+                await release.wait()
+                raise ntcapi_client.ExternalNtcApiBudgetError("external exhausted")
+            return [
+                {
+                    "direction_name": "TUZLA",
+                    "full_name": "1 TUZLA Gidiş",
+                    "variant_code": "500T_G_D0",
+                    "direction": 0,
+                    "depar_no": 1,
+                    "hat_id": 500,
+                }
+            ]
+
+        pwa_bus = BusPosition(
+            kapino="C-500",
+            latitude=41.08,
+            longitude=29.01,
+            last_seen="12:00:00",
+            route_code="500T",
+        )
+        soap_mock = AsyncMock(
+            side_effect=AssertionError("SOAP fallback must not run on external budget")
+        )
+
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch("app.routers.routes.ntcapi_client.get_route_metadata", side_effect=fake_meta),
+            patch(
+                "app.routers.routes.ntcapi_client.get_route_buses_ybs",
+                AsyncMock(return_value=[pwa_bus]),
+            ),
+            patch("app.routers.routes.IettClient.get_route_buses", soap_mock),
+        ):
+
+            async def run_ext():
+                t = ntcapi_client.request_surface.set("external")
+                try:
+                    return await routes_router.fetch_route_buses_data("500T")
+                finally:
+                    ntcapi_client.request_surface.reset(t)
+
+            async def run_pwa():
+                await started.wait()
+                t = ntcapi_client.request_surface.set("pwa")
+                try:
+                    return await routes_router.fetch_route_buses_data("500T")
+                finally:
+                    ntcapi_client.request_surface.reset(t)
+
+            ext_task = asyncio.create_task(run_ext())
+            pwa_task = asyncio.create_task(run_pwa())
+            await started.wait()
+            await asyncio.sleep(0.02)
+            release.set()
+
+            with pytest.raises(ntcapi_client.ExternalNtcApiBudgetError):
+                await ext_task
+            pwa_res = await pwa_task
+            assert len(pwa_res) == 1
+            assert pwa_res[0].kapino == "C-500"
+            soap_mock.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_external_budget_does_not_trigger_watchdog(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from types import SimpleNamespace
+
+        from app.services.watchdog import RingBufferLogHandler, WatchdogMonitor
+
+        monkeypatch.setattr(settings, "ntcapi_max_per_window", 50)
+        monkeypatch.setattr(settings, "external_ntcapi_max_per_window", 1)
+        monkeypatch.setattr(settings, "ntcapi_min_interval", 0.0)
+        monkeypatch.setattr(settings, "watchdog_error_spike_threshold", 2)
+        monkeypatch.setattr(settings, "watchdog_ntcapi_throttle_threshold", 2)
+        monkeypatch.setattr(settings, "watchdog_startup_grace_seconds", 9999)
+        ntcapi_client._token = "tok-live"
+        ntcapi_client._token_expiry = time.monotonic() + 3600
+
+        handler = RingBufferLogHandler()
+        root_logger = logging.getLogger()
+        root_logger.addHandler(handler)
+        try:
+            fake_session = MagicMock()
+            fake_session.post = MagicMock(
+                side_effect=lambda *a, **kw: AsyncMock(
+                    __aenter__=AsyncMock(
+                        return_value=MagicMock(
+                            status=200,
+                            headers={},
+                            content=MagicMock(read=AsyncMock(side_effect=[b"[]", b""])),
+                            get_encoding=lambda: "utf-8",
+                        )
+                    ),
+                    __aexit__=AsyncMock(return_value=None),
+                )
+            )
+            tok = ntcapi_client.request_surface.set("external")
+            try:
+                for _ in range(5):
+                    with pytest.raises(ntcapi_client.ExternalNtcApiBudgetError):
+                        await ntcapi_client.get_route_metadata("500T", fake_session)
+            finally:
+                ntcapi_client.request_surface.reset(tok)
+
+            monitor = WatchdogMonitor(handler)
+            fake_app = SimpleNamespace(state=SimpleNamespace(start_time=time.time(), bg_tasks={}))
+            incidents, _ = monitor.collect_incidents(fake_app)
+            assert "errors:spike" not in incidents
+            assert "ntcapi:rate_limit" not in incidents
+            assert "ntcapi:cooldown" not in incidents
+        finally:
+            root_logger.removeHandler(handler)
+
+    def test_policy_requires_multiple_independent_grace_signals(self, tmp_path: Path) -> None:
+        # UA-only without network/country constraint rejected
+        ua_only = tmp_path / "ua_only.json"
+        ua_only.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "legacy_grace_rules": [
+                        {
+                            "id": "ua-only",
+                            "expires_at": "2027-01-01T00:00:00Z",
+                            "user_agent_exact": "Widget/1.0",
+                            "rpm": 10,
+                            "distinct_routes_5m": 5,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Invalid external policy"):
+            external_policy.load_external_policy_file(str(ua_only))
+
+        # CIDR-only without UA or route/path scope rejected
+        cidr_only = tmp_path / "cidr_only.json"
+        cidr_only.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "legacy_grace_rules": [
+                        {
+                            "id": "cidr-only",
+                            "expires_at": "2027-01-01T00:00:00Z",
+                            "allowed_cidrs": ["198.51.100.0/24"],
+                            "rpm": 10,
+                            "distinct_routes_5m": 5,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Invalid external policy"):
+            external_policy.load_external_policy_file(str(cidr_only))
+
+        # CIDR + allowed_routes (for UA-less narrow consumer) accepted
+        cidr_and_routes = tmp_path / "cidr_routes.json"
+        cidr_and_routes.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "legacy_grace_rules": [
+                        {
+                            "id": "scoped-worker",
+                            "expires_at": "2027-01-01T00:00:00Z",
+                            "allowed_cidrs": ["198.51.100.0/24"],
+                            "allowed_routes": ["25A", "25Y"],
+                            "rpm": 6,
+                            "distinct_routes_5m": 2,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        pol = external_policy.load_external_policy_file(str(cidr_and_routes))
+        assert pol.loaded_ok is True
+
+    def test_mcp_search_stops_uniform_schema_and_external_batch_route_cardinality(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings, "enable_mcp", True)
+        monkeypatch.setattr(settings, "enable_external_api_surface", True)
+        monkeypatch.setattr(settings, "require_pwa_client_header", True)
+        monkeypatch.setattr(settings, "internal_api_token", "pwa-tok")
+        external_policy.set_external_policy_for_tests(
+            _make_policy(key_rpm=30, key_distinct=2, key_allow_rest=True, key_allow_mcp=True)
+        )
+        client = TestClient(app)
+
+        # Upstream fallback for search_stops must normalize dcode/name -> stop_code/stop_name
+        with (
+            patch("app.deps.has_stop_search_index", return_value=False),
+            patch("app.services.stop_cache.search_stops", return_value=[]),
+            patch(
+                "app.routers.stops.search_stops_data",
+                AsyncMock(
+                    return_value=[
+                        {
+                            "dcode": "301341",
+                            "name": "4.LEVENT METRO",
+                            "district": "Şişli",
+                            "direction": "MASLAK",
+                            "latitude": 41.0842,
+                            "longitude": 29.0073,
+                        }
+                    ]
+                ),
+            ),
+        ):
+            r = client.post(
+                "/mcp",
+                headers={"Content-Type": "application/json", "CF-IPCountry": "TR"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "search_stops", "arguments": {"query": "levent"}},
+                },
+            )
+            assert r.status_code == 200
+            body = json.loads(r.json()["result"]["content"][0]["text"])
+            assert body["stops"][0]["stop_code"] == "301341"
+            assert body["stops"][0]["stop_name"] == "4.LEVENT METRO"
+            assert "dcode" not in body["stops"][0]
+
+        # External REST batch announcements enforces atomic distinct-route cardinality (limit=2)
+        key_hdr = {"X-API-Key": "valid-partner-secret", "CF-Connecting-IP": "198.51.100.33"}
+        with patch("app.routers.routes.fetch_filtered_announcements", AsyncMock(return_value=[])):
+            # 3 routes at once > distinct_routes_5m=2 -> 429 atomically (must not admit partial 2)
+            assert (
+                client.get(
+                    "/v1/routes/announcements/batch?routes=500T,14M,E-10", headers=key_hdr
+                ).status_code
+                == 429
+            )
+            # Subsequent 2-route batch succeeds because rejected batch was atomic
+            assert (
+                client.get(
+                    "/v1/routes/announcements/batch?routes=500T,14M", headers=key_hdr
+                ).status_code
+                == 200
+            )
+            # 3rd distinct route via schedule now hits 429
+            assert client.get("/v1/routes/E-10/schedule", headers=key_hdr).status_code == 429
+
+        # HEAD on discovery endpoints works cleanly
+        assert client.head("/llms.txt").status_code == 200
+        assert client.head("/v1/policy").status_code == 200
+        assert client.head("/").status_code == 200

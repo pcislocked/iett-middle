@@ -30,7 +30,7 @@ from app.models.stop import NearbyStop, StopDetail, StopInfo, StopSearchResult
 from app.services import normalizers, ntcapi_client, stop_cache
 from app.services.cache import SkipCache, cache_force_refresh, cache_get_or_fetch
 from app.services.iett_client import IettApiError, IettClient
-from app.services.ntcapi_client import NtcApiError
+from app.services.ntcapi_client import ExternalNtcApiBudgetError, NtcApiError, request_surface
 from app.utils.http import call_optional_async
 from app.utils.search_normalize import compact_key, score_match, tokenize
 
@@ -93,7 +93,9 @@ async def search_stops_data(q: str) -> list[dict[str, Any]]:
         try:
             results = await client.search_stops(q)
         except IettApiError as exc:
-            logger.warning("search_stops upstream failed for q=%s, checking stop cache: %s", q, exc)
+            logger.warning(
+                "search_stops upstream failed, checking stop cache: %s", type(exc).__name__
+            )
             fallback = await asyncio.to_thread(stop_cache.search_stops, q)
             if fallback:
                 return [
@@ -191,12 +193,12 @@ async def fetch_nearby_stops_data(
     async def _fetch_nearby_ntcapi() -> list[dict[str, Any]]:
         try:
             raw_stops = await ntcapi_client.get_nearby_stops(lat, lon, radius / 1000.0, session)
+        except ExternalNtcApiBudgetError:
+            raise
         except NtcApiError as exc:
             logger.warning(
-                "ntcapi nearby stops failed during cold start (lat=%s lon=%s): %s",
-                lat,
-                lon,
-                exc,
+                "ntcapi nearby stops failed during cold start: %s",
+                type(exc).__name__,
             )
             if get_stop_index_updated_at() is not None:
                 fallback = await asyncio.to_thread(_get_nearby, lat, lon, radius)
@@ -417,7 +419,7 @@ async def fetch_stop_arrivals_data(
                 except Exception as exc:
                     logger.debug("Failed to resolve plate for %s: %s", k, exc)
 
-            if missing_plates:
+            if missing_plates and request_surface.get() == "pwa":
                 max_enrich = max(0, int(settings.arrivals_plate_enrichment_max))
                 unique_missing = sorted(set(missing_plates))[:max_enrich]
                 if unique_missing:
@@ -438,6 +440,8 @@ async def fetch_stop_arrivals_data(
 
             canonical.sort(key=_sort_by_eta)
             arrivals_data = list(canonical)
+        except ExternalNtcApiBudgetError:
+            raise
         except NtcApiError as exc:
             ntcapi_failed = True
             logger.warning("ntcapi arrivals failed for %s, falling back to HTML: %s", dcode, exc)
@@ -685,9 +689,13 @@ async def fetch_stop_announcements_data(dcode: str) -> list[Announcement]:
                 return_exceptions=True,
             )
 
+            if isinstance(stop_anns, ExternalNtcApiBudgetError):
+                raise stop_anns
             global_list: list[dict[str, Any]] = global_anns if isinstance(global_anns, list) else []
             stop_list: list[Any] = stop_anns if isinstance(stop_anns, list) else []
 
+        except ExternalNtcApiBudgetError:
+            raise
         except Exception as e:
             logger.error(f"Error fetching combined announcements for stop {dcode}: {e}")
             global_list, stop_list = [], []

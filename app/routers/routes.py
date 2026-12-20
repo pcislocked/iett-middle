@@ -24,7 +24,7 @@ from app.services import normalizers, ntcapi_client
 from app.services.cache import SkipCache, cache_get_or_fetch, cache_set
 from app.services.iett_client import IettApiError, IettClient
 from app.services.mobiett_client import MobiettClient
-from app.services.ntcapi_client import NtcApiError
+from app.services.ntcapi_client import ExternalNtcApiBudgetError, NtcApiError
 from app.utils.http import call_optional_async
 from app.utils.search_normalize import (
     compact_key,
@@ -101,7 +101,7 @@ async def _get_route_catalog(client: IettClient) -> list[dict[str, str]]:
         return []
 
 
-_cardinality_warn_last: float = 0.0
+_cardinality_warn_last: float | None = None
 _cardinality_warn_suppressed: int = 0
 
 
@@ -110,7 +110,11 @@ def _log_cardinality_rejection(hat_kodu: str, client_key: str) -> None:
     global _cardinality_warn_last, _cardinality_warn_suppressed  # noqa: PLW0603
     now = time.monotonic()
     interval = max(0.0, float(settings.rate_limit_log_interval_seconds))
-    if interval > 0 and (now - _cardinality_warn_last) < interval:
+    if (
+        _cardinality_warn_last is not None
+        and interval > 0
+        and (now - _cardinality_warn_last) < interval
+    ):
         _cardinality_warn_suppressed += 1
         return
     suppressed = _cardinality_warn_suppressed
@@ -171,7 +175,7 @@ async def search_routes_data(q: str) -> list[dict[str, str]]:
                 last_exc = exc
 
         if not merged and last_exc is not None:
-            logger.warning("search_routes failed for q=%s: %s", q, last_exc)
+            logger.warning("search_routes upstream failed: %s", type(last_exc).__name__)
             raise HTTPException(502, detail="Hat arama servisine ulaşılamadı.") from last_exc
 
         fallback_items = list(merged.values())
@@ -230,6 +234,8 @@ async def get_route_metadata(hat_kodu: str) -> list[dict]:
         try:
             raw_meta = await ntcapi_client.get_route_metadata(hat_kodu, session)
             data = raw_meta
+        except ExternalNtcApiBudgetError:
+            raise
         except NtcApiError as exc:
             logger.warning(
                 "ntcapi metadata failed for %s, falling back to IETT SOAP: %s",
@@ -297,6 +303,8 @@ async def fetch_route_buses_data(hat_kodu: str) -> list[Any]:
                         (m.get("hat_id") for m in (raw_meta or []) if m.get("hat_id")),
                         None,
                     )
+                except ExternalNtcApiBudgetError:
+                    raise
                 except HTTPException as exc:
                     logger.warning(
                         "Upstream metadata API failed (HTTP %s): %s",
@@ -321,6 +329,8 @@ async def fetch_route_buses_data(hat_kodu: str) -> list[Any]:
                                 buses[i] = b.model_copy(update={"plate": pl})
                     update_fleet(buses, is_full_snapshot=False)
                     return buses
+        except ExternalNtcApiBudgetError:
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "ybs point-passing failed for %s, falling back to SOAP: %s",
@@ -391,20 +401,17 @@ async def get_route_buses(
     )
 
     principal = getattr(request.state, "external_principal", None)
-    if principal is not None:
-        card_key = principal.principal_id
-        card_limit: int | None = principal.distinct_routes_5m
-    else:
+    # External principals have canonical distinct-route admission enforced in middleware
+    # across all route-scoped operations; enforce per-IP cardinality here for PWA surface.
+    if principal is None:
         card_key = get_real_ip(request)
-        card_limit = None
-
-    if not check_route_buses_cardinality(card_key, hat_kodu, limit=card_limit):
-        _log_cardinality_rejection(hat_kodu, card_key)
-        raise HTTPException(
-            status_code=429,
-            detail="Too many distinct routes queried in a short window.",
-            headers={"Retry-After": "60"},
-        )
+        if not check_route_buses_cardinality(card_key, hat_kodu):
+            _log_cardinality_rejection(hat_kodu, card_key)
+            raise HTTPException(
+                status_code=429,
+                detail="Too many distinct routes queried in a short window.",
+                headers={"Retry-After": "60"},
+            )
 
     return await fetch_route_buses_data(hat_kodu)
 
@@ -444,6 +451,8 @@ async def get_route_stops(hat_kodu: str) -> list[dict[str, Any]]:
                 )
                 for c in canonical
             ]
+        except ExternalNtcApiBudgetError:
+            raise
         except NtcApiError as exc:
             logger.warning(
                 "ntcapi stops failed for %s, falling back to IETT SOAP: %s",
@@ -541,6 +550,8 @@ async def fetch_route_schedule_data(hat_kodu: str) -> list[dict[str, Any]]:
                 for c in canonical
                 if c.get("route_code") and c.get("departure_time")
             ]
+        except ExternalNtcApiBudgetError:
+            raise
         except NtcApiError as exc:
             logger.warning(
                 "ntcapi schedule failed for %s, falling back to IETT SOAP: %s",
@@ -692,6 +703,8 @@ async def fetch_route_announcements_data(hat_kodu: str) -> list[dict[str, Any]]:
         stops = []
         try:
             stops = await asyncio.wait_for(get_route_stops(hat_kodu), timeout=3.0)
+        except ExternalNtcApiBudgetError:
+            raise
         except Exception as exc:
             logger.warning("Failed to get route stops for announcements enrichment: %s", exc)
 
@@ -715,6 +728,8 @@ async def fetch_route_announcements_data(hat_kodu: str) -> list[dict[str, Any]]:
             async def _fetch_stop(dcode: str):
                 try:
                     return await m_client.get_stop_announcements(dcode)
+                except ExternalNtcApiBudgetError:
+                    raise
                 except Exception as exc:
                     logger.warning("Failed to fetch stop announcements for %s: %s", dcode, exc)
                     return []

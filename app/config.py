@@ -5,7 +5,7 @@ import re
 import sys
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _Network = ipaddress.IPv4Network | ipaddress.IPv6Network
@@ -149,7 +149,10 @@ class Settings(BaseSettings):
     allow_legacy_known_consumers: bool = False
     external_public_base_url: str = "https://iettapi.pcislocked.net"
     external_auth_fail_limit_per_min: int = 20
-    external_log_hmac_secret: str | None = None
+    external_log_pseudonym_pepper: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("EXTERNAL_LOG_PSEUDONYM_PEPPER", "EXTERNAL_LOG_HMAC_SECRET"),
+    )
     rate_limit_log_interval_seconds: float = 10.0
 
     enable_mcp: bool = False

@@ -42,6 +42,16 @@ MAX_BG_REFRESH_TASKS = 16
 MAX_CONCURRENT_BG_REFRESH = 8
 
 
+_SENSITIVE_KEY_PREFIXES = ("stops:nearby:", "stops:search:", "routes:search:")
+
+
+def _safe_log_key(key: str) -> str:
+    for prefix in _SENSITIVE_KEY_PREFIXES:
+        if key.startswith(prefix):
+            return f"{prefix}<redacted>"
+    return key
+
+
 def _namespace(key: str) -> str:
     return key.split(":")[0]
 
@@ -199,7 +209,7 @@ async def cache_get_or_fetch(
             if len(_bg_tasks) >= MAX_BG_REFRESH_TASKS:
                 logger.debug(
                     "Skipping background SWR refresh for '%s': %d tasks already active",
-                    key,
+                    _safe_log_key(key),
                     len(_bg_tasks),
                 )
                 return value
@@ -222,8 +232,8 @@ async def cache_get_or_fetch(
             except Exception as e:
                 logger.warning(
                     "Background refresh failed for cache key '%s': %s. Keeping stale fallback.",
-                    key,
-                    e,
+                    _safe_log_key(key),
+                    type(e).__name__,
                 )
                 if not fut.done():
                     fut.set_result((value, stale_created_at))
@@ -339,8 +349,8 @@ async def _coalesced_fetch(
             logger.warning(
                 "%s for cache key '%s': %s. Serving cached fallback.",
                 error_log_prefix,
-                key,
-                e,
+                _safe_log_key(key),
+                type(e).__name__,
             )
             if key.startswith(_DYNAMIC_PREFIXES):
                 _set_cache_hit_time(created_at)

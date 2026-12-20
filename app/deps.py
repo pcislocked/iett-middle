@@ -12,6 +12,7 @@ import math
 import re
 import time
 from collections import OrderedDict, deque
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -96,16 +97,21 @@ def reset_route_cardinality_tracker() -> None:
     _route_buses_principal_cardinality.clear()
 
 
-def check_route_buses_cardinality(
-    key: str, hat_kodu: str, *, limit: int | None = None, window_seconds: float | None = None
+def check_routes_cardinality(
+    key: str,
+    routes: Sequence[str],
+    *,
+    limit: int | None = None,
+    window_seconds: float | None = None,
 ) -> bool:
-    """Track a sliding window of distinct routes, isolating principals from IP churn."""
+    """Atomically admit all *routes* for *key* within the sliding distinct-route window."""
     if limit is None:
         limit = settings.route_buses_distinct_limit
     window = (
         settings.route_buses_distinct_window_seconds if window_seconds is None else window_seconds
     )
-    if limit <= 0 or window <= 0:
+    unique_routes = tuple(dict.fromkeys(r for r in routes if r))
+    if limit <= 0 or window <= 0 or not unique_routes:
         return True
 
     tracker = (
@@ -122,10 +128,19 @@ def check_route_buses_cardinality(
     tracker.move_to_end(key)
     for code in [code for code, ts in seen.items() if now - ts >= window]:
         del seen[code]
-    if hat_kodu not in seen and len(seen) >= limit:
+    unseen = [code for code in unique_routes if code not in seen]
+    if len(seen) + len(unseen) > limit:
         return False
-    seen[hat_kodu] = now
+    for code in unique_routes:
+        seen[code] = now
     return True
+
+
+def check_route_buses_cardinality(
+    key: str, hat_kodu: str, *, limit: int | None = None, window_seconds: float | None = None
+) -> bool:
+    """Track a sliding window of distinct routes, isolating principals from IP churn."""
+    return check_routes_cardinality(key, (hat_kodu,), limit=limit, window_seconds=window_seconds)
 
 
 # ---------------------------------------------------------------------------

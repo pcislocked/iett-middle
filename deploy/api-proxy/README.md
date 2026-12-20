@@ -36,14 +36,15 @@ Configure these variables on the `iett-middle` container when enabling the hoste
 
 | Variable | Recommended Hosted Value | Notes |
 |---|---|---|
-| `ENABLE_EXTERNAL_API_SURFACE` | `true` | Enables scoped `X-API-Key` REST access and `/llms.txt`, `/v1/policy`, `/` discovery routes. |
+| `INTERNAL_API_TOKEN` | `<strong-random-token>` | **Mandatory** in hosted production when `ENABLE_EXTERNAL_API_SURFACE=true`. Injected exclusively by `iett-pwa`, never by `iett-api-proxy`. |
+| `ENABLE_EXTERNAL_API_SURFACE` | `true` | Enables scoped `X-API-Key` REST access (`/` , `/llms.txt`, and `/v1/policy` are static discovery routes available for `GET`/`HEAD`). |
 | `ENABLE_MCP` | `true` | Enables the stateless Streamable HTTP `/mcp` endpoint (`2025-06-18`). |
-| `EXTERNAL_POLICY_FILE` | `/app/data/external_policy.json` | Startup-only private JSON policy file mounted read-only (see `external_policy.example.json`). Never commit real keys or client data to Git. Missing/invalid file fails closed for external access without affecting `iett-pwa`. |
-| `TRUSTED_PROXY_IPS` | `<managednet-cidr>,127.0.0.1/32` | Explicit CIDRs/IPs trusted to supply `CF-Connecting-IP` and `CF-IPCountry`. |
-| `TRUSTED_PWA_PROXY_IPS` | `<iett-pwa-ip-or-cidr>` | Explicit peer IP/CIDR permitted to present `X-IETT-Internal-Token`. Must **not** include `iett-api-proxy`. |
+| `EXTERNAL_POLICY_FILE` | `/run/secrets/external_policy.json` *(or mounted RO outside repo)* | Startup-only private JSON policy file mounted read-only (see `external_policy.example.json`). Never commit real keys or client data to Git. Missing/invalid file fails closed for external access without affecting `iett-pwa`. |
+| `TRUSTED_PROXY_IPS` | `<iett-pwa-ip>/32,<iett-api-proxy-ip>/32,127.0.0.1/32` | **Mandatory** in hosted production when `ENABLE_EXTERNAL_API_SURFACE=true`. Use exact container IPs (not a broad shared subnet) so only your proxies can supply `CF-Connecting-IP` and `CF-IPCountry`. |
+| `TRUSTED_PWA_PROXY_IPS` | `<iett-pwa-ip>/32` | Explicit peer IP permitted to present `X-IETT-Internal-Token`. Must **not** include `iett-api-proxy`. |
 | `ALLOW_LEGACY_KNOWN_CONSUMERS` | `false` *(or `true` in Phase 1 only)* | Enables time-bounded `legacy_grace_rules` during Phase 1 migration. Set `false` in Phase 2 to disable all grace rules immediately. |
 | `MCP_REQUIRE_API_KEY_FOR_FOREIGN` | `false` *(M1 default)* | **M2 emergency kill-switch:** flip to `true` to require `X-API-Key` for all non-TR `/mcp` callers while keeping TR keyless `/mcp` and keyed international callers working. |
-| `EXTERNAL_LOG_HMAC_SECRET` | `<strong-random-secret>` | Optional HMAC key for pseudonymized IP hashes in external/MCP logs (raw IPs are never logged). |
+| `EXTERNAL_LOG_PSEUDONYM_PEPPER` | `<strong-random-value>` | Optional pepper (also accepts `EXTERNAL_LOG_HMAC_SECRET`) for keyed one-way IP pseudonyms in external/MCP logs (raw IPs are never logged). |
 
 ## Cloudflare Free `nogavur` WAF Guidance (M1 Default + M2 Kill-Switch)
 

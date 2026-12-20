@@ -322,13 +322,44 @@ def _sanitize_client_name(raw: object) -> str:
     return cleaned or "unknown"
 
 
-def _emit_mcp_log(event: dict[str, Any]) -> None:
+class _McpInputError(Exception):
+    """Static user-facing MCP parameter validation error (never wraps internal tracebacks)."""
+
+
+def _emit_mcp_log(
+    *,
+    event_name: str,
+    ua_family: str,
+    principal_label: str,
+    client_tag: str,
+    country: str,
+    status: int,
+    latency_ms: float,
+    tool: str | None = None,
+    client_name: str | None = None,
+    is_error: bool | None = None,
+) -> None:
     rate = float(settings.mcp_log_sample_rate)
     if rate <= 0.0:
         return
     if rate < 1.0 and random.random() > rate:
         return
-    mcp_logger.info(json.dumps(event, separators=(",", ":"), ensure_ascii=False))
+    record: dict[str, Any] = {
+        "event": event_name,
+        "ua_family": ua_family,
+        "principal": principal_label,
+        "ip_hash": client_tag,
+        "country": country,
+        "status": status,
+        "latency_ms": latency_ms,
+    }
+    if tool is not None:
+        record["tool"] = tool
+    if client_name is not None:
+        record["client_name"] = client_name
+    if is_error is not None:
+        record["is_error"] = is_error
+    mcp_logger.info("%s", json.dumps(record, separators=(",", ":"), ensure_ascii=False))
 
 
 def _mcp_cors_headers(origin: str | None) -> dict[str, str]:
@@ -344,11 +375,11 @@ def _mcp_cors_headers(origin: str | None) -> dict[str, str]:
 
 
 def _validate_origin(request: Request) -> tuple[str | None, JSONResponse | None]:
-    raw_origin = request.headers.get("origin")
-    if raw_origin is None or not raw_origin.strip():
+    if "origin" not in request.headers:
         return None, None
+    raw_origin = request.headers.get("origin", "")
     normalized = raw_origin.strip().rstrip("/")
-    if normalized not in settings.effective_mcp_allowed_origins:
+    if not normalized or normalized not in settings.effective_mcp_allowed_origins:
         return None, JSONResponse(
             {"detail": "Forbidden"},
             status_code=403,
@@ -361,8 +392,20 @@ def _accepts_json(accept_header: str) -> bool:
     if not accept_header.strip():
         return True
     for part in accept_header.split(","):
-        media = part.split(";", 1)[0].strip().lower()
-        if media in {"application/json", "application/*", "*/*"}:
+        segments = [seg.strip() for seg in part.split(";")]
+        media = segments[0].lower()
+        if media not in {"application/json", "application/*", "*/*"}:
+            continue
+        q_val = 1.0
+        invalid_q = False
+        for param in segments[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    q_val = float(param.split("=", 1)[1].strip())
+                except ValueError:
+                    invalid_q = True
+                break
+        if not invalid_q and math.isfinite(q_val) and q_val > 0.0:
             return True
     return False
 
@@ -446,9 +489,11 @@ def _parse_int_arg(
 ) -> int:
     raw = args.get(name, default)
     if isinstance(raw, bool) or not isinstance(raw, int):
-        raise ValueError(f"Parameter '{name}' must be an integer between {minimum} and {maximum}.")
+        raise _McpInputError(
+            f"Parameter '{name}' must be an integer between {minimum} and {maximum}."
+        )
     if raw < minimum or raw > maximum:
-        raise ValueError(f"Parameter '{name}' must be between {minimum} and {maximum}.")
+        raise _McpInputError(f"Parameter '{name}' must be between {minimum} and {maximum}.")
     return raw
 
 
@@ -457,28 +502,30 @@ def _parse_float_arg(
 ) -> float:
     raw = args.get(name, default)
     if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
-        raise ValueError(f"Parameter '{name}' must be a finite number in [{minimum}, {maximum}].")
+        raise _McpInputError(
+            f"Parameter '{name}' must be a finite number in [{minimum}, {maximum}]."
+        )
     val = float(raw)
     if not math.isfinite(val) or val < minimum or val > maximum:
-        raise ValueError(f"Parameter '{name}' must be between {minimum} and {maximum}.")
+        raise _McpInputError(f"Parameter '{name}' must be between {minimum} and {maximum}.")
     return val
 
 
 def _parse_route_code(raw: Any) -> str:
     if not isinstance(raw, str):
-        raise ValueError("Parameter 'route_code' must be a string.")
+        raise _McpInputError("Parameter 'route_code' must be a string.")
     cleaned = turkish_upper(raw.strip())
     if not cleaned or len(cleaned) > 20 or not _ROUTE_CODE_RE.fullmatch(cleaned):
-        raise ValueError("Parameter 'route_code' is invalid.")
+        raise _McpInputError("Parameter 'route_code' is invalid.")
     return cleaned
 
 
 def _parse_stop_code(raw: Any, param_name: str = "stop_code") -> str:
     if not isinstance(raw, str):
-        raise ValueError(f"Parameter '{param_name}' must be a numeric stop code string.")
+        raise _McpInputError(f"Parameter '{param_name}' must be a numeric stop code string.")
     cleaned = raw.strip()
     if not _STOP_CODE_RE.fullmatch(cleaned):
-        raise ValueError(f"Parameter '{param_name}' must be 4-10 digits.")
+        raise _McpInputError(f"Parameter '{param_name}' must be 4-10 digits.")
     return cleaned
 
 
@@ -493,7 +540,49 @@ def _dump_item(item: Any) -> dict[str, Any]:
 def _reject_unexpected_args(args: dict[str, Any], allowed: frozenset[str]) -> None:
     extra = set(args.keys()) - allowed
     if extra:
-        raise ValueError(f"Unexpected parameter(s): {', '.join(sorted(extra))}.")
+        raise _McpInputError("Unexpected tool parameter(s) provided.")
+
+
+def _normalize_mcp_stop(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "stop_code": str(raw.get("stop_code") or raw.get("dcode") or "").strip(),
+        "stop_name": str(raw.get("stop_name") or raw.get("name") or "").strip(),
+        "district": raw.get("district"),
+        "direction": raw.get("direction"),
+        "latitude": raw.get("latitude"),
+        "longitude": raw.get("longitude"),
+    }
+
+
+def _check_mcp_route_admission(
+    route_code: str,
+    *,
+    principal: external_policy.ExternalPrincipal | None,
+    client_ip: str,
+    country: str,
+) -> str | None:
+    if (
+        principal is not None
+        and principal.allowed_routes
+        and route_code not in principal.allowed_routes
+    ):
+        return "Requested route is not permitted for this API key. Do not retry."
+    if principal is not None:
+        card_key = principal.principal_id
+        card_limit = principal.distinct_routes_5m
+    else:
+        card_key = f"mcp:{client_ip}"
+        card_limit = (
+            settings.mcp_public_distinct_routes_tr
+            if country == "TR"
+            else settings.mcp_public_distinct_routes_foreign
+        )
+    if not deps.check_routes_cardinality(card_key, (route_code,), limit=card_limit):
+        return (
+            "Distinct route query limit reached for this 5-minute window. "
+            "Do not sweep multiple routes in a loop; wait before querying new routes."
+        )
+    return None
 
 
 async def _execute_tool(
@@ -513,34 +602,14 @@ async def _execute_tool(
         query = raw_q.strip()
         if deps.has_stop_search_index():
             matches = await asyncio.to_thread(deps.search_stops_in_memory, query, limit)
-            items = [
-                {
-                    "stop_code": str(s.get("stop_code") or "").strip(),
-                    "stop_name": s.get("stop_name") or "",
-                    "district": s.get("district"),
-                    "direction": s.get("direction"),
-                    "latitude": s.get("latitude"),
-                    "longitude": s.get("longitude"),
-                }
-                for s in matches[:limit]
-            ]
+            items = [_normalize_mcp_stop(_dump_item(s)) for s in matches[:limit]]
         else:
             cached_hits = await asyncio.to_thread(stop_cache.search_stops, query, limit)
             if cached_hits:
-                items = [
-                    {
-                        "stop_code": s.get("stop_code"),
-                        "stop_name": s.get("stop_name"),
-                        "district": s.get("district"),
-                        "direction": s.get("direction"),
-                        "latitude": s.get("latitude"),
-                        "longitude": s.get("longitude"),
-                    }
-                    for s in cached_hits[:limit]
-                ]
+                items = [_normalize_mcp_stop(_dump_item(s)) for s in cached_hits[:limit]]
             else:
                 res = await stops_router.search_stops_data(query)
-                items = [_dump_item(s) for s in res[:limit]]
+                items = [_normalize_mcp_stop(_dump_item(s)) for s in res[:limit]]
         return _tool_ok_result({"count": len(items), "stops": items})
 
     if tool_name == "get_nearby_stops":
@@ -577,29 +646,11 @@ async def _execute_tool(
     if tool_name == "get_route_buses":
         _reject_unexpected_args(arguments, frozenset({"route_code"}))
         route_code = _parse_route_code(arguments.get("route_code"))
-        if (
-            principal is not None
-            and principal.allowed_routes
-            and route_code not in principal.allowed_routes
-        ):
-            return _tool_error_result(
-                f"Route '{route_code}' is not permitted for this API key. Do not retry."
-            )
-        if principal is not None:
-            card_key = principal.principal_id
-            card_limit = principal.distinct_routes_5m
-        else:
-            card_key = f"mcp:{client_ip}"
-            card_limit = (
-                settings.mcp_public_distinct_routes_tr
-                if country == "TR"
-                else settings.mcp_public_distinct_routes_foreign
-            )
-        if not deps.check_route_buses_cardinality(card_key, route_code, limit=card_limit):
-            return _tool_error_result(
-                "Distinct route query limit reached for this 5-minute window. "
-                "Do not sweep multiple routes in a loop; wait before querying new routes."
-            )
+        deny_msg = _check_mcp_route_admission(
+            route_code, principal=principal, client_ip=client_ip, country=country
+        )
+        if deny_msg is not None:
+            return _tool_error_result(deny_msg)
         buses = await routes_router.fetch_route_buses_data(route_code)
         all_items = [_dump_item(b) for b in buses]
         return _tool_ok_result(
@@ -615,14 +666,11 @@ async def _execute_tool(
             arguments, frozenset({"route_code", "day_type", "direction", "limit"})
         )
         route_code = _parse_route_code(arguments.get("route_code"))
-        if (
-            principal is not None
-            and principal.allowed_routes
-            and route_code not in principal.allowed_routes
-        ):
-            return _tool_error_result(
-                f"Route '{route_code}' is not permitted for this API key. Do not retry."
-            )
+        deny_msg = _check_mcp_route_admission(
+            route_code, principal=principal, client_ip=client_ip, country=country
+        )
+        if deny_msg is not None:
+            return _tool_error_result(deny_msg)
         limit = _parse_int_arg(arguments, "limit", default=40, minimum=1, maximum=60)
         day_filter = arguments.get("day_type")
         dir_filter = arguments.get("direction")
@@ -661,14 +709,11 @@ async def _execute_tool(
         limit = _parse_int_arg(arguments, "limit", default=15, minimum=1, maximum=20)
         if route_raw is not None:
             route_code = _parse_route_code(route_raw)
-            if (
-                principal is not None
-                and principal.allowed_routes
-                and route_code not in principal.allowed_routes
-            ):
-                return _tool_error_result(
-                    f"Route '{route_code}' is not permitted for this API key. Do not retry."
-                )
+            deny_msg = _check_mcp_route_admission(
+                route_code, principal=principal, client_ip=client_ip, country=country
+            )
+            if deny_msg is not None:
+                return _tool_error_result(deny_msg)
             anns = await routes_router.fetch_route_announcements_data(route_code)
             items = [_dump_item(a) for a in anns[:limit]]
             return _tool_ok_result(
@@ -722,6 +767,9 @@ async def mcp_options(request: Request) -> Response:
 async def mcp_method_not_allowed(request: Request) -> Response:
     if not settings.enable_mcp:
         return JSONResponse({"detail": "Not Found"}, status_code=404)
+    _, origin_err = _validate_origin(request)
+    if origin_err is not None:
+        return origin_err
     return JSONResponse(
         {"detail": "Method Not Allowed. Use POST /mcp for stateless Streamable HTTP JSON-RPC."},
         status_code=405,
@@ -806,25 +854,16 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
 
     principal_label = principal.principal_id if principal is not None else "public"
 
-    # 4. Inexpensive control/transport admission limit (covers init, list, ping, notifications, bad payloads)
-    control_key = principal.principal_id if principal is not None else client_ip
-    control_limit = (
-        max(int(settings.mcp_control_rpm), principal.rpm)
-        if principal is not None
-        else max(1, int(settings.mcp_control_rpm))
-    )
-    if not external_policy.check_anonymous_rpm("mcp_control", control_key, control_limit):
-        with _stats_lock:
-            _rate_limited_count += 1
-        return _jsonrpc_error(
-            None,
-            -32000,
-            "MCP request rate limit exceeded. Wait 60 seconds and do not retry in a loop.",
-            status_code=429,
-            headers={**base_headers, "Retry-After": "60"},
+    def _charge_control_budget() -> bool:
+        if principal is not None:
+            return external_policy.check_principal_rpm(
+                principal.principal_id, max(int(settings.mcp_control_rpm), principal.rpm)
+            )
+        return external_policy.check_anonymous_rpm(
+            "mcp_control", client_ip, max(1, int(settings.mcp_control_rpm))
         )
 
-    # 5. Bounded body read (16 KiB default) before JSON parsing
+    # 4. Bounded body read (16 KiB default) before JSON parsing
     max_body = max(1024, int(settings.mcp_max_body_bytes))
     raw_cl = request.headers.get("content-length", "").strip()
     if raw_cl:
@@ -860,10 +899,30 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
 
     try:
         payload = json.loads(buf.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        if not _charge_control_budget():
+            with _stats_lock:
+                _rate_limited_count += 1
+            return _jsonrpc_error(
+                None,
+                -32000,
+                "MCP request rate limit exceeded. Wait 60 seconds and do not retry in a loop.",
+                status_code=429,
+                headers={**base_headers, "Retry-After": "60"},
+            )
         return _jsonrpc_error(None, -32700, "Parse error.", status_code=400, headers=base_headers)
 
     if isinstance(payload, list):
+        if not _charge_control_budget():
+            with _stats_lock:
+                _rate_limited_count += 1
+            return _jsonrpc_error(
+                None,
+                -32000,
+                "MCP request rate limit exceeded. Wait 60 seconds and do not retry in a loop.",
+                status_code=429,
+                headers={**base_headers, "Retry-After": "60"},
+            )
         return _jsonrpc_error(
             None,
             -32600,
@@ -877,6 +936,16 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
         or not isinstance(payload.get("method"), str)
         or not payload["method"].strip()
     ):
+        if not _charge_control_budget():
+            with _stats_lock:
+                _rate_limited_count += 1
+            return _jsonrpc_error(
+                None,
+                -32000,
+                "MCP request rate limit exceeded. Wait 60 seconds and do not retry in a loop.",
+                status_code=429,
+                headers={**base_headers, "Retry-After": "60"},
+            )
         return _jsonrpc_error(
             None, -32600, "Invalid Request.", status_code=400, headers=base_headers
         )
@@ -887,12 +956,26 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
 
     # Notifications carry no 'id' key and MUST receive empty HTTP 202 without JSON-RPC body.
     if "id" not in payload:
+        if not _charge_control_budget():
+            with _stats_lock:
+                _rate_limited_count += 1
+            return _jsonrpc_error(
+                None,
+                -32000,
+                "MCP request rate limit exceeded. Wait 60 seconds and do not retry in a loop.",
+                status_code=429,
+                headers={**base_headers, "Retry-After": "60"},
+            )
         return Response(status_code=202, headers=base_headers)
 
     req_id = payload["id"]
-    if req_id is not None and (isinstance(req_id, bool) or not isinstance(req_id, (str, int))):
+    if req_id is None or isinstance(req_id, bool) or not isinstance(req_id, (str, int)):
         return _jsonrpc_error(
-            None, -32600, "Invalid Request id.", status_code=400, headers=base_headers
+            None,
+            -32600,
+            "Invalid Request id: must be string or integer.",
+            status_code=400,
+            headers=base_headers,
         )
 
     raw_params = payload.get("params")
@@ -901,6 +984,18 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
             req_id, -32602, "Invalid params: expected object.", headers=base_headers
         )
     params: dict[str, Any] = raw_params or {}
+
+    if method != "tools/call":
+        if not _charge_control_budget():
+            with _stats_lock:
+                _rate_limited_count += 1
+            return _jsonrpc_error(
+                req_id,
+                -32000,
+                "MCP request rate limit exceeded. Wait 60 seconds and do not retry in a loop.",
+                status_code=429,
+                headers={**base_headers, "Retry-After": "60"},
+            )
 
     if method == "initialize":
         client_info = params.get("clientInfo")
@@ -916,16 +1011,14 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
             else:
                 _init_clients["_other"] += 1
         _emit_mcp_log(
-            {
-                "event": "mcp_initialize",
-                "client_name": client_name,
-                "ua_family": ua_family,
-                "principal": principal_label,
-                "ip_hash": ip_hash,
-                "country": country,
-                "status": 200,
-                "latency_ms": round((time.monotonic() - started) * 1000, 1),
-            }
+            event_name="mcp_initialize",
+            client_name=client_name,
+            ua_family=ua_family,
+            principal_label=principal_label,
+            client_tag=ip_hash,
+            country=country,
+            status=200,
+            latency_ms=round((time.monotonic() - started) * 1000, 1),
         )
         return _jsonrpc_result(
             req_id,
@@ -950,7 +1043,7 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
             return _jsonrpc_error(
                 req_id,
                 -32602,
-                f"Unknown or invalid tool name: {tool_name!r}.",
+                "Unknown or invalid tool name.",
                 headers=base_headers,
             )
         raw_args = params.get("arguments")
@@ -979,17 +1072,15 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
             with _stats_lock:
                 _rate_limited_count += 1
             _emit_mcp_log(
-                {
-                    "event": "mcp_tool_call",
-                    "tool": tool_name,
-                    "ua_family": ua_family,
-                    "principal": principal_label,
-                    "ip_hash": ip_hash,
-                    "country": country,
-                    "status": 429,
-                    "is_error": True,
-                    "latency_ms": round((time.monotonic() - started) * 1000, 1),
-                }
+                event_name="mcp_tool_call",
+                tool=tool_name,
+                ua_family=ua_family,
+                principal_label=principal_label,
+                client_tag=ip_hash,
+                country=country,
+                status=429,
+                is_error=True,
+                latency_ms=round((time.monotonic() - started) * 1000, 1),
             )
             return _jsonrpc_error(
                 req_id,
@@ -1016,23 +1107,19 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
                 client_ip=client_ip,
                 country=country,
             )
-        except ValueError as exc:
-            tool_result = _tool_error_result(str(exc))
+        except _McpInputError as exc:
+            tool_result = _tool_error_result(exc.args[0] if exc.args else "Invalid tool parameter.")
         except ExternalNtcApiBudgetError:
             tool_result = _tool_error_result(
                 "External live-data upstream budget is temporarily exhausted to protect PWA "
                 "reliability. Stop and retry after 60 seconds instead of looping."
             )
-        except HTTPException as exc:
+        except (HTTPException, NtcApiError):
             tool_result = _tool_error_result(
-                f"Transit upstream data is temporarily unavailable ({exc.detail}). Try again later."
+                "Transit upstream data is temporarily unavailable. Try again later."
             )
-        except NtcApiError as exc:
-            tool_result = _tool_error_result(
-                f"Transit upstream data is temporarily unavailable ({exc}). Try again later."
-            )
-        except Exception:
-            mcp_logger.exception("Unhandled error during MCP tool '%s'", tool_name)
+        except Exception as exc:
+            mcp_logger.warning("MCP tool '%s' failed: %s", tool_name, type(exc).__name__)
             tool_result = _tool_error_result("Internal error while querying transit data.")
         finally:
             request_surface.reset(surface_token)
@@ -1042,18 +1129,16 @@ async def mcp_post(request: Request) -> Response:  # noqa: C901, PLR0911, PLR091
             with _stats_lock:
                 _error_count += 1
         _emit_mcp_log(
-            {
-                "event": "mcp_tool_call",
-                "tool": tool_name,
-                "ua_family": ua_family,
-                "principal": principal_label,
-                "ip_hash": ip_hash,
-                "country": country,
-                "status": 200,
-                "is_error": is_err,
-                "latency_ms": round((time.monotonic() - started) * 1000, 1),
-            }
+            event_name="mcp_tool_call",
+            tool=tool_name,
+            ua_family=ua_family,
+            principal_label=principal_label,
+            client_tag=ip_hash,
+            country=country,
+            status=200,
+            is_error=is_err,
+            latency_ms=round((time.monotonic() - started) * 1000, 1),
         )
         return _jsonrpc_result(req_id, tool_result, headers=base_headers)
 
-    return _jsonrpc_error(req_id, -32601, f"Method not found: '{method}'.", headers=base_headers)
+    return _jsonrpc_error(req_id, -32601, "Method not found.", headers=base_headers)
