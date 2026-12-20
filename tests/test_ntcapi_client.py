@@ -386,9 +386,36 @@ class TestGetRouteBusesYbs:
             result = await get_route_buses_ybs(42, "500T", session)
         assert len(result) == 2
         assert result[0].kapino == "A-001"
+        assert result[0].route_code == "500T"
+        assert result[0].route_variant == "500T_G_D0"
         assert result[0].direction_letter == "G"
         assert result[0].stop_sequence == 5
         assert result[1].stop_sequence is None
+
+    async def test_preserves_ring_and_short_turn_on_same_line(
+        self, session: aiohttp.ClientSession
+    ) -> None:
+        raw = [
+            {
+                "K_ARAC_KAPINUMARASI": f"A-{idx}",
+                "ENLEM": "41.0",
+                "BOYLAM": "29.0",
+                "K_GUZERGAH_GUZERGAHKODU": variant,
+            }
+            for idx, variant in enumerate(("UK_G_D0", " UK_G_D7104 ", None))
+        ]
+        with aioresponses() as m:
+            _mock_token(m)
+            m.post(_SERVICE_URL, payload=raw)
+            buses = await get_route_buses_ybs(42, "UK", session)
+        assert [bus.route_code for bus in buses] == ["UK", "UK", "UK"]
+        assert [bus.direction_letter for bus in buses] == ["G", "G", None]
+        assert [bus.model_dump().get("route_variant") for bus in buses] == [
+            "UK_G_D0",
+            "UK_G_D7104",
+            None,
+        ]
+        assert "route_variant" not in buses[2].model_dump()
 
     async def test_skips_items_without_lat_lon(self, session: aiohttp.ClientSession) -> None:
         raw = [

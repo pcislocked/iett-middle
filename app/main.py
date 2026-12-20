@@ -23,7 +23,18 @@ from slowapi.middleware import SlowAPIMiddleware
 
 from app.config import settings
 from app.deps import cancel_fleet_refresh_task, close_session, limiter, set_session
-from app.routers import announcements, arac, fleet, garages, mcp, routes, stops, traffic
+from app.routers import (
+    announcements,
+    arac,
+    fleet,
+    garages,
+    home,
+    mcp,
+    metrobus,
+    routes,
+    stops,
+    traffic,
+)
 
 logger = logging.getLogger(__name__)
 _outgoing = logging.getLogger("iett.outgoing")
@@ -601,6 +612,8 @@ app.include_router(arac.router, prefix="/v1/arac", tags=["arac"])
 app.include_router(garages.router, prefix="/v1/garages", tags=["garages"])
 app.include_router(traffic.router, prefix="/v1/traffic", tags=["traffic"])
 app.include_router(announcements.router, prefix="/v1/announcements", tags=["announcements"])
+app.include_router(home.router, prefix="/v1/home", tags=["home"])
+app.include_router(metrobus.router, prefix="/v1/metrobus", tags=["metrobus"])
 app.include_router(mcp.router, tags=["mcp"])
 
 

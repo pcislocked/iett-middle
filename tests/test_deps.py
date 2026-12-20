@@ -21,15 +21,19 @@ def _bus(
     lon: float,
     route_code: str | None = "500T",
     nearest: str = "301341",
+    route_variant: str | None = None,
+    direction_letter: str | None = None,
 ) -> BusPosition:
     return BusPosition(
         kapino=kapino,
         plate="34 HO 1000",
         route_code=route_code,
+        route_variant=route_variant,
         latitude=lat,
         longitude=lon,
         nearest_stop=nearest,
         direction="D",
+        direction_letter=direction_letter,
         last_seen="00:00:00",
     )
 
@@ -81,6 +85,51 @@ class TestFleetStore:
         snapshot = deps.get_fleet_snapshot()
         assert len(snapshot) == 1
         assert abs(snapshot[0]["latitude"] - 41.1) < 0.001
+
+    def test_partial_update_preserves_route_variant(self) -> None:
+        deps.update_fleet([_bus("A-001", 41.0, 29.0, route_variant="UK_G_D0")])
+        deps.update_fleet([_bus("A-001", 41.1, 29.1, route_variant=None)], is_full_snapshot=False)
+        snapshot = deps.get_fleet_snapshot()
+        assert snapshot[0]["route_variant"] == "UK_G_D0"
+
+    def test_partial_update_clears_variant_when_route_changes(self) -> None:
+        deps.update_fleet(
+            [
+                _bus(
+                    "A-001",
+                    41.0,
+                    29.0,
+                    route_code="UK",
+                    route_variant="UK_G_D0",
+                    direction_letter="G",
+                )
+            ]
+        )
+        deps.update_fleet(
+            [_bus("A-001", 41.1, 29.1, route_code="14M", direction_letter="G")],
+            is_full_snapshot=False,
+        )
+        snapshot = deps.get_fleet_snapshot()
+        assert snapshot[0].get("route_variant") is None
+
+    def test_partial_update_clears_variant_when_direction_changes(self) -> None:
+        deps.update_fleet(
+            [
+                _bus(
+                    "A-001",
+                    41.0,
+                    29.0,
+                    route_code="UK",
+                    route_variant="UK_G_D0",
+                    direction_letter="D",
+                )
+            ]
+        )
+        opposite = _bus("A-001", 41.1, 29.1, route_code="UK", direction_letter="G")
+        opposite.direction = "G"
+        deps.update_fleet([opposite], is_full_snapshot=False)
+        snapshot = deps.get_fleet_snapshot()
+        assert snapshot[0].get("route_variant") is None
 
     def test_trail_grows_on_movement(self) -> None:
         deps.update_fleet([_bus("A-001", 41.0, 29.0)])

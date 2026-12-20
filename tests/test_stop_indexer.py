@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -23,6 +24,38 @@ def _stop(code: str = "301341") -> NearbyStop:
 
 class TestIndexStopsForever:
     """Tests for the index_stops_forever background coroutine."""
+
+    @pytest.mark.asyncio
+    async def test_cancellation_waits_for_sqlite_preload(self) -> None:
+        """Lifespan closes SQLite as soon as the cancelled indexer exits."""
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def blocked_read():
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(timeout=5):
+                raise TimeoutError("preload was not released")
+            finished.set()
+            return []
+
+        with (
+            patch("app.services.stop_cache.get_all_stops", side_effect=blocked_read),
+            patch("app.services.iett_client.IettClient") as client,
+        ):
+            indexer = asyncio.create_task(_run())
+            try:
+                await asyncio.wait_for(started.wait(), timeout=3)
+                indexer.cancel()
+                await asyncio.sleep(0)  # Deliver cancellation while the worker is still blocked.
+                assert not indexer.done()
+            finally:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(indexer, timeout=3)
+            assert finished.is_set()
+            client.assert_not_called()
 
     def test_successful_run_updates_index(self) -> None:
         """Normal path: get_all_stops succeeds → update_stop_index called once, then CancelledError exits."""

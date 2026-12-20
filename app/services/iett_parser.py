@@ -110,6 +110,7 @@ def parse_route_fleet_xml(xml_text: str) -> list[BusPosition]:
                     longitude=float(r.get("boylam", 0)),
                     last_seen=r.get("son_konum_zamani", ""),
                     route_code=r.get("hatkodu"),
+                    route_variant=guzergah.strip() or None,
                     route_name=r.get("hatad"),
                     direction=r.get("yon"),
                     direction_letter=direction_letter,

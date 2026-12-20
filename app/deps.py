@@ -460,6 +460,24 @@ def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> Non
         if prev is not None:
             if not dumped.get("plate") and prev.get("plate"):
                 dumped["plate"] = prev["plate"]
+            current_route = (dumped.get("route_code") or "").strip().upper()
+            previous_route = (prev.get("route_code") or "").strip().upper()
+            current_direction = (dumped.get("direction_letter") or "").strip().upper()
+            previous_direction = (prev.get("direction_letter") or "").strip().upper()
+            same_trip_identity = bool(
+                current_route and previous_route and current_route == previous_route
+            )
+            if same_trip_identity and current_direction and previous_direction:
+                same_trip_identity = current_direction == previous_direction
+            if (
+                dumped.get("route_variant") is None
+                and prev.get("route_variant") is not None
+                and same_trip_identity
+            ):
+                # Some SOAP/YBS partial payloads omit guzergahkodu. Preserve the
+                # last variant only while the vehicle remains on the same route
+                # and direction, so a reassignment cannot carry stale trip data.
+                dumped["route_variant"] = prev["route_variant"]
             if not is_full_snapshot:
                 for field in (
                     "speed",
@@ -755,15 +773,27 @@ def has_stop_search_index() -> bool:
     return _full_stop_catalog_loaded and len(_stop_by_code) > 0
 
 
+_STOP_HUB_KEYWORDS: tuple[str, ...] = (
+    "peron",
+    "rihtim",
+    "iskele",
+    "metro",
+    "marmaray",
+    "meydan",
+    "merkez",
+)
+
+
 def search_stops_in_memory(query: str, limit: int = 30) -> list[dict[str, Any]]:
-    """Search the in-memory stop catalogue with Turkish/space/hyphen normalization."""
+    """Search the in-memory stop catalogue with Turkish/district/hub relevance ranking."""
     by_code = _stop_by_code
     search_entries = _stop_search_entries
     q_compact = compact_key(query)
     if not q_compact or not by_code:
         return []
     q_tokens = tokenize(query)
-    scored: list[tuple[tuple[int, int, str, str], dict[str, Any]]] = []
+    raw_matches: list[tuple[tuple[int, int, str, str], bool, bool, dict[str, Any]]] = []
+    any_district_match = False
     for code, entry in list(by_code.items()):
         indexed = search_entries.get(code)
         if indexed is None:
@@ -779,8 +809,49 @@ def search_stops_in_memory(query: str, limit: int = 30) -> list[dict[str, Any]]:
             q_compact=q_compact,
             q_tokens=q_tokens,
         )
-        if rank is not None:
-            scored.append((rank, entry))
+        if rank is None:
+            continue
+        c_dist = compact_key(str(entry.get("district") or ""))
+        district_match = bool(
+            c_dist
+            and (
+                c_dist == q_compact
+                or c_dist.startswith(q_compact)
+                or any(tok == c_dist for tok in q_tokens)
+            )
+        )
+        if district_match:
+            any_district_match = True
+        is_hub = any(kw in c_name for kw in _STOP_HUB_KEYWORDS)
+        raw_matches.append((rank, district_match, is_hub, entry))
+
+    scored: list[tuple[tuple[int, int, int, int, str, str], dict[str, Any]]] = []
+    for rank, district_match, is_hub, entry in raw_matches:
+        tier, length, primary, secondary = rank
+        if tier in (0, 1):
+            # Exact / prefix stop-code matches always stay strictly first.
+            eff_tier = tier
+            dist_priority = 0
+            hub_priority = 0
+        elif any_district_match:
+            # When query matches an Istanbul district (e.g. "Kadıköy", "Beşiktaş"),
+            # prioritize central stops in that district over rural stops sharing the name.
+            if district_match and tier in (2, 3):
+                eff_tier = 2
+                dist_priority = 0
+            elif district_match:
+                eff_tier = tier
+                dist_priority = 0
+            else:
+                eff_tier = max(tier, 3)
+                dist_priority = 1
+            hub_priority = 0 if (tier == 2 or is_hub) else 1
+        else:
+            eff_tier = tier
+            dist_priority = 0
+            hub_priority = 0 if (tier == 2 or is_hub) else 1
+        scored.append(((eff_tier, dist_priority, hub_priority, length, primary, secondary), entry))
+
     scored.sort(key=lambda pair: pair[0])
     return [entry for _, entry in scored[:limit]]
 

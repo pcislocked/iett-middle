@@ -390,7 +390,7 @@ async def get_route_buses(
 
     Returns a list of buses on the route, including their coordinates, door numbers, and next stops.
 
-    - Primary source: NTCAPI `point-passing` (includes stop sequence).
+    - Primary source: NTCAPI `point-passing` (stop sequence and route_variant when available).
     - Secondary source: IETT SOAP `GetHatOtoKonum_json`.
     - Fallback: Filters the global in-memory fleet store.
     """
