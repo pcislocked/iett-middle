@@ -10,7 +10,7 @@ import re
 import time
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Path, Query, Request
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from app.config import settings
 from app.deps import (
@@ -652,7 +652,10 @@ async def get_stop_detail(
     return StopDetail.model_validate(detail_data)
 
 
-async def fetch_stop_announcements_data(dcode: str) -> list[Announcement]:
+async def fetch_stop_announcements_data(
+    dcode: str,
+    response: Response | None = None,
+) -> list[Announcement]:
     """Fetch merged route disruptions and stop-level traffic notices for *dcode*."""
     dcode = dcode.strip()
     key = f"stops:announcements:{dcode}"
@@ -664,41 +667,56 @@ async def fetch_stop_announcements_data(dcode: str) -> list[Announcement]:
         session = get_session()
         mobiett_client = MobiettClient(session)
 
-        async def _fetch_global_anns() -> list[dict[str, Any]]:
+        async def _fetch_global_anns() -> tuple[bool, list[dict[str, Any]]]:
+            routes_ok = True
             try:
                 route_codes = await asyncio.wait_for(get_routes_at_stop(dcode), timeout=2.5)
             except HTTPException as exc:
                 logger.warning(f"Failed to fetch routes for stop {dcode}: {exc.detail}")
                 route_codes = []
+                routes_ok = False
             except Exception as exc:
                 logger.warning(f"Unexpected error fetching routes for stop {dcode}: {exc}")
                 route_codes = []
+                routes_ok = False
 
             try:
-                return await asyncio.wait_for(
+                filtered = await asyncio.wait_for(
                     fetch_filtered_announcements(set(route_codes)), timeout=2.5
                 )
+                return routes_ok, filtered if isinstance(filtered, list) else []
             except Exception as e:
                 logger.warning(f"Global announcements failed for stop {dcode}: {e}")
-                return []
+                return False, []
 
-        try:
-            global_anns, stop_anns = await asyncio.gather(
-                _fetch_global_anns(),
-                mobiett_client.get_stop_announcements(dcode),
-                return_exceptions=True,
-            )
+        global_result, stop_result = await asyncio.gather(
+            _fetch_global_anns(),
+            mobiett_client.get_stop_announcements(dcode),
+            return_exceptions=True,
+        )
 
-            if isinstance(stop_anns, ExternalNtcApiBudgetError):
-                raise stop_anns
-            global_list: list[dict[str, Any]] = global_anns if isinstance(global_anns, list) else []
-            stop_list: list[Any] = stop_anns if isinstance(stop_anns, list) else []
+        for res in (global_result, stop_result):
+            if isinstance(res, BaseException) and not isinstance(res, Exception):
+                raise res
 
-        except ExternalNtcApiBudgetError:
-            raise
-        except Exception as e:
-            logger.error(f"Error fetching combined announcements for stop {dcode}: {e}")
-            global_list, stop_list = [], []
+        if isinstance(stop_result, ExternalNtcApiBudgetError):
+            raise stop_result
+
+        if isinstance(global_result, tuple):
+            global_ok, global_list = global_result
+        else:
+            logger.warning(f"Global announcements task failed for stop {dcode}: {global_result}")
+            global_ok, global_list = False, []
+
+        if isinstance(stop_result, Exception):
+            logger.warning(f"Mobiett stop announcements failed for stop {dcode}: {stop_result}")
+            stop_ok, stop_list = False, []
+        else:
+            stop_ok = True
+            stop_list = stop_result if isinstance(stop_result, list) else []
+
+        if not global_ok and not stop_ok:
+            raise HTTPException(502, detail="Durak duyuruları alınamadı.")
 
         combined: list[dict[str, Any]] = []
         seen = set()
@@ -733,11 +751,20 @@ async def fetch_stop_announcements_data(dcode: str) -> list[Announcement]:
                 )
                 seen.add(key_tuple)
 
+        if not global_ok or not stop_ok:
+            raise SkipCache({"_degraded": True, "items": combined})
+
         return combined
 
-    announcements_data = await cache_get_or_fetch(
+    announcements_result: Any = await cache_get_or_fetch(
         key, 300, _fetch, stale_ttl=settings.cache_stale_ttl, jitter=True
     )
+    if isinstance(announcements_result, dict) and announcements_result.get("_degraded"):
+        if response is not None:
+            response.headers["X-IETT-Announcements-Degraded"] = "true"
+        announcements_data = announcements_result["items"]
+    else:
+        announcements_data = announcements_result
     return [Announcement.model_validate(a) for a in announcements_data]
 
 
@@ -745,6 +772,7 @@ async def fetch_stop_announcements_data(dcode: str) -> list[Announcement]:
 @limiter.limit("600/minute")
 async def get_stop_announcements(
     request: Request,
+    response: Response,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
 ) -> list[Announcement]:
     """Live traffic and route announcements for a specific stop.
@@ -755,7 +783,7 @@ async def get_stop_announcements(
       1) **Route Disruptions:** Global route disruptions for **all routes** passing through this stop.
       2) **Stop Traffic:** Stop-specific real-time traffic/congestion notices (e.g., "TRAFİK YOĞUNLUĞU").
     """
-    return await fetch_stop_announcements_data(dcode)
+    return await fetch_stop_announcements_data(dcode, response=response)
 
 
 def _has_stop_info_fields(info: dict[str, Any] | None) -> bool:

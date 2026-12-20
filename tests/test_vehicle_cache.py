@@ -136,6 +136,12 @@ class TestVehicleCache:
             res = vehicle_cache.get_vehicle("BUS-500")
             assert res is not None
             assert res["plate"] == "34 BUS 500"
+
+            info = vehicle_cache.get_cache_info()
+            assert info["is_memory"] is False
+            assert info["fallback_reason"] is None
+            assert info["record_count"] == 1001
+            assert info["active_path"] == str(db_file)
         finally:
             vehicle_cache.close_connection()
             settings.vehicle_cache_path = orig_path

@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from email.utils import parsedate_to_datetime
 
 import aiohttp
 
@@ -30,6 +31,32 @@ from app.utils.http import read_bounded_text
 from app.utils.lock import LazyLock
 
 logger = logging.getLogger(__name__)
+
+
+class _UpstreamThrottled(aiohttp.ClientError):
+    """The SOAP gateway explicitly asked us to slow down."""
+
+
+_MIN_THROTTLE_SECONDS = 1.0
+_MAX_THROTTLE_SECONDS = 300.0
+
+
+def _retry_delay(header: str | None) -> float:
+    """Parse Retry-After delay seconds or HTTP date, clamped to [1s, 300s], defaulting to 60s."""
+    if isinstance(header, str):
+        cleaned = header.strip()
+        if cleaned:
+            try:
+                if cleaned.isascii() and cleaned.isdecimal():
+                    raw_delay = float(int(cleaned))
+                    return min(_MAX_THROTTLE_SECONDS, max(_MIN_THROTTLE_SECONDS, raw_delay))
+                retry_at = parsedate_to_datetime(cleaned)
+                if retry_at.tzinfo is not None:
+                    raw_delay = retry_at.timestamp() - time.time()
+                    return min(_MAX_THROTTLE_SECONDS, max(_MIN_THROTTLE_SECONDS, raw_delay))
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+    return 60.0
 
 
 class ProxyEndpoint:
@@ -113,6 +140,7 @@ class SoapRouteManager:
     def __init__(self) -> None:
         self._direct_healthy: bool = True
         self._last_direct_failure: float = 0.0
+        self._throttled_until = 0.0
         self._endpoints: dict[str, ProxyEndpoint] = {}
         self._lock = LazyLock()
 
@@ -210,6 +238,35 @@ class SoapRouteManager:
             best_ep.history.append(scheduled_at)
             return best_ep, best_wait
 
+    def _check_throttle(self) -> None:
+        if time.monotonic() < self._throttled_until:
+            raise _UpstreamThrottled("SOAP upstream rate limit in effect")
+
+    async def _read_response(self, resp: aiohttp.ClientResponse) -> str:
+        throttled = resp.status == 429
+        # Layer7 can signal throttling as HTTP 500. Match both markers so
+        # unrelated SOAP faults retain their normal HTTP error handling.
+        if resp.status == 500:
+            try:
+                body = (await read_bounded_text(resp, max_bytes=64 * 1024)).lower()
+            except (aiohttp.ClientError, TimeoutError, ValueError, LookupError):
+                body = ""
+            policy_fault = (
+                "policy falsified" in str(resp.reason).lower() or "policy falsified" in body
+            )
+            throttled = policy_fault and "rate limit exceeded" in body
+        if throttled:
+            delay = _retry_delay(resp.headers.get("Retry-After"))
+            self._throttled_until = max(self._throttled_until, time.monotonic() + delay)
+            logger.warning(
+                "SOAP upstream throttled (HTTP %s); pausing shared SOAP calls for %.1fs.",
+                resp.status,
+                delay,
+            )
+            raise _UpstreamThrottled("SOAP upstream rate limit exceeded")
+        resp.raise_for_status()
+        return await read_bounded_text(resp)
+
     async def post(
         self,
         session: aiohttp.ClientSession,
@@ -219,6 +276,7 @@ class SoapRouteManager:
         timeout: aiohttp.ClientTimeout,
     ) -> str:
         """Execute SOAP POST request with direct-first priority and resilient multi-proxy fallback."""
+        self._check_throttle()
         proxy_urls = settings.effective_soap_proxy_urls
 
         # Mode 1: No proxies configured — pure direct call
@@ -230,8 +288,7 @@ class SoapRouteManager:
             async with session.post(
                 url, data=data, headers=direct_headers, timeout=timeout
             ) as resp:
-                resp.raise_for_status()
-                return await read_bounded_text(resp)
+                return await self._read_response(resp)
 
         # Mode 2: Direct connection attempt (preferred if healthy or due for periodic probe)
         direct_exc: Exception | None = None
@@ -263,12 +320,13 @@ class SoapRouteManager:
                     headers=direct_headers,
                     timeout=direct_timeout,
                 ) as resp:
-                    resp.raise_for_status()
-                    text = await read_bounded_text(resp)
+                    text = await self._read_response(resp)
                     if is_probe:
                         logger.info("SOAP direct connection restored! Resuming direct routing.")
                         self._direct_healthy = True
                     return text
+            except _UpstreamThrottled:
+                raise
             except Exception as exc:
                 self._direct_healthy = False
                 self._last_direct_failure = time.monotonic()
@@ -301,6 +359,7 @@ class SoapRouteManager:
                 logger.debug("Spacing requests for proxy %s by %.2fs", ep.url, wait_sec)
                 await asyncio.sleep(wait_sec)
 
+            self._check_throttle()
             proxy_headers = dict(headers)
             proxy_headers["User-Agent"] = settings.user_agent(via_proxy=True)
             for k, v in settings.contact_headers().items():
@@ -314,10 +373,11 @@ class SoapRouteManager:
                     timeout=proxy_timeout,
                     proxy=ep.url,
                 ) as resp:
-                    resp.raise_for_status()
-                    text = await read_bounded_text(resp)
+                    text = await self._read_response(resp)
                     ep.mark_success()
                     return text
+            except _UpstreamThrottled:
+                raise
             except aiohttp.ClientHttpProxyError as proxy_exc:
                 cooldown = ep.mark_failure()
                 excluded_urls.add(ep.url)
@@ -329,8 +389,7 @@ class SoapRouteManager:
                     cooldown,
                 )
             except aiohttp.ClientResponseError as resp_exc:
-                # Tunnel succeeded and upstream responded over TLS; only rotate on per-IP 403/429 blocks.
-                if resp_exc.status in (403, 429):
+                if resp_exc.status == 403:
                     cooldown = ep.mark_failure()
                     excluded_urls.add(ep.url)
                     last_proxy_exc = resp_exc

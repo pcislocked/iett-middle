@@ -251,7 +251,7 @@ async def test_traffic_client_wraps_timeout_and_bad_index_payload() -> None:
 
     resp = MagicMock()
     resp.raise_for_status = MagicMock()
-    resp.json = AsyncMock(return_value="not-a-number")
+    resp.text = AsyncMock(return_value='"not-a-number"')
     cm = MagicMock()
     cm.__aenter__ = AsyncMock(return_value=resp)
     cm.__aexit__ = AsyncMock(return_value=False)

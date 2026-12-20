@@ -145,6 +145,28 @@ def client() -> TestClient:
 
 
 class TestFleetRoot:
+    def test_partial_then_full_snapshot_headers(self, client: TestClient) -> None:
+        from app.deps import update_fleet
+
+        bus = BusPosition(**_bus())
+        with patch("app.routers.fleet.ensure_fleet_fresh", AsyncMock()):
+            update_fleet([bus], is_full_snapshot=False)
+            partial = client.get("/v1/fleet")
+            assert partial.status_code == 200
+            assert partial.headers["X-IETT-Fleet-Snapshot"] == "partial"
+            assert "X-IETT-Updated-At" not in partial.headers
+            assert client.get("/v1/fleet/meta").json()["updated_at"] is None
+
+            update_fleet([bus])
+            timestamp = client.get("/v1/fleet/meta").json()["updated_at"]
+            update_fleet([BusPosition(**_bus("B-002"))], is_full_snapshot=False)
+            full = client.get("/v1/fleet", headers={"Origin": "https://example.org"})
+            assert full.status_code == 200
+            assert len(full.json()) == 2
+            assert full.headers["X-IETT-Fleet-Snapshot"] == "full"
+            assert full.headers["X-IETT-Updated-At"] == timestamp
+            assert "X-IETT-Fleet-Snapshot" in full.headers["access-control-expose-headers"]
+
     def test_503_when_empty(self, client: TestClient) -> None:
         with patch("app.routers.fleet.get_fleet_snapshot", return_value=[]):
             resp = client.get("/v1/fleet")
@@ -701,6 +723,88 @@ class TestRoutesAnnouncements:
             resp = client.get("/v1/routes/500T/announcements")
         assert resp.status_code == 200
 
+    def test_502_when_all_route_announcement_sources_fail(self, client: TestClient) -> None:
+        from app.services.cache import _store
+
+        _store.pop("routes:announcements:500T", None)
+        _store.pop("routes:announcements:global", None)
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch(
+                "app.routers.routes.fetch_filtered_announcements",
+                AsyncMock(side_effect=RuntimeError("soap down")),
+            ),
+            patch(
+                "app.routers.routes.get_route_stops",
+                AsyncMock(side_effect=RuntimeError("stops down")),
+            ),
+        ):
+            resp = client.get("/v1/routes/500T/announcements")
+        assert resp.status_code == 502
+        assert "routes:announcements:500T" not in _store
+
+    def test_route_announcements_partial_stop_success_returns_degraded_200(
+        self, client: TestClient
+    ) -> None:
+        from app.services.cache import _store
+
+        _store.pop("routes:announcements:500T", None)
+        stops_payload = [
+            {"direction": "G", "stop_code": "1000"},
+            {"direction": "G", "stop_code": "1001"},
+            {"direction": "G", "stop_code": "1002"},
+        ]
+
+        async def mock_stop_anns(self_obj: object, dcode: str):
+            if dcode == "1001":
+                return [
+                    {"HAT": "500T", "BILGI": "Stop traffic notice", "GUNCELLEME_SAATI": "10:00"}
+                ]
+            raise RuntimeError("single stop timeout")
+
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch(
+                "app.routers.routes.fetch_filtered_announcements",
+                AsyncMock(side_effect=RuntimeError("soap down")),
+            ),
+            patch(
+                "app.routers.routes.get_route_stops",
+                AsyncMock(return_value=stops_payload),
+            ),
+            patch(
+                "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+                new=mock_stop_anns,
+            ),
+        ):
+            resp = client.get("/v1/routes/500T/announcements")
+
+        assert resp.status_code == 200
+        assert resp.headers.get("X-IETT-Announcements-Degraded") == "true"
+        assert [a["message"] for a in resp.json()] == ["Stop traffic notice"]
+        assert "routes:announcements:500T" not in _store
+
+    def test_route_announcements_returns_502_when_global_fails_and_no_stops_checked(
+        self, client: TestClient
+    ) -> None:
+        from app.services.cache import _store
+
+        _store.pop("routes:announcements:500T", None)
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch(
+                "app.routers.routes.fetch_filtered_announcements",
+                AsyncMock(side_effect=RuntimeError("soap down")),
+            ),
+            patch(
+                "app.routers.routes.get_route_stops",
+                AsyncMock(return_value=[]),
+            ),
+        ):
+            resp = client.get("/v1/routes/500T/announcements")
+        assert resp.status_code == 502
+        assert "routes:announcements:500T" not in _store
+
 
 class TestRoutesBatchAnnouncements:
     def test_200_with_multiple_routes(self, client: TestClient) -> None:
@@ -764,7 +868,10 @@ class TestRoutesBatchAnnouncements:
         assert resp.status_code == 200
         assert resp.json() == []
 
-    def test_negative_caching_on_iett_error(self, client: TestClient) -> None:
+    def test_502_and_no_empty_cache_on_iett_error(self, client: TestClient) -> None:
+        from app.services.cache import _store
+
+        _store.pop("routes:announcements:global", None)
         mock_client = MagicMock()
         mock_client.get_announcements = AsyncMock(side_effect=IettApiError("API Error"))
 
@@ -781,15 +888,9 @@ class TestRoutesBatchAnnouncements:
         ):
             resp = client.get("/v1/routes/announcements/batch?routes=500T")
 
-        assert resp.status_code == 200
-        assert resp.json() == []
-
-        # Verify negative cache was set with 300s TTL
-        mock_cache_set.assert_called_once()
-        args = mock_cache_set.call_args
-        assert args[0][0] == "routes:announcements:global"
-        assert args[0][1] == []
-        assert args[0][2] == 300
+        assert resp.status_code == 502
+        mock_cache_set.assert_not_called()
+        assert "routes:announcements:global" not in _store
 
 
 # ===========================  /v1/garages  ==================================
@@ -2041,9 +2142,11 @@ class TestStopAnnouncements:
 
         r = client.get("/v1/stops/260211/announcements")
         assert r.status_code == 200
+        assert r.headers.get("X-IETT-Announcements-Degraded") == "true"
         data = r.json()
         assert len(data) == 1
         assert data[0]["message"] == "Global Only"
+        assert "stops:announcements:260211" not in _store
 
     def test_stop_announcements_routes_fallback(
         self, client: TestClient, monkeypatch: pytest.MonkeyPatch
@@ -2207,10 +2310,81 @@ class TestStopAnnouncements:
 
         r = client.get("/v1/stops/260211/announcements")
         assert r.status_code == 200
+        assert r.headers.get("X-IETT-Announcements-Degraded") == "true"
         data = r.json()
         assert len(data) == 2
         assert "Global Only" in [d["message"] for d in data]
         assert "Local Only" in [d["message"] for d in data]
+
+    def test_stop_announcements_returns_502_when_all_sources_fail(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def mock_get_routes(*args, **kwargs):
+            raise RuntimeError("routes down")
+
+        async def mock_fetch_filtered(*args, **kwargs):
+            raise RuntimeError("soap down")
+
+        async def mock_get_stop_anns(*args, **kwargs):
+            raise RuntimeError("mobiett down")
+
+        monkeypatch.setattr("app.routers.stops.get_routes_at_stop", mock_get_routes)
+        monkeypatch.setattr("app.routers.routes.fetch_filtered_announcements", mock_fetch_filtered)
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+            mock_get_stop_anns,
+        )
+        monkeypatch.setattr("app.routers.stops.get_session", lambda: None)
+
+        from app.services.cache import _store
+
+        _store.clear()
+
+        r = client.get("/v1/stops/260211/announcements")
+        assert r.status_code == 502
+        assert "stops:announcements:260211" not in _store
+
+    @pytest.mark.asyncio()
+    async def test_stop_announcements_propagates_cancelled_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import asyncio
+
+        from app.routers.stops import fetch_stop_announcements_data
+        from app.services.cache import _store
+
+        async def mock_get_routes(*args, **kwargs):
+            return ["135T"]
+
+        async def mock_fetch_filtered(*args, **kwargs):
+            return []
+
+        async def mock_cancelled(*args, **kwargs):
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr("app.routers.stops.get_routes_at_stop", mock_get_routes)
+        monkeypatch.setattr("app.routers.routes.fetch_filtered_announcements", mock_fetch_filtered)
+        monkeypatch.setattr(
+            "app.services.mobiett_client.MobiettClient.get_stop_announcements",
+            mock_cancelled,
+        )
+        monkeypatch.setattr("app.routers.stops.get_session", lambda: None)
+        _store.clear()
+
+        with pytest.raises(asyncio.CancelledError):
+            await fetch_stop_announcements_data("260211")
+
+    def test_health_exposes_persistent_caches_diagnostics(self, client: TestClient) -> None:
+        r = client.get("/health")
+        assert r.status_code == 200
+        body = r.json()
+        assert "persistent_caches" in body
+        for key in ("vehicles", "stops"):
+            info = body["persistent_caches"][key]
+            assert "configured_path" in info
+            assert "active_path" in info
+            assert isinstance(info["is_memory"], bool)
+            assert isinstance(info["record_count"], int)
 
 
 class TestAracAutoDetailAndSuggest:
@@ -2231,6 +2405,7 @@ class TestAracAutoDetailAndSuggest:
         data = resp.json()
         assert len(data) == 2
         assert data[0]["doorNumber"] == "C-1234"
+        assert data[0]["source"] == "arac"
 
     def test_suggest_vehicles_fallback_to_cache(self, client: TestClient) -> None:
         from app.services.arac_client import AracApiError
@@ -2249,6 +2424,7 @@ class TestAracAutoDetailAndSuggest:
         data = resp.json()
         assert len(data) == 1
         assert data[0]["doorNumber"] == "A-100"
+        assert data[0]["source"] == "cache"
 
     def test_auto_detail_success(self, client: TestClient) -> None:
         from app.services.cache import _store

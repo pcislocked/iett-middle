@@ -8,7 +8,7 @@ services:
     environment:
       - IETT_SOAP_BASE=https://api.ibb.gov.tr/iett
       - IETT_REST_BASE=https://iett.istanbul
-      - TRAFIK_BASE=https://trafik.ibb.gov.tr
+      - TRAFIK_BASE=https://tkmservices.ibb.gov.tr/web/api/TrafficData/v1
       - LOG_LEVEL=info
     ports:
       - "8000:8000"

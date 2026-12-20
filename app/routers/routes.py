@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any
+from typing import Any, cast
 
-from fastapi import APIRouter, HTTPException, Path, Query, Request
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from app.config import settings
 from app.deps import get_session, limiter, record_stops_batch
@@ -636,12 +636,8 @@ async def fetch_filtered_announcements(route_list: set[str]) -> list[dict]:
         try:
             announcements = await asyncio.wait_for(client.get_announcements(), timeout=3.0)
         except (IettApiError, asyncio.TimeoutError) as exc:
-            logger.warning(
-                "IETT API failed for global announcements, applying 300s negative cache: %s",
-                exc,
-            )
-            await cache_set(key, [], 300)
-            raise SkipCache([])
+            logger.warning("IETT API failed for global announcements: %s", exc)
+            raise HTTPException(502, detail="İETT duyuru servisine ulaşılamadı.") from exc
         return [a.model_dump() for a in announcements]
 
     all_anns = await cache_get_or_fetch(
@@ -682,15 +678,19 @@ async def get_batch_announcements(
     return await fetch_filtered_announcements(route_list)
 
 
-async def fetch_route_announcements_data(hat_kodu: str) -> list[dict[str, Any]]:
+async def fetch_route_announcements_data(
+    hat_kodu: str,
+    response: Response | None = None,
+) -> list[dict[str, Any]]:
     """Fetch merged route disruption and stop-level traffic announcements."""
     hat_kodu = _normalize_hat_kodu(hat_kodu)
     key = f"routes:announcements:{hat_kodu}"
 
-    async def _fetch():
+    async def _fetch() -> list[dict[str, Any]]:
         route_list = {hat_kodu}
 
         # 1. Get global announcements for the route
+        global_ok = True
         try:
             global_anns = await asyncio.wait_for(
                 fetch_filtered_announcements(route_list), timeout=3.0
@@ -698,15 +698,18 @@ async def fetch_route_announcements_data(hat_kodu: str) -> list[dict[str, Any]]:
         except Exception as exc:
             logger.warning("Failed to fetch global announcements for route %s: %s", hat_kodu, exc)
             global_anns = []
+            global_ok = False
 
         # 2. Get stops for the route to pull stop-specific announcements
         stops = []
+        stops_lookup_ok = True
         try:
             stops = await asyncio.wait_for(get_route_stops(hat_kodu), timeout=3.0)
         except ExternalNtcApiBudgetError:
             raise
         except Exception as exc:
             logger.warning("Failed to get route stops for announcements enrichment: %s", exc)
+            stops_lookup_ok = False
 
         stops_to_check = []
         if stops:
@@ -721,21 +724,29 @@ async def fetch_route_announcements_data(hat_kodu: str) -> list[dict[str, Any]]:
 
         # 3. Pull from mobiett ybs API concurrently
         stop_anns = []
+        stop_any_ok = False
+        stop_complete = stops_lookup_ok
         if stops_to_check:
             session = get_session()
             m_client = MobiettClient(session)
 
-            async def _fetch_stop(dcode: str):
+            async def _fetch_stop(dcode: str) -> tuple[bool, list[dict[str, Any]]]:
                 try:
-                    return await m_client.get_stop_announcements(dcode)
+                    res = await m_client.get_stop_announcements(dcode)
+                    return True, res if isinstance(res, list) else []
                 except ExternalNtcApiBudgetError:
                     raise
                 except Exception as exc:
                     logger.warning("Failed to fetch stop announcements for %s: %s", dcode, exc)
-                    return []
+                    return False, []
 
             results = await asyncio.gather(*[_fetch_stop(code) for code in stops_to_check])
-            for res_list in results:
+            any_stop_failed = False
+            for ok, res_list in results:
+                if ok:
+                    stop_any_ok = True
+                else:
+                    any_stop_failed = True
                 for item in res_list:
                     if item.get("HAT") == hat_kodu:
                         msg = fix_encoding(item.get("BILGI", ""))
@@ -752,6 +763,11 @@ async def fetch_route_announcements_data(hat_kodu: str) -> list[dict[str, Any]]:
                                             "message": sub_msg,
                                         }
                                     )
+            if any_stop_failed:
+                stop_complete = False
+
+        if not global_ok and not stop_any_ok:
+            raise HTTPException(502, detail="Hat duyuruları alınamadı.")
 
         # 4. Merge and deduplicate
         seen_messages = set()
@@ -763,21 +779,30 @@ async def fetch_route_announcements_data(hat_kodu: str) -> list[dict[str, Any]]:
                 seen_messages.add(msg)
                 final_anns.append(ann)
 
+        if not global_ok or not stop_complete:
+            raise SkipCache({"_degraded": True, "items": final_anns})
+
         return final_anns
 
-    return await cache_get_or_fetch(
+    result: Any = await cache_get_or_fetch(
         key,
         settings.cache_ttl_announcements,
         _fetch,
         stale_ttl=settings.cache_stale_ttl,
         jitter=True,
     )
+    if isinstance(result, dict) and result.get("_degraded"):
+        if response is not None:
+            response.headers["X-IETT-Announcements-Degraded"] = "true"
+        return cast(list[dict[str, Any]], result["items"])
+    return cast(list[dict[str, Any]], result)
 
 
 @router.get("/{hat_kodu}/announcements", response_model=list[Announcement])
 @limiter.limit("60/minute")
 async def get_route_announcements(
     request: Request,
+    response: Response,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
 ):
     """Active disruption and traffic announcements for a specific route.
@@ -788,7 +813,7 @@ async def get_route_announcements(
       1) **Route Disruptions:** Global system announcements filtered by this route (e.g., "GÜZERGAH DEĞİŞİKLİĞİ").
       2) **Live Traffic Notices:** Real-time traffic alerts (e.g., "TRAFİK YOĞUNLUĞU") pulled dynamically for key stops along this route.
     """
-    return await fetch_route_announcements_data(hat_kodu)
+    return await fetch_route_announcements_data(hat_kodu, response=response)
 
 
 @router.get("/{hat_kodu}/info", response_model=RouteInfo)

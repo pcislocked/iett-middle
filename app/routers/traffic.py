@@ -36,7 +36,7 @@ async def fetch_traffic_index_data() -> dict[str, Any]:
         key,
         settings.cache_ttl_traffic,
         _fetch,
-        stale_ttl=settings.cache_stale_ttl,
+        stale_ttl=settings.cache_stale_ttl_traffic,
     )
 
 
@@ -72,7 +72,7 @@ async def get_traffic_segments() -> list[dict[str, Any]]:
         key,
         settings.cache_ttl_traffic,
         _fetch,
-        stale_ttl=settings.cache_stale_ttl,
+        stale_ttl=settings.cache_stale_ttl_traffic,
     )
 
 

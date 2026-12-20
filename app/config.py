@@ -32,7 +32,7 @@ class Settings(BaseSettings):
     iett_soap_base: str = "https://api.ibb.gov.tr/iett"
     iett_rest_base: str = "https://iett.istanbul"
 
-    trafik_base: str = "https://trafik.ibb.gov.tr"
+    trafik_base: str = "https://tkmservices.ibb.gov.tr/web/api/TrafficData/v1"
     osrm_base: str = "https://router.project-osrm.org"
 
     cache_ttl_fleet: int = 30
@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     cache_ttl_schedule: int = 3600
     cache_ttl_announcements: int = 300
     cache_ttl_traffic: int = 30
+    cache_stale_ttl_traffic: int = 600
     cache_ttl_search: int = 300
     cache_stale_ttl: int = 60
 
@@ -195,7 +196,7 @@ class Settings(BaseSettings):
     vehicle_cache_path: str = "data/vehicles.db"
     stop_cache_path: str = "data/stops.db"
 
-    app_version: str = "0.5.0.4"
+    app_version: str = "0.5.0.5"
     proxy_notice_url: str = "https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md"
     usage_policy_url: str = (
         "https://github.com/pcislocked/iett-middle/blob/master/PUBLIC_USAGE_POLICY.txt"
