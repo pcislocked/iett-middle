@@ -116,7 +116,46 @@ def has_upstream_error_indicator(obj: dict[str, Any]) -> bool:
         elif lk in _SUCCESS_BOOL_KEYS:
             if val is False:
                 return True
+            if isinstance(val, int) and val == 0:
+                return True
+            if isinstance(val, float) and math.isfinite(val) and val == 0.0:
+                return True
+            if isinstance(val, str) and val.strip().lower() in (
+                "false",
+                "0",
+                "no",
+                "fail",
+                "failed",
+                "error",
+            ):
+                return True
     return False
+
+
+def _parse_bounded_int(raw: Any, *, max_val: int = 10_000_000) -> int | None:
+    """Parse a finite bounded non-negative integer string/number without overflowing."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 0 <= raw <= max_val else None
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return None
+        try:
+            iv = int(raw)
+        except (ValueError, OverflowError):
+            return None
+        return iv if 0 <= iv <= max_val else None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or len(s) > 12 or not s.isascii() or not s.isdigit():
+            return None
+        try:
+            iv = int(s)
+        except (ValueError, OverflowError):
+            return None
+        return iv if 0 <= iv <= max_val else None
+    return None
 
 
 def validate_mobiett_announcement_item(item: Any) -> dict[str, str]:
@@ -335,17 +374,29 @@ def parse_stop_arrivals_html(html: str, *, strict: bool = False) -> list[Arrival
         p = item.select_one("p")
         if not route_el or not b or not p:
             continue
-        eta_match = re.search(r"(\d+)\s*dk", b.text)
+        route_code = route_el.text.strip()
+        eta_raw = b.text.strip()
+        if not route_code or not eta_raw:
+            continue
+        eta_match = re.search(r"(\d+)\s*dk", eta_raw)
+        eta_minutes: int | None = None
+        if eta_match:
+            eta_minutes = _parse_bounded_int(eta_match.group(1), max_val=100_000)
+            if eta_minutes is None:
+                continue
         kapino_m = _KAPINO_RE.search(item.get_text(" ", strip=True))
-        result.append(
-            Arrival(
-                route_code=route_el.text.strip(),
-                destination=p.text.replace(b.text, "").strip(),
-                eta_minutes=int(eta_match.group(1)) if eta_match else None,
-                eta_raw=b.text.strip(),
-                kapino=_normalize_kapino(kapino_m.group(0)) if kapino_m else None,
+        try:
+            result.append(
+                Arrival(
+                    route_code=route_code,
+                    destination=p.text.replace(b.text, "").strip(),
+                    eta_minutes=eta_minutes,
+                    eta_raw=eta_raw,
+                    kapino=_normalize_kapino(kapino_m.group(0)) if kapino_m else None,
+                )
             )
-        )
+        except (TypeError, ValueError, OverflowError):
+            continue
     if result or not strict:
         return result
 
@@ -617,11 +668,14 @@ def parse_route_stops_html(
             seq_match = re.match(r"^(\d+)\.\s*(.*)", full_text)
             if not seq_match:
                 continue
+            seq_num = _parse_bounded_int(seq_match.group(1), max_val=100_000)
+            if seq_num is None:
+                continue
             result.append(
                 {
                     "route_code": hat_kodu,
                     "direction": direction,
-                    "sequence": int(seq_match.group(1)),
+                    "sequence": seq_num,
                     "stop_code": stop_code,
                     "stop_name": seq_match.group(2).strip(),
                     "district": district,

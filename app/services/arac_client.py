@@ -226,7 +226,9 @@ class AracClient:
             raise AracApiError(f"Invalid kapino/plate: {kapino}", status_code=400)
 
         # Check if persistent cache knows canonical vehicle door number for plate/alias inputs
-        known_veh = await asyncio.to_thread(vehicle_cache.get_vehicle, clean_target)
+        from app.deps import run_tracked_vehicle_read  # noqa: PLC0415
+
+        known_veh = await run_tracked_vehicle_read(vehicle_cache.get_vehicle, clean_target)
         target_door = known_veh.get("clean_kapino") if known_veh else None
 
         async def _query_and_match(query_str: str) -> tuple[str | None, bool]:

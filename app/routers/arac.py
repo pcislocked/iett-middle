@@ -329,7 +329,9 @@ async def suggest_arac_bus(
             await session.close()
 
     # Fallback to local persistent cache if upstream fails or returns empty
-    cached_hits = await asyncio.to_thread(vehicle_cache.search_vehicles, q, 20)
+    from app.deps import run_tracked_vehicle_read  # noqa: PLC0415
+
+    cached_hits = await run_tracked_vehicle_read(vehicle_cache.search_vehicles, q, 20)
     return [
         {
             "doorNumber": _as_str(c.get("door_number")) or "",

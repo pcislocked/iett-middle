@@ -120,7 +120,9 @@ async def search_stops(
             results = await client.search_stops(q)
         except IettApiError as exc:
             logger.warning("search_stops upstream failed for q=%s, checking stop cache: %s", q, exc)
-            fallback = await asyncio.to_thread(stop_cache.search_stops, q)
+            from app.deps import run_tracked_stop_read  # noqa: PLC0415
+
+            fallback = await run_tracked_stop_read(stop_cache.search_stops, q)
             if fallback:
                 return [
                     {
@@ -697,13 +699,15 @@ async def get_stop_detail(
     key = f"stops:detail:{dcode}"
 
     async def _fetch() -> dict[str, Any]:
+        from app.deps import run_tracked_stop_read  # noqa: PLC0415
+
         client = IettClient(get_session())
         cached_stop = get_stop_info_by_code(dcode)
         try:
             detail = await client.get_stop_detail(dcode)
         except IettApiError as exc:
             logger.warning("get_stop_detail upstream failed for %s, checking cache: %s", dcode, exc)
-            active_cache = cached_stop or await asyncio.to_thread(stop_cache.get_stop, dcode)
+            active_cache = cached_stop or await run_tracked_stop_read(stop_cache.get_stop, dcode)
             if active_cache and active_cache.get("stop_name"):
                 return {
                     "dcode": dcode,
@@ -715,7 +719,7 @@ async def get_stop_detail(
                 }
             raise HTTPException(502, detail="Durak detay servisine ulaşılamadı.") from exc
         if detail is None:
-            active_cache = cached_stop or await asyncio.to_thread(stop_cache.get_stop, dcode)
+            active_cache = cached_stop or await run_tracked_stop_read(stop_cache.get_stop, dcode)
             if active_cache and active_cache.get("stop_name"):
                 return {
                     "dcode": dcode,
@@ -727,7 +731,7 @@ async def get_stop_detail(
                 }
             raise HTTPException(404, detail=f"Stop {dcode!r} not found")
         item_dict = detail.model_dump()
-        active_cache = cached_stop or await asyncio.to_thread(stop_cache.get_stop, dcode)
+        active_cache = cached_stop or await run_tracked_stop_read(stop_cache.get_stop, dcode)
         if active_cache:
             if not item_dict.get("direction"):
                 item_dict["direction"] = active_cache.get("direction")
@@ -983,7 +987,9 @@ async def get_stop_info(
             return info
 
         # Tier 3: Local SQLite / memory stop_cache fallback
-        cached = await asyncio.to_thread(stop_cache.get_stop, dcode)
+        from app.deps import run_tracked_stop_read  # noqa: PLC0415
+
+        cached = await run_tracked_stop_read(stop_cache.get_stop, dcode)
         mem = get_stop_info_by_code(dcode)
         if cached or mem:
             src_mem = mem or {}

@@ -19,7 +19,7 @@ import pytest
 from app import deps
 from app.config import settings
 from app.routers import stops as stops_router
-from app.services import vehicle_cache
+from app.services import stop_cache, vehicle_cache
 from app.services.cache import _inflight, _store
 
 settings.vehicle_cache_path = ":memory:"
@@ -30,6 +30,8 @@ def clear_cache():
     _store.clear()
     _inflight.clear()
     stops_router._reset_arrivals_force_cooldown()
+    vehicle_cache.reopen_connection()
+    stop_cache.reopen_connection()
     vehicle_cache.clear_cache()
     deps.clear_fleet_store()
     deps.clear_stop_store()

@@ -225,6 +225,15 @@ async def get_stop_arrivals(
                 stack.extend(cur)
         return True
 
+    import math
+
+    def _nonblank_scalar(val: Any) -> bool:
+        if isinstance(val, str):
+            return bool(val.strip())
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return math.isfinite(val)
+        return False
+
     valid: list[dict[str, Any]] = []
     saw_corrupt = False
     for item in raw:
@@ -232,14 +241,16 @@ async def get_stop_arrivals(
             saw_corrupt = True
             continue
         if has_upstream_error_indicator(item):
-            raise NtcApiError(f"ntcapi stop-arrivals returned upstream error object for {dcode}")
+            saw_corrupt = True
+            logger.warning("ntcapi: rejecting arrival error object for stop %s", dcode)
+            continue
         if not _dict_strings_utf8_clean(item):
             saw_corrupt = True
             logger.warning("ntcapi: rejecting arrival item with invalid UTF-8 for stop %s", dcode)
             continue
-        if not (item.get("hatkodu") or item.get("saat")):
+        if not (_nonblank_scalar(item.get("hatkodu")) or _nonblank_scalar(item.get("saat"))):
             saw_corrupt = True
-            logger.warning("ntcapi: skipping arrival item with no route/time: %r", item)
+            logger.warning("ntcapi: skipping arrival item with no valid scalar route/time: %r", item)
             continue
         valid.append(item)
     if raw and not valid and saw_corrupt:
@@ -583,45 +594,63 @@ async def get_route_buses_ybs(
     raw: list[dict] = await _call_service(session, "ybs", payload)
     if not isinstance(raw, list):
         return []
+    import math
+
     from app.services.iett_parser import is_valid_bus_position, is_valid_coordinates
 
     positions: list[BusPosition] = []
     for item in raw:
         if not isinstance(item, dict):
             continue
-        kapino = _normalize_kapino(item.get("K_ARAC_KAPINUMARASI"))
-        coords = is_valid_coordinates(item.get("ENLEM"), item.get("BOYLAM"))
-        if not kapino or coords is None:
-            continue
-        lat, lon = coords
-        guzergah_raw = item.get("K_GUZERGAH_GUZERGAHKODU")
-        guzergah = guzergah_raw if isinstance(guzergah_raw, str) else ""
-        direction_letter: str | None = None
-        for p in guzergah.split("_"):
-            if p in ("G", "D"):
-                direction_letter = p
-                break
-        seq = item.get("H_GOREV_DURAK_GECIS_SIRANO")
         try:
-            stop_seq: int | None = (
-                int(seq)
-                if seq is not None and not isinstance(seq, bool) and str(seq).strip()
-                else None
+            kapino = _normalize_kapino(item.get("K_ARAC_KAPINUMARASI"))
+            coords = is_valid_coordinates(item.get("ENLEM"), item.get("BOYLAM"))
+            if not kapino or coords is None:
+                continue
+            lat, lon = coords
+            guzergah_raw = item.get("K_GUZERGAH_GUZERGAHKODU")
+            guzergah = guzergah_raw if isinstance(guzergah_raw, str) else ""
+            direction_letter: str | None = None
+            for p in guzergah.split("_"):
+                if p in ("G", "D"):
+                    direction_letter = p
+                    break
+            seq = item.get("H_GOREV_DURAK_GECIS_SIRANO")
+            stop_seq: int | None = None
+            if seq is not None and not isinstance(seq, bool):
+                try:
+                    if isinstance(seq, int):
+                        if 0 <= seq <= 100_000:
+                            stop_seq = seq
+                    elif isinstance(seq, float):
+                        if math.isfinite(seq):
+                            iv = int(seq)
+                            if 0 <= iv <= 100_000:
+                                stop_seq = iv
+                    elif isinstance(seq, str):
+                        s_seq = seq.strip()
+                        if s_seq and len(s_seq) <= 12:
+                            fv = float(s_seq)
+                            if math.isfinite(fv):
+                                iv = int(fv)
+                                if 0 <= iv <= 100_000:
+                                    stop_seq = iv
+                except (ValueError, TypeError, OverflowError):
+                    stop_seq = None
+            last_seen_raw = item.get("SISTEMSAATI")
+            bus = BusPosition(
+                kapino=kapino,
+                latitude=lat,
+                longitude=lon,
+                last_seen=last_seen_raw if isinstance(last_seen_raw, str) else "",
+                route_code=hat_kodu or None,
+                direction_letter=direction_letter,
+                stop_sequence=stop_seq,
             )
-        except (ValueError, TypeError):
-            stop_seq = None
-        last_seen_raw = item.get("SISTEMSAATI")
-        bus = BusPosition(
-            kapino=kapino,
-            latitude=lat,
-            longitude=lon,
-            last_seen=last_seen_raw if isinstance(last_seen_raw, str) else "",
-            route_code=hat_kodu or None,
-            direction_letter=direction_letter,
-            stop_sequence=stop_seq,
-        )
-        if is_valid_bus_position(bus):
-            positions.append(bus)
+            if is_valid_bus_position(bus):
+                positions.append(bus)
+        except (TypeError, ValueError, OverflowError):
+            continue
     return positions
 
 

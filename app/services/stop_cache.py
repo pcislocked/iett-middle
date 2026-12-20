@@ -97,8 +97,20 @@ def _init_stop_schema(conn: sqlite3.Connection, *, is_memory: bool) -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_sc_stop_name ON stop_cache(stop_name);")
 
 
+_closed: bool = False
+
+
+def reopen_connection() -> None:
+    """Re-allow SQLite connection acquisition after shutdown (app startup / tests)."""
+    global _closed
+    with _init_lock:
+        _closed = False
+
+
 def get_db_connection() -> sqlite3.Connection:
     global _primary_conn, _initialized, _is_memory, _active_path, _storage_kind, _is_fallback
+    if _closed:
+        raise RuntimeError("Stop SQLite cache is closed")
     conn = getattr(_local, "conn", None)
     if conn is not None and getattr(_local, "conn_gen", -1) == _conn_gen:
         try:
@@ -108,6 +120,8 @@ def get_db_connection() -> sqlite3.Connection:
             conn = None
 
     with _init_lock:
+        if _closed:
+            raise RuntimeError("Stop SQLite cache is closed")
         conn = getattr(_local, "conn", None)
         if conn is not None and getattr(_local, "conn_gen", -1) == _conn_gen:
             try:
@@ -197,10 +211,11 @@ def get_db_connection() -> sqlite3.Connection:
         return new_conn
 
 
-def close_connection() -> None:
+def close_connection(*, disallow_reopen: bool = False) -> None:
     """Close and release all active SQLite connections across worker threads."""
-    global _primary_conn, _initialized, _is_memory, _active_path, _storage_kind, _is_fallback, _conn_gen
+    global _primary_conn, _initialized, _is_memory, _active_path, _storage_kind, _is_fallback, _conn_gen, _closed
     with _init_lock:
+        _closed = disallow_reopen
         _conn_gen += 1
         conns_to_close = list(_all_conns)
         _all_conns.clear()

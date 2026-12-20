@@ -343,6 +343,7 @@ async def get_route_buses(
                                         expected_gen=fleet_gen_before,
                                         expected_plate_rev=plate_rev_before,
                                         observation_ts=None,
+                                        is_historical=True,
                                     )
                     reconciled = reconcile_partial_fleet_buses(
                         buses, fleet_gen_before, route_code=hat_kodu

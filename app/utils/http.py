@@ -21,6 +21,8 @@ class ResponseTooLargeError(ValueError):
 async def read_bounded_text(
     resp: Any,
     max_bytes: int = MAX_UPSTREAM_RESPONSE_BYTES,
+    *,
+    errors: str = "replace",
 ) -> str:
     """Read response text with a strict upper byte limit.
 
@@ -58,7 +60,7 @@ async def read_bounded_text(
 
         raw = b"".join(chunks)
         charset = getattr(resp, "charset", None) or "utf-8"
-        return raw.decode(charset, errors="replace")
+        return raw.decode(charset, errors=errors)
 
     # Fallback for unit-test mocks or custom response wrappers
     if hasattr(resp, "text") and callable(resp.text):
@@ -95,7 +97,7 @@ async def read_bounded_text(
                 fallback_chunks.append(bytes(chunk_b))
             raw_b = b"".join(fallback_chunks)
             charset = getattr(resp, "charset", None) or "utf-8"
-            return raw_b.decode(charset, errors="replace")
+            return raw_b.decode(charset, errors=errors)
 
     raise TypeError(f"Unsupported response type for read_bounded_text: {type(resp)}")
 
@@ -104,14 +106,14 @@ async def read_bounded_json(
     resp: Any,
     max_bytes: int = MAX_UPSTREAM_RESPONSE_BYTES,
 ) -> Any:
-    """Read and JSON-decode an upstream response with bounded bytes and offloaded parsing."""
+    """Read and JSON-decode an upstream response with strict decoding, bounded bytes, and offloaded parsing."""
     if isinstance(resp, aiohttp.ClientResponse):
-        text = await read_bounded_text(resp, max_bytes=max_bytes)
+        text = await read_bounded_text(resp, max_bytes=max_bytes, errors="strict")
         return await asyncio.to_thread(json.loads, text)
     if hasattr(resp, "json") and callable(resp.json):
         res: Any = resp.json()
         return await res if inspect.isawaitable(res) else res
-    text = await read_bounded_text(resp, max_bytes=max_bytes)
+    text = await read_bounded_text(resp, max_bytes=max_bytes, errors="strict")
     return await asyncio.to_thread(json.loads, text)
 
 

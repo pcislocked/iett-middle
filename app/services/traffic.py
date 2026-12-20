@@ -87,7 +87,7 @@ class TrafficClient:
                     )
                     raise _TrafficThrottled(f"Traffic API 429 (Retry-After={delay:.0f}s)")
                 resp.raise_for_status()
-                text = await read_bounded_text(resp)
+                text = await read_bounded_text(resp, errors="strict")
             return await asyncio.to_thread(json.loads, text)
         except _TrafficThrottled as exc:
             raise IettApiError("Traffic API rate limit exceeded") from exc
@@ -165,7 +165,7 @@ class TrafficClient:
                                 f"Traffic API 429 via proxy (Retry-After={delay:.0f}s)"
                             )
                         resp.raise_for_status()
-                        text = await read_bounded_text(resp)
+                        text = await read_bounded_text(resp, errors="strict")
                         ep.mark_success(expected_gen=dispatch_gen)
                     return await asyncio.to_thread(json.loads, text)
                 except _TrafficThrottled as exc:
