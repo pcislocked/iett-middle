@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from app import deps
 from app.config import settings
 from app.models.stop import NearbyStop
+from app.routers.mcp import _enrich_route
 from app.services.ntcapi_client import ExternalNtcApiBudgetError
 
 _MCP_HEADERS = {
@@ -18,6 +19,48 @@ _MCP_HEADERS = {
     "Accept": "application/json, text/event-stream",
     "MCP-Protocol-Version": "2025-11-25",
 }
+
+
+def test_metrobus_link_opens_the_whole_corridor_separately_from_route():
+    route = _enrich_route({"hat_kodu": "34G"})
+    assert route["live_url"].endswith("/routes/34G")
+    assert route["metrobus_url"].endswith("/metrobus")
+    assert "metrobus_url" not in _enrich_route({"hat_kodu": "134G"})
+
+
+@pytest.mark.parametrize(
+    ("name", "target", "source"),
+    [
+        ("get_route_schedule", "route", "routes.fetch_route_schedule_data"),
+        ("get_route_buses", "route", "routes.fetch_route_buses_data"),
+        ("get_announcements", "route", "routes.fetch_route_announcements_data"),
+        ("get_announcements", "stop", "stops.fetch_stop_announcements_data"),
+    ],
+)
+def test_scoped_tools_keep_live_links_even_for_empty_results(
+    client, monkeypatch, name, target, source
+):
+    monkeypatch.setattr(settings, "enable_mcp", True)
+    args = {"route_code": "34G"} if target == "route" else {"stop_code": "301341"}
+    with patch(f"app.routers.{source}", new=AsyncMock(return_value=[])):
+        result = client.post(
+            "/mcp",
+            headers=_MCP_HEADERS,
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args},
+            },
+        ).json()["result"]
+    assert not result["isError"]
+    payload = json.loads(result["content"][0]["text"])
+    if target == "route":
+        assert payload["live_url"].endswith("/routes/34G")
+        assert payload["metrobus_url"].endswith("/metrobus")
+    else:
+        assert payload["live_url"].endswith("/stops/301341")
+        assert "metrobus_url" not in payload
 
 
 def test_stop_search_prioritizes_matching_district_over_rural_exact_name():

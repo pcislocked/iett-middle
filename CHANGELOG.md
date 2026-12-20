@@ -3,6 +3,19 @@
 All notable changes to iett-middle are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+- Added the bounded Home bundle with per-stop arrival timestamps, per-item errors and a server clock. Added a Metrobüs summary that combines planned departures and notices while keeping partial refreshes out of the shared cache.
+- Added three read-only MCP overview tools, direct PWA links and district-aware stop search. Metrobüs links open the full corridor. Individual route links still open the route.
+- Preserved the optional route variant supplied with vehicle positions. Clients can distinguish short UK trips when the source provides it.
+- Documented [request limits, data freshness and recovery](./docs/TRANSIT_API.md). Updated the sample cache settings to match application defaults. Existing environment overrides remain in effect.
+
+## [0.5.0.5] - 2026-12-20
+
+- Restored cold fleet polling, migrated traffic lookups to the updated TKM service and validated responses.
+- Applied shared SOAP gateway backoff for throttled requests, bounded `Retry-After` and preserved cancellation.
+- Distinguished degraded announcement responses from empty results and improved cache and vehicle data diagnostics.
+
 ---
 
 ## [0.5.0.4] - 2026-12-20

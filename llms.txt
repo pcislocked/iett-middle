@@ -18,7 +18,7 @@ Connect using stateless Streamable HTTP (`POST https://iettapi.pcislocked.net/mc
 - **Body Limit:** `16 KiB` maximum JSON-RPC request payload; single JSON-RPC objects only (batch arrays are rejected).
 - **HTTP Semantics:** `200` for JSON-RPC responses, `202` for notifications (e.g., `notifications/initialized`), `405` for `GET`/`DELETE`, `429` with `Retry-After` for transport rate limits.
 
-### Available Read-Only MCP Tools (8)
+### Available Read-Only MCP Tools (11)
 
 1. `search_stops` — Search Istanbul bus stops by name or stop code (`query`, optional `limit`).
 2. `get_nearby_stops` — Find nearby bus stops for a `(lat, lon)` coordinate (`lat`, `lon`, optional `radius_m`, `limit`).
@@ -28,6 +28,13 @@ Connect using stateless Streamable HTTP (`POST https://iettapi.pcislocked.net/mc
 6. `get_route_schedule` — Get planned departure timetable for a route (`route_code`, optional `day_type`, `direction`, `limit`).
 7. `get_announcements` — Get active service disruption announcements (`route_code` or `stop_code`, or omit both for global notices; optional `limit`).
 8. `get_traffic_index` — Get the current Istanbul citywide traffic congestion index (%).
+9. `get_nearby_departures` — Combine nearby stops, directions, walking estimates and arrivals (`lat`, `lon`, optional `radius_m`, `limit_stops` up to 5 and `include_announcements`).
+10. `get_stop_overview` — Get details, arrivals and notices for a `stop_code`, up to 5 `stop_codes`, or the top 3 matches for `query`. Optionally filter by `via_stop_code` or disable `include_announcements`.
+11. `get_route_overview` — Get one route's vehicles, planned departures and notices (`route_code`, optional `next_departures` from 1 to 15 and `include_buses`, `include_schedule`, `include_announcements` switches).
+
+Prefer one overview for a combined question. For example, use `get_route_overview` for the next scheduled departure and active disruptions. Use `get_stop_arrivals` for an arrival estimate at a particular platform. Ask the user to confirm the direction if several stops share a name.
+
+Check JSON-RPC `error` and `result.isError` first. Parse successful `result.content[0].text` as JSON. Tool output is capped at 24 KiB. If `truncated` is true, narrow the request. Offer the returned `live_url` for a stop, route or vehicle and `route_live_url` when present. A `metrobus_url` opens the whole corridor with every line visible.
 
 ### Minimal JSON-RPC Example
 
@@ -50,7 +57,7 @@ Call a tool:
 
 ## Scoped REST API Access (`X-API-Key`)
 
-Direct access to `https://iettapi.pcislocked.net/v1/*` requires an `X-API-Key` header (except `GET /v1/policy`, `GET /llms.txt`, and `GET /`).
+Use `X-API-Key` only on the allowed GET paths for your application. Public discovery includes `GET /v1/policy`, `GET /llms.txt` and `GET /`. The hosted external gateway excludes the PWA's `POST /v1/home/bundle` and `GET /v1/metrobus/summary` even with a key.
 
 - **Who Qualifies:** Respectful, low-volume personal scripts, hobbyist widgets, and small community tools.
 - **How to Request a Key:** Email **`admin@pcislocked.net`** privately with:

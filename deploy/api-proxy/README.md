@@ -38,7 +38,7 @@ Configure these variables on the `iett-middle` container when enabling the hoste
 |---|---|---|
 | `INTERNAL_API_TOKEN` | `<strong-random-token>` | **Mandatory** in hosted production when `ENABLE_EXTERNAL_API_SURFACE=true`. Injected exclusively by `iett-pwa`, never by `iett-api-proxy`. |
 | `ENABLE_EXTERNAL_API_SURFACE` | `true` | Enables scoped `X-API-Key` REST access (`/` , `/llms.txt`, and `/v1/policy` are static discovery routes available for `GET`/`HEAD`). |
-| `ENABLE_MCP` | `true` | Enables the stateless Streamable HTTP `/mcp` endpoint (`2025-06-18`). |
+| `ENABLE_MCP` | `true` | Enables stateless Streamable HTTP `/mcp`. Default revision `2025-11-25`, also supports `2025-06-18` and `2025-03-26`. |
 | `EXTERNAL_POLICY_FILE` | `/run/secrets/external_policy.json` *(or mounted RO outside repo)* | Startup-only private JSON policy file mounted read-only (see `external_policy.example.json`). Never commit real keys or client data to Git. Missing/invalid file fails closed for external access without affecting `iett-pwa`. |
 | `TRUSTED_PROXY_IPS` | `<iett-pwa-ip>/32,<iett-api-proxy-ip>/32,127.0.0.1/32` | **Mandatory** in hosted production when `ENABLE_EXTERNAL_API_SURFACE=true`. Use exact container IPs (not a broad shared subnet) so only your proxies can supply `CF-Connecting-IP` and `CF-IPCountry`. |
 | `TRUSTED_PWA_PROXY_IPS` | `<iett-pwa-ip>/32` | Explicit peer IP permitted to present `X-IETT-Internal-Token`. Must **not** include `iett-api-proxy`. |

@@ -86,6 +86,36 @@ def test_home_bundle_returns_stops_nearby_routes_and_isolates_errors(client: Tes
 def test_home_bundle_excluded_from_external_public_rest():
     assert external_policy.is_external_rest_path_allowed("POST", "/v1/home/bundle", {}) is False
     assert external_policy.is_external_rest_path_allowed("GET", "/v1/home/bundle", {}) is False
+    assert external_policy.is_external_rest_path_allowed("GET", "/v1/metrobus/summary", {}) is False
+
+
+def test_bundle_bounds_large_favorites_and_nearby_lists(client: TestClient):
+    nearby = [{"stop_code": str(900000 + i)} for i in range(15)]
+    with (
+        patch("app.routers.home.get_stop_info_by_code", return_value={"stop_name": "A"}),
+        patch("app.routers.stops.fetch_nearby_stops_data", return_value=nearby),
+        patch("app.routers.stops.fetch_stop_arrivals_data", return_value=[{}] * 40) as arrivals,
+        patch("app.routers.routes.get_route_metadata", return_value=[]),
+        patch("app.routers.routes.fetch_route_schedule_data", return_value=[]) as schedules,
+    ):
+        response = client.post(
+            "/v1/home/bundle",
+            json={
+                "stop_codes": [str(100000 + i) for i in range(100)],
+                "route_codes": [f"{i}A" for i in range(100)],
+                "lat": 41,
+                "lon": 29,
+                "nearby_limit": 15,
+                "include_global_notices": False,
+            },
+        )
+    assert response.status_code == 200
+    data = response.json()
+    assert len(data["nearby"]) == 15
+    assert len(data["stops"]) == arrivals.await_count == 25
+    assert "900004" in data["stops"] and "900005" not in data["stops"]
+    assert all(len(stop["arrivals"]) == 20 for stop in data["stops"].values())
+    assert len(data["routes"]) == schedules.await_count == 10
 
 
 def test_bundle_preserves_each_stop_cache_timestamp(client: TestClient):

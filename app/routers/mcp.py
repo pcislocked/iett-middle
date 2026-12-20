@@ -717,7 +717,7 @@ def _enrich_route(raw: dict[str, Any]) -> dict[str, Any]:
     if code:
         out["live_url"] = _route_live_url(code)
         if _METROBUS_ROUTE_RE.fullmatch(code):
-            out["metrobus_url"] = f"{_PWA_PUBLIC_BASE_URL}/metrobus?line={code}"
+            out["metrobus_url"] = f"{_PWA_PUBLIC_BASE_URL}/metrobus"
     return out
 
 
@@ -848,8 +848,7 @@ async def _execute_tool(
         all_items = [_enrich_bus(_dump_item(b)) for b in buses]
         return _tool_ok_result(
             {
-                "route_code": route_code,
-                "live_url": _route_live_url(route_code),
+                **_enrich_route({"route_code": route_code}),
                 "total_buses": len(all_items),
                 "buses": all_items[:50],
             }
@@ -886,7 +885,7 @@ async def _execute_tool(
             ]
         return _tool_ok_result(
             {
-                "route_code": route_code,
+                **_enrich_route({"route_code": route_code}),
                 "total_matching": len(filtered),
                 "departures": filtered[:limit],
             }
@@ -911,14 +910,19 @@ async def _execute_tool(
             anns = await routes_router.fetch_route_announcements_data(route_code)
             items = [_dump_item(a) for a in anns[:limit]]
             return _tool_ok_result(
-                {"scope": "route", "route_code": route_code, "announcements": items}
+                _enrich_route({"scope": "route", "route_code": route_code, "announcements": items})
             )
         if stop_raw is not None:
             stop_code = _parse_stop_code(stop_raw, "stop_code")
             anns = await stops_router.fetch_stop_announcements_data(stop_code)
             items = [_dump_item(a) for a in anns[:limit]]
             return _tool_ok_result(
-                {"scope": "stop", "stop_code": stop_code, "announcements": items}
+                {
+                    "scope": "stop",
+                    "stop_code": stop_code,
+                    "live_url": _stop_live_url(stop_code),
+                    "announcements": items,
+                }
             )
         notices = await cache_get_stale_ok(GLOBAL_NOTICES_CACHE_KEY)
         items = [_dump_item(n) for n in (notices or [])[:limit]]
@@ -1075,12 +1079,7 @@ async def _execute_tool(
         include_anns = bool(arguments.get("include_announcements", True))
         next_n = _parse_int_arg(arguments, "next_departures", default=5, minimum=1, maximum=15)
 
-        out: dict[str, Any] = {
-            "route_code": route_code,
-            "live_url": _route_live_url(route_code),
-        }
-        if _METROBUS_ROUTE_RE.fullmatch(route_code):
-            out["metrobus_url"] = f"{_PWA_PUBLIC_BASE_URL}/metrobus?line={route_code}"
+        out = _enrich_route({"route_code": route_code})
 
         async def _get_meta() -> list[dict[str, Any]]:
             try:
