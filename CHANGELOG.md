@@ -5,6 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
+## [0.5.0.1] - 2026-12-20
+### Security & Access Hardening
+- **Internal / PWA-Only API Lockdown:** Removed wildcard `allow_origins=["*"]` default from `CORSMiddleware` (now configurable via `CORS_ALLOW_ORIGINS`, default empty), disabled `/docs`, `/redoc`, and `/openapi.json` in production (`ENABLE_DOCS=false`), and restricted `/v1/*` endpoints to `iett-pwa` clients (`X-IETT-Client: iett-pwa`, rejecting `Sec-Fetch-Mode: navigate` / `Sec-Fetch-Site: cross-site`) with optional shared proxy secret (`INTERNAL_API_TOKEN`).
+- **Dynamic Better Stack Health IP Allowlist:** Added continuous background refresh of `https://incidents.betterstack.com/ips-by-cluster.json` (`app/services/betterstack_ips.py`) so `/health`, `/healthz`, and `/v1/health` remain accessible and rate-limit-exempt for Better Stack Uptime probes and private/internal IPs while rejecting unauthorized public IPs with `403`.
+
+### Reliability & Upstream Recovery
+- **Adaptive TR Proxy Fallback for `ntcapi.iett.istanbul` & `iett.istanbul`:** Wired shared direct-first + multi-proxy fallback routing (`SOAP_PROXY_URLS`, sharing per-gateway quotas and failure cooldowns) into `ntcapi_client.py` and `iett_scraper.py` so direct datacenter IP bans recover automatically over healthy TR proxy peers.
+
+---
+
 ## [0.5.0] - 2026-12-06
 ### Breaking & Behavioral Changes
 - **Arrivals Cache TTL & `?force=true` Cooldown (`#108`):** Raised default `CACHE_TTL_ARRIVALS` from `20`s to `30`s (without downward jitter on arrivals) and introduced `ARRIVALS_FORCE_REFRESH_COOLDOWN=10`s so repeated `?force=true` stop refreshes enforce a per-stop cooldown (`10`s default).

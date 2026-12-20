@@ -104,7 +104,7 @@ class Settings(BaseSettings):
     vehicle_cache_path: str = "data/vehicles.db"
     stop_cache_path: str = "data/stops.db"
 
-    app_version: str = "0.5.0"
+    app_version: str = "0.5.0.1"
     proxy_notice_url: str = "https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md"
 
     def user_agent(self, via_proxy: bool = False) -> str:
