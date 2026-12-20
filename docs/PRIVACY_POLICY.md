@@ -37,7 +37,7 @@ Yakındaki durak sorgusunda yaklaşık koordinatlar iett-middle'a gönderilir. M
 
 `iett.pcislocked.net` ve `iettapi.pcislocked.net` isteklerinde IP veya ağ geçidi istemci adresi, zaman, URL yolu, HTTP metodu, durum kodu, tarayıcı/protokol bilgisi, istek kimliği, kota alanları ve güvenlik incelemesi için sınırlı teknik veriler görülebilir. Bunlar hizmeti işletmek, İETT/İBB upstream kaynaklarını korumak, DDoS ve bot saldırılarını önlemek, hız/kota uygulamak, hataları teşhis etmek ve olayları incelemek için işlenir. Reklam veya davranışsal profil oluşturma amacıyla kullanılmaz.
 
-Rutin güvenlik logları en fazla 14 gün tutulur. Yasal yükümlülük, devam eden güvenlik incelemesi, kötüye kullanım olayı veya uyuşmazlık daha uzun saklamayı gerektirebilir. Amaç sona erdiğinde kayıtlar silinir veya anonimleştirilir. Barındırma, WAF, gözlemleme ve log yönetimi sağlayıcıları yalnızca hizmeti işletmek ve güvenceye almak için gerekli ölçüde işleyebilir. Kenar güvenlik katmanı zorunlu teknik çerez veya benzeri güvenlik belirteci kullanırsa bu belirteç reklam amacı taşımaz.
+Rutin güvenlik logları aktif barındırma, WAF ve gözlemleme yapılandırmasına göre tutulur. Bu hizmet için hedeflenen rutin süre en fazla 14 gündür. Yasal yükümlülük, devam eden güvenlik incelemesi, kötüye kullanım olayı veya uyuşmazlık daha uzun saklamayı gerektirebilir. Amaç sona erdiğinde kayıtlar silinir veya anonimleştirilir. Barındırma, WAF, gözlemleme ve log yönetimi sağlayıcıları yalnızca hizmeti işletmek ve güvenceye almak için gerekli ölçüde işleyebilir. Kenar güvenlik katmanı zorunlu teknik çerez veya benzeri güvenlik belirteci kullanırsa bu belirteç reklam amacı taşımaz.
 
 ## 6. Transit, harita ve diğer sağlayıcılar
 
@@ -53,7 +53,7 @@ Veriler yalnızca İETT/İBB verisini almak, barındırma ve ağ geçidini işle
 |---|---|
 | PWA yerel kayıtları | Kullanıcı/tarayıcı silene veya PWA sıfırlanana kadar |
 | Transit önbelleği | Endpoint'e göre sınırlı TTL |
-| Hosted güvenlik erişim logları | Rutin olarak en fazla 14 gün |
+| Hosted güvenlik erişim logları | Aktif yapılandırmaya göre, hedeflenen rutin üst süre 14 gün |
 | X-API-Key ve kota kayıtları | Kaynak koruması ve güvenlik için gereken süre |
 | Destek ve KVKK/GDPR yazışmaları | Talebi, güvenliği ve yasal yükümlülüğü karşılamak için gereken süre |
 

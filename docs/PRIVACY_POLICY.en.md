@@ -37,7 +37,7 @@ For nearby-stop queries, approximate coordinates are sent to iett-middle. Middle
 
 Requests to `iett.pcislocked.net` and `iettapi.pcislocked.net` may expose an IP or gateway client address, time, URL path, method, status code, browser/protocol details, request identifier, quota fields, and other limited technical data needed for security review. These records operate the service, protect IETT/IBB upstream sources, prevent DDoS and bot attacks, enforce rate limits, diagnose failures, and investigate incidents. They are not used for advertising or behavioral profiling.
 
-Routine security logs are retained for up to 14 days. A legal obligation, active investigation, abuse event, or dispute may require longer retention. Records are deleted or anonymized when the purpose ends. Hosting, WAF, observability, and log-management providers may process them only as needed to operate and secure the hosted service. An edge-security layer may use strictly necessary security cookies or similar tokens. They are not advertising identifiers.
+Routine security logs follow the active hosting, WAF, and observability configuration. The hosted service's documented routine target is no more than 14 days. A legal obligation, active investigation, abuse event, or dispute may require longer retention. Records are deleted or anonymized when the purpose ends. Hosting, WAF, observability, and log-management providers may process them only as needed to operate and secure the hosted service. An edge-security layer may use strictly necessary security cookies or similar tokens. They are not advertising identifiers.
 
 ## 6. Transit, map, and other providers
 
@@ -53,7 +53,7 @@ Data is shared only as needed to obtain IETT/IBB data, operate hosting and gatew
 |---|---|
 | PWA browser records | Until the user/browser deletes them or the PWA is reset |
 | Transit cache | Endpoint-specific bounded TTL |
-| Hosted security access logs | Up to 14 days routinely |
+| Hosted security access logs | Active configuration, with a documented routine target of no more than 14 days |
 | X-API-Key and quota records | As needed for resource protection and security |
 | Support and data-subject correspondence | As needed to answer the request, protect the service, and meet legal obligations |
 
