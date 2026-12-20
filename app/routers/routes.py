@@ -305,6 +305,7 @@ async def get_route_buses(
             if hat_id is not None:
                 from app.deps import (
                     get_fleet_generation,
+                    get_historical_plate_revision,
                     get_in_memory_plate_by_kapino,
                     get_plate_mapping_revision,
                     get_plates_by_kapinos_async,
@@ -315,6 +316,7 @@ async def get_route_buses(
 
                 fleet_gen_before = get_fleet_generation()
                 plate_rev_before = get_plate_mapping_revision()
+                hist_rev_before = get_historical_plate_revision()
                 buses = await ntcapi_client.get_route_buses_ybs(hat_id, hat_kodu, session)
                 if buses:
                     missing_kapinos = [b.kapino for b in buses if not b.plate and b.kapino]
@@ -342,6 +344,7 @@ async def get_route_buses(
                                         pl,
                                         expected_gen=fleet_gen_before,
                                         expected_plate_rev=plate_rev_before,
+                                        expected_hist_rev=hist_rev_before,
                                         observation_ts=None,
                                         is_historical=True,
                                     )

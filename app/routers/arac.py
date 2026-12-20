@@ -313,22 +313,49 @@ async def suggest_arac_bus(
                     from app.deps import record_arac_vehicles_batch
                     from app.services.iett_parser import is_utf8_encodable  # noqa: PLC0415
 
-                    record_arac_vehicles_batch(items)
+                    def _clean_suggest_scalar(val: Any) -> tuple[bool, str]:
+                        if val is None:
+                            return (True, "")
+                        if isinstance(val, bool):
+                            return (False, "")
+                        if isinstance(val, str):
+                            return (is_utf8_encodable(val), val.strip())
+                        if isinstance(val, int):
+                            return (-10_000_000 <= val <= 10_000_000, str(val))
+                        return (False, "")
+
+                    valid_items_for_cache: list[dict[str, Any]] = []
                     valid_suggestions: list[dict[str, str]] = []
                     for item in items:
                         if not isinstance(item, dict):
                             continue
-                        door_val = _as_str(item.get("doorNumber")) or ""
-                        plate_val = _as_str(item.get("plate")) or ""
-                        if not is_utf8_encodable(door_val) or not is_utf8_encodable(plate_val):
+                        door_ok, door_val = _clean_suggest_scalar(item.get("doorNumber"))
+                        plate_ok, plate_val = _clean_suggest_scalar(item.get("plate"))
+                        if not door_ok or not plate_ok:
                             continue
+                        has_door_id = bool(re.sub(r"[^A-Z0-9]", "", door_val.upper()))
+                        has_plate_id = bool(re.sub(r"[^A-Z0-9]", "", plate_val.upper()))
+                        if not (has_door_id or has_plate_id):
+                            continue
+                        norm_door = door_val if has_door_id else ""
+                        norm_plate = plate_val if has_plate_id else ""
+                        if norm_door:
+                            valid_items_for_cache.append(
+                                {
+                                    "doorNumber": norm_door,
+                                    "plate": norm_plate or None,
+                                    "value": item.get("value"),
+                                }
+                            )
                         valid_suggestions.append(
                             {
-                                "doorNumber": door_val,
-                                "plate": plate_val,
+                                "doorNumber": norm_door,
+                                "plate": norm_plate,
                                 "source": "arac",
                             }
                         )
+                    if valid_items_for_cache:
+                        record_arac_vehicles_batch(valid_items_for_cache)
                     if valid_suggestions or not items:
                         return valid_suggestions
         except AracApiError:

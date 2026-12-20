@@ -383,6 +383,16 @@ def upsert_vehicle(
 
     conn = get_db_connection()
     with _write_lock, conn:
+        if clean_p:
+            # Transactionally clear displaced plate ownership from any other vehicle while preserving hashes
+            conn.execute(
+                """
+                UPDATE vehicle_cache
+                SET plate = NULL, clean_plate = NULL, updated_at = ?
+                WHERE clean_plate = ? AND clean_kapino != ?;
+                """,
+                (now, clean_p, clean_k),
+            )
         conn.execute(
             """
             INSERT INTO vehicle_cache (
@@ -414,7 +424,9 @@ def upsert_vehicles_batch(items: list[dict[str, Any]]) -> None:
         return
 
     now = time.time()
-    rows = []
+    # Coalesce multiple entries for the same vehicle within one batch in FIFO order
+    # so only the final accepted plate for each vehicle claims ownership.
+    by_kapino: dict[str, tuple[str, str, str | None, str | None, str | None, float | None, float]] = {}
     for item in items:
         door = item.get("doorNumber") or item.get("door_number") or item.get("kapino")
         if not door:
@@ -427,23 +439,56 @@ def upsert_vehicles_batch(items: list[dict[str, Any]]) -> None:
         h_val = item.get("value") or item.get("hash_value")
         h_ts = now if h_val else None
 
-        rows.append(
-            (
-                clean_k,
-                str(door).strip(),
-                str(plate).strip() if plate else None,
-                clean_p,
-                str(h_val) if h_val else None,
-                h_ts,
-                now,
-            )
+        prev = by_kapino.pop(clean_k, None)
+        merged_plate = str(plate).strip() if plate else (prev[2] if prev else None)
+        merged_clean_p = clean_p if clean_p else (prev[3] if prev else None)
+        merged_hash = str(h_val) if h_val else (prev[4] if prev else None)
+        merged_h_ts = h_ts if h_val else (prev[5] if prev else None)
+        by_kapino[clean_k] = (
+            clean_k,
+            str(door).strip(),
+            merged_plate,
+            merged_clean_p,
+            merged_hash,
+            merged_h_ts,
+            now,
         )
 
-    if not rows:
+    if not by_kapino:
         return
+
+    # Track the latest claimant per clean_plate across final coalesced rows (FIFO order)
+    latest_plate_owner: dict[str, str] = {}
+    for clean_k, _, _, clean_p, _, _, _ in by_kapino.values():
+        if clean_p:
+            latest_plate_owner[clean_p] = clean_k
+
+    # Strip displaced plates from superseded rows within the same batch before committing
+    rows = [
+        (
+            clean_k,
+            door_s,
+            plate_s if (not clean_p or latest_plate_owner.get(clean_p) == clean_k) else None,
+            clean_p if (not clean_p or latest_plate_owner.get(clean_p) == clean_k) else None,
+            h_s,
+            h_ts,
+            ts,
+        )
+        for clean_k, door_s, plate_s, clean_p, h_s, h_ts, ts in by_kapino.values()
+    ]
+    displace_params = [(now, clean_p, owner_k) for clean_p, owner_k in latest_plate_owner.items()]
 
     conn = get_db_connection()
     with _write_lock, conn:
+        if displace_params:
+            conn.executemany(
+                """
+                UPDATE vehicle_cache
+                SET plate = NULL, clean_plate = NULL, updated_at = ?
+                WHERE clean_plate = ? AND clean_kapino != ?;
+                """,
+                displace_params,
+            )
         conn.executemany(
             """
             INSERT INTO vehicle_cache (

@@ -30,7 +30,7 @@ class _FakeBinaryResponse:
     ) -> None:
         self.status = status
         self.reason = "OK" if status < 400 else "ERR"
-        self.headers: dict[str, str] = {"Content-Type": f"{content_type}; charset={charset}"}
+        self.headers: dict[str, str] = {"content-type": f"{content_type}; charset={charset}"}
         self.charset = charset
         self._body = body
         self.content = self._make_stream()
@@ -660,6 +660,18 @@ class TestV051R12Hardening:
             lambda: (fake_session, False),
         )
         client = TestClient(app)
+
+        # 0. Control: valid JSON with lowercase content-type header returns upstream ARAC suggestion
+        good_json = b'{"isSuccess":true,"data":[{"doorNumber":"C-999","plate":"34 LIVE 99"}]}'
+        fake_session.post = MagicMock(
+            return_value=_FakeBinaryResponse(good_json, content_type="application/json")
+        )
+        r0 = client.get("/v1/arac/suggest?q=999")
+        assert r0.status_code == 200
+        assert r0.json() == [{"doorNumber": "C-999", "plate": "34 LIVE 99", "source": "arac"}]
+        # Reset SQLite back to fallback value before testing failure modes
+        vehicle_cache.clear_cache()
+        vehicle_cache.upsert_vehicle("C-999", plate="34 FALL 99")
 
         # 1. Unknown charset -> LookupError translated to AracApiError -> SQLite fallback 200
         fake_session.post = MagicMock(

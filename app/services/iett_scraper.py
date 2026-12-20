@@ -25,9 +25,31 @@ logger = logging.getLogger(__name__)
 _CACHE_TTL = 86400
 
 
-def _parse_footnotes_html(html: str) -> dict[str, dict[str, dict[str, str]]]:
+_FOOTNOTES_EMPTY_MARKERS = (
+    "sefer bulunamadı",
+    "sefer bulunamadi",
+    "kayıt bulunamadı",
+    "kayit bulunamadi",
+    "hareket saati bulunamadı",
+)
+_ANNOUNCEMENTS_EMPTY_MARKERS = (
+    "duyuru bulunamadı",
+    "duyuru bulunamadi",
+    "kayıt bulunamadı",
+    "kayit bulunamadi",
+)
+
+
+def _parse_footnotes_html(html: str, *, strict: bool = False) -> dict[str, dict[str, dict[str, str]]]:
+    from app.services.iett_client import IettApiError  # noqa: PLC0415
+
     soup = BeautifulSoup(html, "lxml")
     tables = soup.select("table.line-table")
+
+    if strict and not tables:
+        lower = html.lower()
+        if not any(m in lower for m in _FOOTNOTES_EMPTY_MARKERS):
+            raise IettApiError("Unrecognized IETT footnotes HTML payload")
 
     mapping: dict[str, dict[str, dict[str, str]]] = defaultdict(lambda: defaultdict(dict))
 
@@ -105,10 +127,15 @@ async def _fetch_official_footnotes(
             raise IettApiError(f"IETT footnotes fetch failed for {hat_kodu}: {exc}") from exc
         return {}
 
-    if not html or len(html) < 50:
+    if not html:
+        if raise_on_error:
+            raise IettApiError(f"IETT footnotes HTML empty for {hat_kodu}")
         return {}
 
-    return await asyncio.to_thread(_parse_footnotes_html, html)
+    if not raise_on_error and len(html) < 50:
+        return {}
+
+    return await asyncio.to_thread(_parse_footnotes_html, html, strict=raise_on_error)
 
 
 async def get_official_footnotes(
@@ -195,7 +222,11 @@ IETT_BASE_URL = "https://iett.istanbul"
 IETT_ANNOUNCEMENT_URL = "https://iett.istanbul/tr/Announcement"
 
 
-def _parse_official_announcements_html(html: str, page: int) -> dict[str, Any]:
+def _parse_official_announcements_html(
+    html: str, page: int, *, strict: bool = False
+) -> dict[str, Any]:
+    from app.services.iett_client import IettApiError  # noqa: PLC0415
+
     soup = BeautifulSoup(html, "html.parser")
 
     # Check total items input if present
@@ -207,8 +238,14 @@ def _parse_official_announcements_html(html: str, page: int) -> dict[str, Any]:
         except ValueError:
             total_items = 0
 
+    rows = soup.select("a.mini-news-row")
+    if strict and total_el is None and not rows:
+        lower = html.lower()
+        if not any(m in lower for m in _ANNOUNCEMENTS_EMPTY_MARKERS):
+            raise IettApiError("Unrecognized IETT official announcements HTML payload")
+
     items: list[dict[str, str]] = []
-    for a in soup.select("a.mini-news-row"):
+    for a in rows:
         href = str(a.get("href", "")).strip()
         date_el = a.select_one(".date")
         info_el = a.select_one(".info")
@@ -291,7 +328,9 @@ async def fetch_official_announcements(
                 return {"page": page, "total_items": 0, "items": []}
             html = await read_bounded_text(resp, errors="strict")
 
-        return await asyncio.to_thread(_parse_official_announcements_html, html, page)
+        return await asyncio.to_thread(
+            _parse_official_announcements_html, html, page, strict=raise_on_error
+        )
     except IettApiError:
         raise
     except Exception as exc:
