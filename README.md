@@ -30,6 +30,8 @@
 
 **Hangi erişim yolunu seçmeliyim?** Yapay zekâ asistanları için [MCP rehberini](./llms.txt), kişisel araçlar için [anahtar başvuru koşullarını](./PUBLIC_USAGE_POLICY.txt), kendi kurulumunuz veya PWA geliştirmesi için [örnek istekleri ve yanıt alanlarını](./docs/TRANSIT_API.md) kullanın. Home Assistant için [iett-hacs v2.1](https://github.com/pcislocked/iett-hacs) veriyi doğrudan kaynaklardan alır.
 
+Veri işleme, yerel PWA kayıtları, sunucu güvenlik logları ve KVKK başvuruları için [gizlilik politikasını](./docs/PRIVACY_POLICY.md) okuyun.
+
 İBB açık verilerinin lisansı değişmez. Ücretsiz erişimi sürdürebilmek için barındırdığımız serviste yoğun sorguların ve hatalı tekrar döngülerinin İETT tarafında hız sınırına veya IP engeline yol açmasını önlüyoruz. `X-API-Key` her uygulamanın kapsamını ve kotasını ayrı yönetmemizi sağlar. Böylece bir istemcideki hata diğer geliştiricilerin ve yolcuların erişimini kesmez.
 
 - **🔀 Tek İstekte Çoklu Veri Konsolidasyonu (API Data Aggregator):**
@@ -174,7 +176,7 @@ Bu proje İstanbul Büyükşehir Belediyesi'nden (İBB) alınan verileri kullanm
 > **Atıf 4.0 Uluslararası (CC BY 4.0) kapsamında lisanslanan kamu sektörü bilgilerini içerir.**
 
 Detaylı KVKK ve veri işleme politikası için:  
-[https://pcislocked.net/kvkk/#iett-pwa](https://pcislocked.net/kvkk/#iett-pwa)
+[Türkçe gizlilik politikası](docs/PRIVACY_POLICY.md) · [English privacy policy](docs/PRIVACY_POLICY.en.md)
 
 ---
 
@@ -196,6 +198,8 @@ Backend component of a three-repository stack:
 Use the [transit API guide](./docs/TRANSIT_API.md) to choose between the 11 read-only MCP tools, scoped REST, and PWA endpoints. It covers Home bundle limits, partial responses, scheduled Metrobüs frequency and data freshness. [Home Assistant v2.1](https://github.com/pcislocked/iett-hacs) connects directly to upstream services.
 
 The open data license is unchanged. Free scoped keys let us limit each application's traffic independently. Unbounded retries can trigger upstream throttling or IP blocks affecting commuters and other community tools. See the [usage policy and key request process](./PUBLIC_USAGE_POLICY.txt).
+
+See the [privacy policy](./docs/PRIVACY_POLICY.md) for browser data, server security logs, retention and data-subject requests.
 
 - **🔀 Unified Data Aggregation (API Aggregator):**
   Harmonizes fragmented data from IETT SOAP services, Mobiett JSON endpoints, and `arac.iett.gov.tr` APIs into a **single HTTP payload** (e.g. `/v1/fleet/{kapino}/detail` combining live position, resolved route, ordered stop list, and vehicle specs). Completely eliminates mobile N+1 request waterfalls and network latency.
@@ -260,5 +264,5 @@ docker compose logs -f middle
 
 Under the [IBB Open Data License](https://data.ibb.gov.tr/license):
 > **Contains public sector information licensed under CC BY 4.0.**  
-Full Data & Privacy Policy: [https://pcislocked.net/kvkk/#iett-pwa](https://pcislocked.net/kvkk/#iett-pwa)
+Full Data & Privacy Policy: [English policy](docs/PRIVACY_POLICY.en.md) · [Türkçe politika](docs/PRIVACY_POLICY.md)
 
