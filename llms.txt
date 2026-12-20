@@ -12,9 +12,9 @@
 
 ## Recommended Path for AI Assistants: Streamable HTTP MCP
 
-Connect using stateless Streamable HTTP (`POST https://iettapi.pcislocked.net/mcp`, MCP protocol revision `2025-06-18`).
+Connect using stateless Streamable HTTP (`POST https://iettapi.pcislocked.net/mcp`, MCP protocol revisions `2025-11-25`, `2025-06-18`, and `2025-03-26`).
 
-- **Required Headers:** `Content-Type: application/json`, `Accept: application/json, text/event-stream` (optional `MCP-Protocol-Version: 2025-06-18`, optional `X-API-Key` for keyed access).
+- **Required Headers:** `Content-Type: application/json`, `Accept: application/json, text/event-stream` (optional `MCP-Protocol-Version: 2025-11-25` or `2025-06-18`, optional `X-API-Key` for keyed access).
 - **Body Limit:** `16 KiB` maximum JSON-RPC request payload; single JSON-RPC objects only (batch arrays are rejected).
 - **HTTP Semantics:** `200` for JSON-RPC responses, `202` for notifications (e.g., `notifications/initialized`), `405` for `GET`/`DELETE`, `429` with `Retry-After` for transport rate limits.
 
@@ -33,7 +33,7 @@ Connect using stateless Streamable HTTP (`POST https://iettapi.pcislocked.net/mc
 
 Initialize:
 ```json
-{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"example-agent","version":"1.0"}}}
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"example-agent","version":"1.0"}}}
 ```
 
 Call a tool:
