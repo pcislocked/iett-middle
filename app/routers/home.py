@@ -22,7 +22,7 @@ from app.models.home import (
 )
 from app.routers import routes as routes_router
 from app.routers import stops as stops_router
-from app.services.cache import cache_get_or_fetch, cache_get_stale_ok
+from app.services.cache import cache_get_or_fetch, cache_get_stale_ok, cache_hit_time
 from app.services.iett_scraper import fetch_official_announcements
 from app.services.notice_poller import GLOBAL_NOTICES_CACHE_KEY
 
@@ -109,14 +109,22 @@ async def get_home_bundle(request: Request, payload: HomeBundleRequest) -> HomeB
                 except Exception as exc:
                     err_msg = type(exc).__name__
 
+            # Each concurrent stop needs its own timestamp, including stale cache hits.
+            stamp: dict[str, float] = {}
+            token = cache_hit_time.set(stamp)
             try:
                 raw_arrivals = await stops_router.fetch_stop_arrivals_data(
                     dcode, via=None, force=False
                 )
                 arrivals_list = [_dump(a) for a in raw_arrivals[:20]]
-                arrivals_updated_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                if "hit_time" in stamp:
+                    arrivals_updated_at = datetime.datetime.fromtimestamp(
+                        stamp["hit_time"], datetime.timezone.utc
+                    ).isoformat()
             except Exception as exc:
                 err_msg = type(exc).__name__
+            finally:
+                cache_hit_time.reset(token)
 
             return dcode, HomeStopBundleItem(
                 detail=detail_dict,

@@ -118,3 +118,32 @@ def test_metrobus_summary_endpoint_merges_regimes_and_lines(client: TestClient):
 
 def test_metrobus_summary_excluded_from_external_public_rest():
     assert external_policy.is_external_rest_path_allowed("GET", "/v1/metrobus/summary", {}) is False
+
+
+def test_summary_recovers_and_tracks_the_selected_service_day(client: TestClient):
+    async def schedule(code):
+        return [
+            {"day_type": "H", "direction": "G", "departure_time": t}
+            for t in ("00:10", "06:00", "23:50")
+        ]
+
+    with (
+        patch(
+            "app.services.metrobus_summary.current_istanbul_day_and_minutes",
+            return_value=("H", 1435, "23:55"),
+        ) as clock,
+        patch("app.routers.routes.fetch_route_schedule_data", side_effect=schedule),
+        patch("app.routers.routes.fetch_filtered_announcements", side_effect=[RuntimeError(), []]),
+    ):
+        url = "/v1/metrobus/summary?day_type=H"
+        assert client.get(url).json()["announcements_degraded"]
+        data = client.get(url).json()
+        assert not data["announcements_degraded"]
+        assert data["lines"][0]["active_now"]
+        assert data["lines"][0]["next_departure"] == "00:10"
+        assert any(r["is_active_now"] for r in data["regimes"])
+        clock.return_value = ("P", 1435, "23:55")
+        preview = client.get(url).json()
+        assert not any(r["is_active_now"] for r in preview["regimes"])
+        assert not preview["lines"][0]["active_now"]
+        assert preview["lines"][0]["next_departure"] is None

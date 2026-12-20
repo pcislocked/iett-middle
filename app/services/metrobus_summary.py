@@ -16,7 +16,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from app.routers import routes as routes_router
-from app.services.cache import cache_get_or_fetch
+from app.services.cache import SkipCache, cache_get_or_fetch
 from app.utils.search_normalize import turkish_upper
 
 logger = logging.getLogger(__name__)
@@ -99,6 +99,16 @@ def _should_apply_midnight_rollover(raw_minutes: Sequence[int]) -> bool:
     return not has_predawn_bridge
 
 
+def _service_clock(raw: Sequence[int], now: int | None) -> tuple[list[int], int | None]:
+    """Keep the evening tail and the clock on the same side of midnight."""
+    rollover = _should_apply_midnight_rollover(raw)
+
+    def adjust(m: int) -> int:
+        return m + 1440 if rollover and m < _ROLLOVER_CUTOFF_MIN else m
+
+    return sorted(map(adjust, raw)), adjust(now % 1440) if now is not None else None
+
+
 def _build_band_dict(minutes: list[int], gaps: list[int]) -> dict[str, Any]:
     times = [format_minutes_hhmm(m) for m in minutes]
     if len(minutes) < 3 or not gaps:
@@ -140,6 +150,7 @@ def group_departure_frequencies(
     departure_times: Sequence[str],
     *,
     now_minutes: int | None = None,
+    next_limit: int = 1,
 ) -> dict[str, Any]:
     """Group raw HH:MM departures into contiguous headway bands."""
     raw_unique = sorted({m for t in departure_times if (m := parse_time_to_minutes(t)) is not None})
@@ -149,11 +160,11 @@ def group_departure_frequencies(
             "first_departure": None,
             "last_departure": None,
             "next_departure": None,
+            "upcoming_departures": [],
             "total_departures": 0,
         }
 
-    rollover = _should_apply_midnight_rollover(raw_unique)
-    minutes = sorted(m + 1440 if rollover and m < _ROLLOVER_CUTOFF_MIN else m for m in raw_unique)
+    minutes, adj_now = _service_clock(raw_unique, now_minutes)
     gaps = [minutes[i + 1] - minutes[i] for i in range(len(minutes) - 1)]
 
     raw_segments: list[tuple[list[int], list[int]]] = []
@@ -220,20 +231,20 @@ def group_departure_frequencies(
 
     bands = [_build_band_dict(m_list, g_list) for m_list, g_list in merged]
 
-    next_departure: str | None = None
-    if now_minutes is not None:
-        clamped = now_minutes % 1440
-        adj_now = clamped + 1440 if rollover and clamped < _ROLLOVER_CUTOFF_MIN else clamped
+    upcoming: list[str] = []
+    if adj_now is not None:
         for m in minutes:
             if m >= adj_now:
-                next_departure = format_minutes_hhmm(m)
-                break
+                upcoming.append(format_minutes_hhmm(m))
+                if len(upcoming) >= next_limit:
+                    break
 
     return {
         "bands": bands,
         "first_departure": format_minutes_hhmm(minutes[0]),
         "last_departure": format_minutes_hhmm(minutes[-1]),
-        "next_departure": next_departure,
+        "next_departure": upcoming[0] if upcoming else None,
+        "upcoming_departures": upcoming,
         "total_departures": len(departure_times),
     }
 
@@ -275,6 +286,7 @@ async def build_metrobus_summary(day_type: str | None = None) -> dict[str, Any]:
 
     async def _compute_base() -> dict[str, Any]:
         sem = asyncio.Semaphore(4)
+        failed_lines: list[str] = []
 
         async def _load_line(code: str) -> tuple[str, list[str]]:
             async with sem:
@@ -283,6 +295,7 @@ async def build_metrobus_summary(day_type: str | None = None) -> dict[str, Any]:
                     rows = [dict(r) for r in (raw or [])]
                     return code, _extract_primary_direction_times(rows, effective_day)
                 except Exception as exc:
+                    failed_lines.append(code)
                     logger.warning(
                         "metrobus microbundler failed for %s: %s", code, type(exc).__name__
                     )
@@ -407,13 +420,23 @@ async def build_metrobus_summary(day_type: str | None = None) -> dict[str, Any]:
                 }
             )
 
-        return {
+        summary = {
             "day_type": effective_day,
             "generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "regimes_base": regimes_base,
             "lines_base": lines_base,
             "announcements": dedup_anns[:20],
+            "announcements_degraded": isinstance(announcements_res, BaseException),
+            "failed_lines": sorted(failed_lines),
         }
+        # A partial response must not replace a good cached timetable during refresh.
+        if (
+            failed_lines
+            or isinstance(line_results, BaseException)
+            or isinstance(announcements_res, BaseException)
+        ):
+            raise SkipCache(summary)
+        return summary
 
     base = await cache_get_or_fetch(
         cache_key,
@@ -440,20 +463,21 @@ async def build_metrobus_summary(day_type: str | None = None) -> dict[str, Any]:
             "min_interval_min": r["min_interval_min"],
             "max_interval_min": r["max_interval_min"],
             "is_night": r["is_night"],
-            "is_active_now": _in_window(r["_win_start"], r["_win_end"]),
+            "is_active_now": effective_day == default_day
+            and _in_window(r["_win_start"], r["_win_end"]),
         }
         for r in base["regimes_base"]
     ]
 
     lines_out = []
     for entry in base["lines_base"]:
-        mins: list[int] = entry.get("_minutes", [])
+        mins, clock = _service_clock(
+            entry["_minutes"], now_min if effective_day == default_day else None
+        )
         next_dep: str | None = None
-        for m in mins:
-            if m >= now_min:
-                next_dep = format_minutes_hhmm(m)
-                break
-        active_now = bool(mins and mins[0] <= now_min <= mins[-1])
+        if clock is not None:
+            next_dep = next((format_minutes_hhmm(m) for m in mins if m >= clock), None)
+        active_now = bool(mins and clock is not None and mins[0] <= clock <= mins[-1])
         lines_out.append(
             {
                 "route_code": entry["route_code"],
@@ -474,4 +498,6 @@ async def build_metrobus_summary(day_type: str | None = None) -> dict[str, Any]:
         "regimes": regimes_out,
         "lines": lines_out,
         "announcements": base["announcements"],
+        "announcements_degraded": base["announcements_degraded"],
+        "failed_lines": base["failed_lines"],
     }

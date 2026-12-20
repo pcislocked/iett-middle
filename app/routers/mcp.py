@@ -26,7 +26,6 @@ from app.services.cache import cache_get_stale_ok
 from app.services.metrobus_summary import (
     current_istanbul_day_and_minutes,
     group_departure_frequencies,
-    parse_time_to_minutes,
 )
 from app.services.notice_poller import GLOBAL_NOTICES_CACHE_KEY
 from app.services.ntcapi_client import ExternalNtcApiBudgetError, NtcApiError, request_surface
@@ -954,6 +953,8 @@ async def _execute_tool(
                 try:
                     arrs = await stops_router.fetch_stop_arrivals_data(code, via=None, force=False)
                     st["arrivals"] = [_enrich_arrival(_dump_item(a)) for a in arrs[:10]]
+                except ExternalNtcApiBudgetError:
+                    raise
                 except Exception as exc:
                     st["arrivals"] = []
                     st["arrivals_error"] = type(exc).__name__
@@ -961,6 +962,8 @@ async def _execute_tool(
                     try:
                         anns = await stops_router.fetch_stop_announcements_data(code)
                         st["announcements"] = [_dump_item(a) for a in anns[:5]]
+                    except ExternalNtcApiBudgetError:
+                        raise
                     except Exception:
                         st["announcements"] = []
             return st
@@ -1020,6 +1023,8 @@ async def _execute_tool(
                     try:
                         det = await stops_router.fetch_stop_detail_data(code)
                         st = _normalize_mcp_stop(det)
+                    except ExternalNtcApiBudgetError:
+                        raise
                     except Exception:
                         st = _normalize_mcp_stop({"stop_code": code, "stop_name": ""})
                 try:
@@ -1027,6 +1032,8 @@ async def _execute_tool(
                         code, via=via_code, force=False
                     )
                     st["arrivals"] = [_enrich_arrival(_dump_item(a)) for a in arrs[:15]]
+                except ExternalNtcApiBudgetError:
+                    raise
                 except Exception as exc:
                     st["arrivals"] = []
                     st["arrivals_error"] = type(exc).__name__
@@ -1034,6 +1041,8 @@ async def _execute_tool(
                     try:
                         anns = await stops_router.fetch_stop_announcements_data(code)
                         st["announcements"] = [_dump_item(a) for a in anns[:5]]
+                    except ExternalNtcApiBudgetError:
+                        raise
                     except Exception:
                         st["announcements"] = []
             return st
@@ -1076,6 +1085,8 @@ async def _execute_tool(
         async def _get_meta() -> list[dict[str, Any]]:
             try:
                 return [_dump_item(m) for m in await routes_router.get_route_metadata(route_code)]
+            except ExternalNtcApiBudgetError:
+                raise
             except Exception:
                 return []
 
@@ -1087,6 +1098,8 @@ async def _execute_tool(
                     _enrich_bus(_dump_item(b))
                     for b in await routes_router.fetch_route_buses_data(route_code)
                 ]
+            except ExternalNtcApiBudgetError:
+                raise
             except Exception as exc:
                 out["buses_error"] = type(exc).__name__
                 return []
@@ -1098,6 +1111,8 @@ async def _execute_tool(
                 return [
                     _dump_item(d) for d in await routes_router.fetch_route_schedule_data(route_code)
                 ]
+            except ExternalNtcApiBudgetError:
+                raise
             except Exception as exc:
                 out["schedule_error"] = type(exc).__name__
                 return []
@@ -1110,6 +1125,8 @@ async def _execute_tool(
                     _dump_item(a)
                     for a in await routes_router.fetch_route_announcements_data(route_code)
                 ]
+            except ExternalNtcApiBudgetError:
+                raise
             except Exception:
                 return []
 
@@ -1133,17 +1150,12 @@ async def _execute_tool(
                     by_dir.setdefault(d_code, []).append(t_str)
             directions_summary: dict[str, Any] = {}
             for d_code, times in sorted(by_dir.items()):
-                unique_sorted = sorted(
-                    {m: t for t in times if (m := parse_time_to_minutes(t)) is not None}.items()
-                )
-                ordered_times = [t for _, t in unique_sorted]
-                upcoming = [t for m, t in unique_sorted if m >= now_min][:next_n]
-                freq = group_departure_frequencies(ordered_times, now_minutes=now_min)
+                freq = group_departure_frequencies(times, now_minutes=now_min, next_limit=next_n)
                 directions_summary[d_code] = {
                     "total_departures": len(times),
                     "first_departure": freq["first_departure"],
                     "last_departure": freq["last_departure"],
-                    "upcoming_departures": upcoming,
+                    "upcoming_departures": freq["upcoming_departures"],
                     "frequency_bands": [
                         {k: v for k, v in b.items() if k != "times"} for b in freq["bands"][:8]
                     ],

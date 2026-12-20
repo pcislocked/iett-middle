@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.services import external_policy
+from app.services.cache import cache_hit_time
 
 
 @pytest.fixture
@@ -93,3 +94,21 @@ def test_home_bundle_returns_stops_nearby_routes_and_isolates_errors(client: Tes
 def test_home_bundle_excluded_from_external_public_rest():
     assert external_policy.is_external_rest_path_allowed("POST", "/v1/home/bundle", {}) is False
     assert external_policy.is_external_rest_path_allowed("GET", "/v1/home/bundle", {}) is False
+
+
+def test_bundle_preserves_each_stop_cache_timestamp(client: TestClient):
+    async def arrivals(code, **kwargs):
+        stamp = cache_hit_time.get()
+        assert isinstance(stamp, dict)
+        stamp["hit_time"] = 60 if code == "1234" else 120
+        return []
+
+    with (
+        patch("app.routers.stops.fetch_stop_arrivals_data", side_effect=arrivals),
+        patch("app.routers.home.get_stop_info_by_code", return_value={"stop_name": "A"}),
+    ):
+        stops = client.post("/v1/home/bundle", json={"stop_codes": ["1234", "5678"]}).json()[
+            "stops"
+        ]
+    assert stops["1234"]["arrivals_updated_at"] == "1970-01-01T00:01:00+00:00"
+    assert stops["5678"]["arrivals_updated_at"] == "1970-01-01T00:02:00+00:00"
