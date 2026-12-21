@@ -69,6 +69,7 @@ class Settings(BaseSettings):
     ntcapi_user_agent: str | None = None
     ntcapi_max_concurrency: int = 12
     ntcapi_min_interval: float = 0.08
+    ntcapi_burst_size: int = 8
     ntcapi_max_per_window: int = 180
     external_ntcapi_max_concurrency: int = 2
     external_ntcapi_max_per_window: int = 15

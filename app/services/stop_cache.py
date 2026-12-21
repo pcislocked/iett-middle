@@ -90,20 +90,12 @@ def get_db_connection() -> sqlite3.Connection:
     global _primary_conn, _initialized, _is_memory, _active_path, _fallback_reason
     conn = getattr(_local, "conn", None)
     if conn is not None and getattr(_local, "conn_gen", -1) == _conn_gen:
-        try:
-            conn.execute("SELECT 1;")
-            return conn
-        except Exception:
-            conn = None
+        return conn
 
     with _init_lock:
         conn = getattr(_local, "conn", None)
         if conn is not None and getattr(_local, "conn_gen", -1) == _conn_gen:
-            try:
-                conn.execute("SELECT 1;")
-                return conn
-            except Exception:
-                conn = None
+            return conn
 
         db_target = settings.stop_cache_path
         if not _initialized:
