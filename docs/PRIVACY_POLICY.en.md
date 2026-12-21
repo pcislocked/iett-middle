@@ -14,7 +14,7 @@ For the hosted service, pcislocked is the controller for the processing describe
 - The PWA requests stop, route, vehicle, announcement, and timetable data from the hosted iett-middle API.
 - Middle obtains data from IETT, IBB, and related official transit sources and may cache it for a bounded TTL.
 - The separate iett-hacs Home Assistant integration can connect directly from a Home Assistant host to upstream services. See the [HACS policy](https://github.com/pcislocked/iett-hacs/blob/master/docs/PRIVACY_POLICY.en.md).
-- X-API-Key and quota rules for REST and MCP consumers are described in the [public usage policy](../PUBLIC_USAGE_POLICY.txt).
+- X-API-Key and quota rules for REST and MCP consumers are described in the [public usage policy](../PUBLIC_USAGE_POLICY.md).
 
 ## 3. Data categories, collection methods, purposes, and legal bases
 

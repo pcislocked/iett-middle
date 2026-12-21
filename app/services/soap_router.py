@@ -11,7 +11,7 @@ Guiding Principles:
 4. Periodically probes direct connectivity (default 1h; configurable via
    SOAP_DIRECT_PROBE_INTERVAL) to switch back to direct as soon as reachable.
 5. Strictly throttles requests PER PROXY (minimum 2.0s interval + 45 req / 120s sliding window)
-   to protect each OpenWrt/residential gateway IP from upstream rate-limits or bans.
+   to protect each fallback relay gateway IP from upstream rate-limits or bans.
 6. Automatically balances load across available proxies (least-recently-used rotation)
    and isolates failing proxies with exponential cooldown (60s -> 180s -> 600s) without
    penalizing the pool on upstream 5xx responses over established TLS tunnels.
@@ -227,7 +227,7 @@ class SoapRouteManager:
                 )
                 raise IettApiError(
                     f"SOAP proxy pool rate limit exceeded ({max_per_window} req / {window_seconds:.0f}s per gateway). "
-                    "Protecting residential gateways."
+                    "Protecting fallback gateways."
                 )
 
             # Among candidates with quota, pick the least-recently-used (coldest gateway)
@@ -453,8 +453,8 @@ class SoapRouteManager:
         """Execute GET request with direct-first priority and shared proxy-pool fallback.
 
         Uses independent direct-health tracking and does not share SOAP's Layer7
-        throttle gate so geo-blocked IBB JSON endpoints (e.g. TKM traffic index)
-        fail over quickly to the residential TR proxy pool.
+        throttle gate so unreachable IBB JSON endpoints (e.g. TKM traffic index)
+        fail over quickly to the fallback relay pool.
         """
         proxy_urls = settings.effective_soap_proxy_urls
 

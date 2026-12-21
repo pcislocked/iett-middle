@@ -14,7 +14,7 @@ Barındırılan hizmet bakımından veri sorumlusu pcislocked'dır. İETT, İBB,
 - PWA, durak, hat, araç, duyuru ve tarife verisini barındırılan iett-middle API'sinden ister.
 - Middle, İETT, İBB ve ilgili resmi transit kaynaklarından gelen verileri sınırlı TTL ile önbellekleyebilir.
 - İett-hacs Home Assistant entegrasyonu PWA'dan ayrıdır ve Home Assistant makinesinden upstream uçlara doğrudan bağlanabilir. Ayrı açıklama için [HACS politikasına](https://github.com/pcislocked/iett-hacs/blob/master/docs/PRIVACY_POLICY.md) bakın.
-- REST ve MCP tüketicileri için X-API-Key ve kota kuralları [public usage policy](../PUBLIC_USAGE_POLICY.txt) içinde açıklanır.
+- REST ve MCP tüketicileri için X-API-Key ve kota kuralları [public usage policy](../PUBLIC_USAGE_POLICY.md) içinde açıklanır.
 
 ## 3. Toplanan ve işlenen veri kategorileri
 

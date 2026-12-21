@@ -1,5 +1,5 @@
 ﻿> **ℹ️ Kontrollü Dış API & Genel MCP Erişimi:**
-> `https://iett.pcislocked.net/v1/*` yalnızca resmi `iett-pwa` uygulaması için aynı-kaynak (same-origin) olarak çalışır. Dış yapay zeka asistanları için hız sınırlı Streamable HTTP MCP uç noktası (`https://iettapi.pcislocked.net/mcp` — rehber: `https://iettapi.pcislocked.net/llms.txt`), düşük hacimli topluluk/kişisel uygulamalar için ise kapsamlı `X-API-Key` REST erişimi sunulmaktadır ([PUBLIC_USAGE_POLICY.txt](./PUBLIC_USAGE_POLICY.txt)). Özel panolar veya yoğun sorgu yükleri için `iett-middle` reposunu kendi sunucunuzda self-host etmeniz önerilir.
+> `https://iett.pcislocked.net/v1/*` yalnızca resmi `iett-pwa` uygulaması için aynı-kaynak (same-origin) olarak çalışır. Dış yapay zeka asistanları için hız sınırlı Streamable HTTP MCP uç noktası (`https://iettapi.pcislocked.net/mcp` — rehber: `https://iettapi.pcislocked.net/llms.txt`), düşük hacimli topluluk/kişisel uygulamalar için ise kapsamlı `X-API-Key` REST erişimi sunulmaktadır ([PUBLIC_USAGE_POLICY.md](./PUBLIC_USAGE_POLICY.md)). Özel panolar veya yoğun sorgu yükleri için `iett-middle` reposunu kendi sunucunuzda self-host etmeniz önerilir.
 
 # iett-middle
 
@@ -28,7 +28,7 @@
 
 ### 🌟 Öne Çıkan Özellikler
 
-**Hangi erişim yolunu seçmeliyim?** Yapay zekâ asistanları için [MCP rehberini](./llms.txt), kişisel araçlar için [anahtar başvuru koşullarını](./PUBLIC_USAGE_POLICY.txt), kendi kurulumunuz veya PWA geliştirmesi için [örnek istekleri ve yanıt alanlarını](./docs/TRANSIT_API.md) kullanın. Home Assistant için [iett-hacs v2.1](https://github.com/pcislocked/iett-hacs) veriyi doğrudan kaynaklardan alır.
+**Hangi erişim yolunu seçmeliyim?** Yapay zekâ asistanları için [MCP rehberini](./llms.txt), kişisel araçlar için [anahtar başvuru koşullarını](./PUBLIC_USAGE_POLICY.md), kendi kurulumunuz veya PWA geliştirmesi için [örnek istekleri ve yanıt alanlarını](./docs/TRANSIT_API.md) kullanın. Home Assistant için [iett-hacs v2.1](https://github.com/pcislocked/iett-hacs) veriyi doğrudan kaynaklardan alır.
 
 Veri işleme, yerel PWA kayıtları, sunucu güvenlik logları ve KVKK başvuruları için [gizlilik politikasını](./docs/PRIVACY_POLICY.md) okuyun.
 
@@ -197,7 +197,7 @@ Backend component of a three-repository stack:
 
 Use the [transit API guide](./docs/TRANSIT_API.md) to choose between the 11 read-only MCP tools, scoped REST, and PWA endpoints. It covers Home bundle limits, partial responses, scheduled Metrobüs frequency and data freshness. [Home Assistant v2.1](https://github.com/pcislocked/iett-hacs) connects directly to upstream services.
 
-The open data license is unchanged. Free scoped keys let us limit each application's traffic independently. Unbounded retries can trigger upstream throttling or IP blocks affecting commuters and other community tools. See the [usage policy and key request process](./PUBLIC_USAGE_POLICY.txt).
+The open data license is unchanged. Free scoped keys let us limit each application's traffic independently. Unbounded retries can trigger upstream throttling or IP blocks affecting commuters and other community tools. See the [usage policy and key request process](./PUBLIC_USAGE_POLICY.md).
 
 See the [privacy policy](./docs/PRIVACY_POLICY.md) for browser data, server security logs, retention and data-subject requests.
 
@@ -236,7 +236,7 @@ uvicorn app.main:app --reload --port 8000
 
 Copy `.env.example` to `.env` and adjust as needed (`CACHE_TTL_FLEET=30`, `CACHE_TTL_ARRIVALS=30`, `CACHE_TTL_ROUTE_BUSES=15`, `STOP_CACHE_PATH=data/stops.db`, `VEHICLE_CACHE_PATH=data/vehicles.db`, optional `SOAP_PROXY_URLS`, `IBB_DATA_API_KEY`, `PORT=8000`). Keep credentials outside Git.
 
-For optional controlled external access and Streamable HTTP MCP (`/mcp`, `/llms.txt`, `/v1/policy`), see `ENABLE_EXTERNAL_API_SURFACE`, `ENABLE_MCP`, `EXTERNAL_POLICY_FILE` (template: [`external_policy.example.json`](./external_policy.example.json)), `TRUSTED_PROXY_IPS`, `TRUSTED_PWA_PROXY_IPS`, `ALLOW_LEGACY_KNOWN_CONSUMERS`, and `MCP_REQUIRE_API_KEY_FOR_FOREIGN` in [`.env.example`](./.env.example), plus the optional external proxy template in [`deploy/api-proxy/README.md`](./deploy/api-proxy/README.md) and [`PUBLIC_USAGE_POLICY.txt`](./PUBLIC_USAGE_POLICY.txt).
+For optional controlled external access and Streamable HTTP MCP (`/mcp`, `/llms.txt`, `/v1/policy`), see `ENABLE_EXTERNAL_API_SURFACE`, `ENABLE_MCP`, `EXTERNAL_POLICY_FILE` (template: [`external_policy.example.json`](./external_policy.example.json)), `TRUSTED_PROXY_IPS`, `TRUSTED_PWA_PROXY_IPS`, `ALLOW_LEGACY_KNOWN_CONSUMERS`, and `MCP_REQUIRE_API_KEY_FOR_FOREIGN` in [`.env.example`](./.env.example), plus the optional external proxy template in [`deploy/api-proxy/README.md`](./deploy/api-proxy/README.md) and [`PUBLIC_USAGE_POLICY.md`](./PUBLIC_USAGE_POLICY.md).
 
 ---
 

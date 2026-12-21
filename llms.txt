@@ -80,6 +80,6 @@ Data is sourced from Istanbul Metropolitan Municipality (IBB) / IETT under the I
 
 ## Docs
 
-- [Public Usage Policy](https://github.com/pcislocked/iett-middle/blob/master/PUBLIC_USAGE_POLICY.txt)
+- [Public Usage Policy](https://github.com/pcislocked/iett-middle/blob/master/PUBLIC_USAGE_POLICY.md)
 - [Upstream Proxy & Rate-Limit Notice](https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md)
 - [Repository](https://github.com/pcislocked/iett-middle)

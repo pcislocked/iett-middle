@@ -6,52 +6,52 @@
 
 ## 🇹🇷 Türkçe
 
-Bu bilgilendirme metni, İBB / İETT sunucularına (`api.ibb.gov.tr`, `ntcapi.iett.istanbul`, `iett.istanbul`) `iett-middle` servisinden doğrudan veya yalnızca SOAP için yetkili proxy ağ geçitlerinden yönlendirilen ağ istekleri (`User-Agent: iett-middle/... (+https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md; contact: admin@pcislocked.net)`, `From: admin@pcislocked.net`) için hazırlanmıştır.
+Bu bilgilendirme metni, İBB / İETT sunucularına (`api.ibb.gov.tr`, `tkmservices.ibb.gov.tr`, `ntcapi.iett.istanbul`, `iett.istanbul`) `iett-middle` servisinden doğrudan veya yetkili yedek ağ geçitleri üzerinden yönlendirilen ağ istekleri (`User-Agent: iett-middle/... (+https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md; contact: admin@pcislocked.net)`, `From: admin@pcislocked.net`) için hazırlanmıştır.
 
 ### 1. Bu İstekler Nedir?
 `iett-middle`, İstanbul Büyükşehir Belediyesi'nin [Açık Veri Portalı](https://data.ibb.gov.tr/) lisansı (CC BY 4.0) kapsamında geliştirilen açık kaynaklı, kâr amacı gütmeyen bir toplu taşıma API ve önbellekleme servisidir. [İETT PWA](https://github.com/pcislocked/iett-pwa) bu servisi kullanır. [Home Assistant entegrasyonu](https://github.com/pcislocked/iett-hacs) v2.1 ile kaynaklara doğrudan bağlanır.
 
-### 2. Neden Proxy / Konut Ağ Geçidi Kullanılıyor?
-Bulut veri merkezlerinden (örn. Avrupa sunucuları) belediye SOAP servislerine (`api.ibb.gov.tr`) yapılan doğrudan bağlantılarda zaman zaman yaşanan yurt dışı ağ tıkanıklıkları, coğrafi paket düşüşleri veya rota engellemeleri durumunda; hizmetin kesintiye uğramaması adına **yalnızca doğrudan SOAP bağlantısı başarısız olduğunda** ikincil Türkiye konut ağ geçitleri (proxy) yedek hat olarak devreye girer. `ntcapi.iett.istanbul` ve `iett.istanbul` istekleri hiçbir zaman bu proxy havuzundan yönlendirilmez; yalnızca doğrudan bağlantı kullanır.
+### 2. Neden Yedek Ağ Geçidi (Proxy) Kullanılıyor?
+Doğrudan bağlantılarda zaman zaman yaşanan geçici ağ tıkanıklıkları veya erişim kesintileri nedeniyle hizmetin aksamaması için, **yalnızca `api.ibb.gov.tr` ve `tkmservices.ibb.gov.tr` doğrudan erişimi başarısız olduğunda** yetkili yedek ağ geçitleri devreye girer. `ntcapi.iett.istanbul` ve `iett.istanbul` istekleri hiçbir zaman yedek ağ geçidi üzerinden yönlendirilmez; yalnızca doğrudan bağlantı kullanır.
 
 ### 3. Sunucu Yükünü Önleme & Katı Hız Sınırlamaları (Rate Limiting)
-İBB / İETT altyapısını ve aracı ağ geçitlerini korumak için sistemimiz son derece korumacı güvenlik kurallarıyla çalışır:
-* **Doğrudan Hat Önceliği:** Doğrudan SOAP bağlantısı düzenli aralıklarla test edilir; doğrudan erişim mümkün olduğu anda proxy kullanımı derhal durdurulur.
-* **NTCAPI varsayılanları.** En fazla 6 eşzamanlı istek, istekler arasında en az 250 ms ve 60 saniyede en fazla 90 istek. Dış REST/MCP trafiği bu bütçenin en fazla 2 eşzamanlı isteğini ve dakikada 15 isteğini kullanabilir. Bağlantı için 1,5 saniye, toplamda 4 saniye beklenir. HTTP 403/429 veya art arda üç bağlantı ya da zaman aşımı hatası 120 saniyelik duraklama başlatır.
-* **SOAP kota yanıtları.** HTTP 429 ve kota bildiren HTTP 500 `Policy Falsified` yanıtları ortak bekleme süresini başlatır. Varsa `Retry-After` dikkate alınır. Aynı istek başka bir proxy üzerinden tekrarlanmaz.
-* **Sıkı SOAP Proxy Aralık Kısıtı:** Yalnızca `api.ibb.gov.tr` SOAP yedek proxy havuzunda, proxy başına ardışık istekler arasında **en az 2 saniye** zorunlu bekleme, 2 dakikada **en fazla 45 istek** tavanı, en fazla 3 saniye kuyruk bekleme sınırı ve istek başına en fazla 2 proxy denemesi uygulanır.
-* **Agresif Önbellekleme & Kontrollü Dış Erişim:** Filo (30s), hat otobüsleri (15s + 90s stale), durak varışları (30s), hat üst verisi (6 saat) ve durak listeleri (24 saat) bellek içinde önbelleğe alınır. `iett.pcislocked.net/v1/*` yalnızca resmi PWA içindir; dış erişim yalnızca `iettapi.pcislocked.net` üzerinden kapsamlı `X-API-Key` REST erişimi ve hız sınırlı `/mcp` uç noktasıyla kontrollü olarak sunulur ([PUBLIC_USAGE_POLICY.txt](./PUBLIC_USAGE_POLICY.txt)).
+İBB / İETT altyapısını korumak için sistemimiz katı hız sınırları ve önbellekleme kurallarıyla çalışır:
+* **Doğrudan Hat Önceliği:** Doğrudan bağlantı düzenli aralıklarla yeniden kontrol edilir; doğrudan erişim mümkün olduğu anda yedek ağ geçidi kullanımı derhal durdurulur.
+* **NTCAPI sınırları:** En fazla **12** eşzamanlı istek, istekler arasında en az **80 ms** ve 60 saniyede en fazla **180 istek**. Dış REST/MCP trafiği bu bütçenin en fazla **2** eşzamanlı isteğini ve dakikada **15** isteğini kullanabilir. HTTP 403/429 veya art arda bağlantı/zaman aşımı hataları **120 saniyelik** otomatik duraklama başlatır.
+* **Kota yanıtlarına uyum:** HTTP 429 ve kota bildiren HTTP 500 `Policy Falsified` yanıtları ortak bekleme süresini başlatır. Varsa `Retry-After` dikkate alınır; aynı istek başka bir çıkış noktası üzerinden tekrarlanmaz.
+* **Yedek Hat Hız Sınırlaması:** Yedek ağ geçidi üzerinden yönlendirilen isteklerde çıkış noktası başına ardışık istekler arasında en az **2 saniye** bekleme ve 2 dakikalık pencerede en fazla **45 istek** sınırı uygulanır.
+* **Agresif Önbellekleme & Kontrollü Dış Erişim:** Filo (30s), trafik (30s), durak varışları (30s), hat otobüsleri (15s), duyurular (5 dk), sefer tarifeleri (1 saat), hat üst verisi (6 saat) ve durak listeleri (24 saat) bellek içinde önbelleğe alınır. `iett.pcislocked.net/v1/*` yalnızca resmi PWA içindir; dış erişim yalnızca `iettapi.pcislocked.net` üzerinden kapsamlı `X-API-Key` REST erişimi ve hız sınırlı `/mcp` uç noktasıyla kontrollü olarak sunulur ([PUBLIC_USAGE_POLICY.md](./PUBLIC_USAGE_POLICY.md)).
 
 ### 4. İletişim & Koordinasyon
 Trafik akışımızla ilgili herhangi bir teknik öneri, soru, hız ayarı veya kapatma talebiniz için doğrudan iletişime geçebilirsiniz:
 * **E-posta:** `admin@pcislocked.net`
 * **Depo:** [https://github.com/pcislocked/iett-middle](https://github.com/pcislocked/iett-middle)
-* **Kullanım Politikası:** [PUBLIC_USAGE_POLICY.txt](./PUBLIC_USAGE_POLICY.txt)
+* **Kullanım Politikası:** [PUBLIC_USAGE_POLICY.md](./PUBLIC_USAGE_POLICY.md)
 * **İletişim / Issues:** [https://github.com/pcislocked/iett-middle/issues](https://github.com/pcislocked/iett-middle/issues)
 
 ---
 
 ## 🇬🇧 English
 
-This notice clarifies incoming requests directed to IBB / IETT servers (`api.ibb.gov.tr`, `ntcapi.iett.istanbul`, `iett.istanbul`) originating directly from `iett-middle` or its authorized SOAP-only proxy relays (`User-Agent: iett-middle/... (+https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md; contact: admin@pcislocked.net)`, `From: admin@pcislocked.net`).
+This notice clarifies incoming requests directed to IBB / IETT servers (`api.ibb.gov.tr`, `tkmservices.ibb.gov.tr`, `ntcapi.iett.istanbul`, `iett.istanbul`) originating directly from `iett-middle` or its authorized fallback relays (`User-Agent: iett-middle/... (+https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md; contact: admin@pcislocked.net)`, `From: admin@pcislocked.net`).
 
 ### 1. What is this service?
 `iett-middle` is an open-source, non-commercial transit cache and API proxy under the Istanbul Metropolitan Municipality [Open Data License](https://data.ibb.gov.tr/license) (CC BY 4.0). It powers the [IETT PWA](https://github.com/pcislocked/iett-pwa). The [Home Assistant integration](https://github.com/pcislocked/iett-hacs) connects directly to upstream services as of v2.1.
 
-### 2. Why are requests routed via proxy?
-Due to transient inter-datacenter routing issues, European cloud packet drops, or upstream geo-filtering affecting `api.ibb.gov.tr` SOAP endpoints, fallback Turkish residential relays (proxies) are utilized **strictly for SOAP when direct connections fail**, ensuring high availability for public transit riders. Requests to `ntcapi.iett.istanbul` and `iett.istanbul` are never routed through this proxy pool and use direct connections only.
+### 2. Why are fallback relays used?
+To maintain availability during transient routing or connectivity failures, authorized fallback egress relays are used **strictly for `api.ibb.gov.tr` and `tkmservices.ibb.gov.tr` when direct connections fail**. Requests to `ntcapi.iett.istanbul` and `iett.istanbul` are never relayed and use direct connections only.
 
 ### 3. Server Protection & Strict Rate Limiting
-To ensure zero operational impact on IBB / IETT infrastructure:
-* **Direct-First Priority:** Direct SOAP connectivity is probed periodically; proxy routing is immediately vacated the moment direct connectivity is healthy.
-* **NTCAPI defaults.** Up to 6 simultaneous requests, at least 250 ms apart and at most 90 requests per rolling minute. Within that budget, external REST/MCP traffic gets at most 2 concurrent requests and 15 per minute. Timeouts are 1.5 seconds to connect and 4 seconds total. HTTP 403/429 or three consecutive connection or timeout failures trigger a 120-second pause.
-* **SOAP throttling.** HTTP 429 and rate-limit HTTP 500 `Policy Falsified` responses trigger shared backoff. The client takes `Retry-After` into account when present and stops trying other proxies for that request.
-* **Mandatory SOAP Proxy Spacing & Window Cap:** SOAP-only proxies enforce a mandatory **2.0-second spacing**, maximum **45 requests per 2-minute rolling window** per gateway, a 3.0s max queue wait cap, and max 2 proxy attempts per request.
-* **Aggressive In-Memory Caching & Controlled External Access:** Heavy TTL caching (15 seconds to 24 hours) shields upstream municipal servers from redundant queries. `iett.pcislocked.net/v1/*` remains strictly PWA-only, while external access is limited to controlled `X-API-Key` REST access and rate-limited `/mcp` on `iettapi.pcislocked.net` under [PUBLIC_USAGE_POLICY.txt](./PUBLIC_USAGE_POLICY.txt).
+To minimize operational impact on IBB / IETT infrastructure:
+* **Direct-First Priority:** Direct connectivity is probed periodically; fallback relays are immediately vacated as soon as direct connectivity is healthy.
+* **NTCAPI limits:** Up to **12** concurrent requests, at least **80 ms** apart, and at most **180 requests per rolling minute**. Within that budget, external REST/MCP traffic is capped at **2** concurrent requests and **15 per minute**. HTTP 403/429 or repeated connection/timeout failures trigger an automatic **120-second** cooldown.
+* **Upstream throttling compliance:** HTTP 429 and rate-limit HTTP 500 `Policy Falsified` responses trigger shared backoff. The client honors `Retry-After` when present and does not retry the same request across alternate egress paths.
+* **Fallback Relay Throttling:** Fallback relays enforce a minimum **2.0-second** spacing and a rolling cap of **45 requests per 2 minutes** per egress gateway.
+* **Aggressive In-Memory Caching & Controlled External Access:** Heavy TTL caching (15 seconds to 24 hours across live fleet, traffic, arrivals, announcements, schedules, route metadata, and stop catalogs) shields upstream municipal servers from redundant queries. `iett.pcislocked.net/v1/*` remains strictly PWA-only, while external access is limited to controlled `X-API-Key` REST access and rate-limited `/mcp` on `iettapi.pcislocked.net` under [PUBLIC_USAGE_POLICY.md](./PUBLIC_USAGE_POLICY.md).
 
 ### 4. Contact & Inquiries
 For operational inquiries, rate-limit adjustments, or takedown requests:
 * **Email:** `admin@pcislocked.net`
 * **Repository:** [https://github.com/pcislocked/iett-middle](https://github.com/pcislocked/iett-middle)
-* **Public Usage Policy:** [PUBLIC_USAGE_POLICY.txt](./PUBLIC_USAGE_POLICY.txt)
+* **Public Usage Policy:** [PUBLIC_USAGE_POLICY.md](./PUBLIC_USAGE_POLICY.md)
 * **Issues:** [https://github.com/pcislocked/iett-middle/issues](https://github.com/pcislocked/iett-middle/issues)

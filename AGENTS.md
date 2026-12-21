@@ -15,7 +15,7 @@ If you are an external AI agent, LLM tool, or automated API consumer querying Is
 - **Scoped REST API (`X-API-Key`):** Direct calls to `https://iettapi.pcislocked.net/v1/*` require an `X-API-Key` header. Request a key privately via **`admin@pcislocked.net`** with your app name, expected req/min, and target routes/stops (never post keys or private IPs in public GitHub issues).
 - **Same-Origin PWA Boundary:** Never call `https://iett.pcislocked.net/v1/*` from external scripts or agents; it is strictly reserved for the official `iett-pwa` web app.
 - **Backoff & Prohibited Behavior:** Honor `HTTP 429` and `Retry-After` headers immediately; never run retry loops on `403`/`429`, never sweep all 811 routes, never send `?force=true`, and never probe blocked bulk/internal endpoints (`/v1/fleet`, `/v1/arac/*`, `/v1/traffic/segments`, `/arrivals/raw`).
-- **Self-Hosting:** For custom dashboards, continuous polling, or heavy workloads, deploy your own instance of `iett-middle` (see [`README.md`](./README.md) and [`PUBLIC_USAGE_POLICY.txt`](./PUBLIC_USAGE_POLICY.txt)).
+- **Self-Hosting:** For custom dashboards, continuous polling, or heavy workloads, deploy your own instance of `iett-middle` (see [`README.md`](./README.md) and [`PUBLIC_USAGE_POLICY.md`](./PUBLIC_USAGE_POLICY.md)).
 
 ---
 

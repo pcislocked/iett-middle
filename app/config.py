@@ -206,7 +206,7 @@ class Settings(BaseSettings):
     app_version: str = "0.5.2.1"
     proxy_notice_url: str = "https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md"
     usage_policy_url: str = (
-        "https://github.com/pcislocked/iett-middle/blob/master/PUBLIC_USAGE_POLICY.txt"
+        "https://github.com/pcislocked/iett-middle/blob/master/PUBLIC_USAGE_POLICY.md"
     )
     contact_email: str | None = "admin@pcislocked.net"
 

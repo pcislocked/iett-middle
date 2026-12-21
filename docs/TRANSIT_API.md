@@ -4,7 +4,7 @@
 
 Durakta bekleyen yolcu için **tahmini varış**, ilk ve son sefer için **planlanan kalkış**, gün içindeki yoğunluğu karşılaştırmak için **sefer sıklığı** kullanın. Metrobüs özetindeki aralık, koridorun farklı noktalarından kalkan araçları birlikte değerlendirir. Belirli bir peronda aynı sıklıkta araç geçeceği anlamına gelmez.
 
-Yapay zekâ asistanları [MCP araçlarını](../llms.txt) kullanabilir. Kişisel uygulamanız için [kapsamı sınırlı ücretsiz anahtar](../PUBLIC_USAGE_POLICY.txt) isteyebilirsiniz. Ana sayfa paketi ve Metrobüs özeti resmi PWA'nın kendi kaynağından veya kendi Middle kurulumunuzdan kullanılabilir. Dış ağ geçidi bu iki ucu açmaz.
+Yapay zekâ asistanları [MCP araçlarını](../llms.txt) kullanabilir. Kişisel uygulamanız için [kapsamı sınırlı ücretsiz anahtar](../PUBLIC_USAGE_POLICY.md) isteyebilirsiniz. Ana sayfa paketi ve Metrobüs özeti resmi PWA'nın kendi kaynağından veya kendi Middle kurulumunuzdan kullanılabilir. Dış ağ geçidi bu iki ucu açmaz.
 
 ## Choose an access path
 
