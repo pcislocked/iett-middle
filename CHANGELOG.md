@@ -3,6 +3,12 @@
 All notable changes to iett-middle are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.5.2.1] - 2026-12-21
+
+- **App-Level Stdout Logging (`app/main.py`):** Attached a duplicate-safe `_AppStdoutHandler(sys.stdout)` (`INFO` level) to `logging.getLogger("app")` during `lifespan` startup (detecting any existing console `StreamHandler` subclass while ignoring `FileHandler`/in-memory capture handlers and preserving propagation to `watchdog_handler`), ensuring structured `home_bundle_complete` JSON logs reach `docker logs` and Better Stack.
+- **Stream Telemetry CORS Headers (`app/main.py`):** Exposed `X-IETT-Stream`, `X-IETT-Gov-State`, and `X-IETT-Stream-Busy` in REST `CORSMiddleware` `expose_headers` for cross-origin PWA clients.
+- **GHCR Dual Semver Tagging (`.github/workflows/docker.yml`):** Published both `:vX.Y.Z(.W)` and `:X.Y.Z(.W)` tags alongside `:latest` so 4-part patch releases (`v0.5.2.1`) and `v`-prefixed pulls resolve consistently.
+
 ## [0.5.2] - 2026-12-21
 
 - **Progressive NDJSON Home Stream (`POST /v1/home/bundle/stream`):** Added unbuffered line-by-line streaming (`application/x-ndjson`, `Cache-Control: no-cache, no-store, no-transform`, `X-Accel-Buffering: no`) emitting an immediate `meta` frame followed by slim `stop` (top 4 arrivals) and `route` (upcoming Istanbul departures) frames in completion order, protected by an ASGI-lifecycle-tracked `BUNDLE_MAX_ACTIVE_STREAMS=16` cap (`503 Retry-After: 2`), `16s` hard stream deadline, `BUNDLE_MAX_CONCURRENCY=12`, `240/minute` rate limit, and queued-task cancellation on disconnect. *(Requires `iett-pwa >= v0.5.2` for streaming; `POST /v1/home/bundle` remains available for zero-downtime rollout.)*

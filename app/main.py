@@ -122,6 +122,14 @@ class _AppStdoutHandler(logging.StreamHandler):  # type: ignore[type-arg]
     """Marker StreamHandler emitting `app.*` INFO records to container stdout."""
 
 
+def _is_console_stream_handler(handler: logging.Handler) -> bool:
+    if isinstance(handler, _AppStdoutHandler):
+        return True
+    if not isinstance(handler, logging.StreamHandler) or isinstance(handler, logging.FileHandler):
+        return False
+    return getattr(handler, "stream", None) in (sys.stdout, sys.stderr)
+
+
 def _configure_app_stdout_logging() -> None:
     """Ensure `app.*` INFO logs (e.g. home_bundle_complete) reach stdout without duplicating."""
     app_logger = logging.getLogger("app")
@@ -129,8 +137,7 @@ def _configure_app_stdout_logging() -> None:
         app_logger.setLevel(logging.INFO)
     root_logger = logging.getLogger()
     has_stream = any(
-        type(h) in (logging.StreamHandler, _AppStdoutHandler)
-        for h in (*app_logger.handlers, *root_logger.handlers)
+        _is_console_stream_handler(h) for h in (*app_logger.handlers, *root_logger.handlers)
     )
     if not has_stream:
         handler = _AppStdoutHandler(sys.stdout)
