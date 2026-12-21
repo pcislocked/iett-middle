@@ -131,18 +131,25 @@ def _dump(item: Any) -> dict[str, Any]:
     return {"value": item}
 
 
+_fetch_arrivals_sig_cache: tuple[Any, bool] = (None, False)
+
+
 async def _call_fetch_stop_arrivals(dcode: str) -> Any:
     """Invoke fetch_stop_arrivals_data with bundle_fast=True when supported (mock-safe)."""
+    global _fetch_arrivals_sig_cache  # noqa: PLW0603
     fn = stops_router.fetch_stop_arrivals_data
     target = getattr(fn, "side_effect", None)
     sig_fn = target if callable(target) else fn
-    try:
-        sig = inspect.signature(sig_fn)
-        supports_fast = "bundle_fast" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
-    except (TypeError, ValueError):
-        supports_fast = False
+    cached_fn, supports_fast = _fetch_arrivals_sig_cache
+    if sig_fn is not cached_fn:
+        try:
+            sig = inspect.signature(sig_fn)
+            supports_fast = "bundle_fast" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_fast = False
+        _fetch_arrivals_sig_cache = (sig_fn, supports_fast)
     if supports_fast:
         return await fn(dcode, via=None, force=False, bundle_fast=True)
     return await fn(dcode, via=None, force=False)
@@ -473,9 +480,6 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
 
             async def _run_stop(dcode: str) -> tuple[dict[str, Any], bool, bool]:
                 async with sem:
-                    if await request.is_disconnected():
-                        raise asyncio.CancelledError
-
                     was_warm = cache_is_warm(f"stops:arrivals:{dcode}")
                     detail_dict: dict[str, Any] | None = None
                     raw_arrivals: list[Any] = []
@@ -507,17 +511,19 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
                                 jitter=True,
                             )
                     else:
+                        if await request.is_disconnected():
+                            raise asyncio.CancelledError
                         try:
                             detail_dict = await stops_router.fetch_stop_detail_data(dcode)
                         except Exception as exc:
                             err_msg = type(exc).__name__
 
-                    if await request.is_disconnected():
-                        raise asyncio.CancelledError
-
-                    current = asyncio.current_task()
-                    if current is not None and not was_warm:
-                        task_in_upstream[current] = True  # type: ignore[index]
+                    if not was_warm:
+                        if await request.is_disconnected():
+                            raise asyncio.CancelledError
+                        current = asyncio.current_task()
+                        if current is not None:
+                            task_in_upstream[current] = True  # type: ignore[index]
 
                     stamp: dict[str, float] = {}
                     token = cache_hit_time.set(stamp)
@@ -544,15 +550,15 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
 
             async def _run_route(hat_kodu: str) -> tuple[dict[str, Any], bool, bool]:
                 async with sem:
-                    if await request.is_disconnected():
-                        raise asyncio.CancelledError
-
                     was_warm = cache_is_warm(f"routes:schedule:{hat_kodu}") and cache_is_warm(
                         f"routes:meta:{hat_kodu}"
                     )
-                    current = asyncio.current_task()
-                    if current is not None and not was_warm:
-                        task_in_upstream[current] = True  # type: ignore[index]
+                    if not was_warm:
+                        if await request.is_disconnected():
+                            raise asyncio.CancelledError
+                        current = asyncio.current_task()
+                        if current is not None:
+                            task_in_upstream[current] = True  # type: ignore[index]
 
                     metadata_list: list[dict[str, Any]] = []
                     schedule_list: list[Any] = []
@@ -583,12 +589,13 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
                     return frame, was_warm, err_msg is not None
 
             async def _run_official() -> tuple[dict[str, Any], bool, bool]:
-                if await request.is_disconnected():
-                    raise asyncio.CancelledError
                 was_warm = cache_is_warm("announcements:official:0")
-                current = asyncio.current_task()
-                if current is not None and not was_warm:
-                    task_in_upstream[current] = True  # type: ignore[index]
+                if not was_warm:
+                    if await request.is_disconnected():
+                        raise asyncio.CancelledError
+                    current = asyncio.current_task()
+                    if current is not None:
+                        task_in_upstream[current] = True  # type: ignore[index]
                 data = await _fetch_official_announcements_data()
                 frame = {"type": "official", "cached": was_warm, "data": data}
                 return frame, was_warm, data is None

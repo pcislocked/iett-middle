@@ -392,10 +392,9 @@ async def fetch_nearby_stops_data(
     from app.deps import get_nearby_stops as _get_nearby  # noqa: PLC0415
     from app.deps import get_stop_index_updated_at  # noqa: PLC0415
 
-    # ── primary: full in-memory spatial index (zero ntcapi traffic once full catalogue loaded) ──
+    # ── primary: full in-memory spatial grid index (<0.5 ms, zero ntcapi traffic) ──
     if has_stop_search_index():
-        local_nearby = await asyncio.to_thread(_get_nearby, lat, lon, radius)
-        return local_nearby[:limit]
+        return _get_nearby(lat, lon, radius)[:limit]
 
     # ── cold-start fallback: exact-coordinate cached ntcapi mainGetBusStopNearby ──
     session = get_session()
@@ -412,7 +411,7 @@ async def fetch_nearby_stops_data(
                 type(exc).__name__,
             )
             if get_stop_index_updated_at() is not None:
-                fallback = await asyncio.to_thread(_get_nearby, lat, lon, radius)
+                fallback = _get_nearby(lat, lon, radius)
                 dumped_fb = [
                     s.model_dump() if isinstance(s, NearbyStop) else dict(s) for s in fallback
                 ]

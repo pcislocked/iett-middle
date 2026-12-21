@@ -16,7 +16,7 @@ async def refresh_fleet_once() -> None:
     Safe to call concurrently — deps.ensure_fleet_fresh() deduplicates in-flight
     tasks so only one upstream call is ever in progress at a time.
     """
-    from app.deps import get_session, update_fleet  # noqa: PLC0415
+    from app.deps import get_session, update_fleet_async  # noqa: PLC0415
     from app.services.iett_client import IettApiError, IettClient  # noqa: PLC0415
 
     logger.debug("Fleet refresh triggered")
@@ -27,7 +27,7 @@ async def refresh_fleet_once() -> None:
         if not buses:
             logger.warning("Fleet refresh returned no usable buses, keeping current snapshot")
             return
-        update_fleet(buses)
+        await update_fleet_async(buses)
         logger.debug("Fleet snapshot updated: %d buses", len(buses))
     except IettApiError as exc:
         logger.warning("Fleet refresh failed: %s", exc)

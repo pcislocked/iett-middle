@@ -126,6 +126,7 @@ def get_governor_status(
         "throttle_window_seconds": int(throttle_window),
         "in_window_requests": in_window_requests,
         "max_per_window": max(1, int(settings.ntcapi_max_per_window)),
+        "burst_size": max(1, int(settings.ntcapi_burst_size)),
         "external_in_window_requests": sum(ts > rate_cutoff for ts in _ext_history),
         "external_max_per_window": max(1, int(settings.external_ntcapi_max_per_window)),
         "external_recent_throttles": sum(ts >= throttle_cutoff for ts in _ext_throttle_events),
@@ -316,6 +317,7 @@ async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
                     f"ntcapi outbound concurrency queue congested (exceeded {max_queue_wait:.1f}s cap)"
                 ) from exc
 
+        pwa_burst = max(1, int(settings.ntcapi_burst_size))
         while True:
             async with _gov_lock:
                 now = time.monotonic()
@@ -328,7 +330,29 @@ async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
                         f"ntcapi outbound rate limit budget exhausted ({max_per_window} req / {window:.0f}s)"
                     )
 
-                wait_sec = _gov_last_call + min_interval - now if min_interval else 0.0
+                if min_interval > 0.0:
+                    pwa_floor = now - (pwa_burst * min_interval)
+                    prev_slot = (
+                        pwa_floor if _gov_last_call == 0.0 else max(_gov_last_call, pwa_floor)
+                    )
+                    next_bucket_slot = prev_slot + min_interval
+                    if is_external:
+                        last_actual = _gov_history[-1] if _gov_history else None
+                        ready_at = max(
+                            next_bucket_slot,
+                            (last_actual + min_interval) if last_actual is not None else 0.0,
+                            (_gov_last_call + min_interval)
+                            if _gov_last_call > now - min_interval
+                            else 0.0,
+                        )
+                        wait_sec = ready_at - now
+                    else:
+                        wait_sec = next_bucket_slot - now
+                    scheduled_at = next_bucket_slot
+                else:
+                    scheduled_at = now
+                    wait_sec = 0.0
+
                 if deadline is not None and now + max(0.0, wait_sec) > deadline:
                     _record_throttle_event(now)
                     _gov_queue_timeout_events.append(now)
@@ -336,7 +360,7 @@ async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
                         f"ntcapi outbound pacing queue congested (exceeded {max_queue_wait:.1f}s cap)"
                     )
                 if wait_sec <= 0.0:
-                    _gov_last_call = now
+                    _gov_last_call = scheduled_at
                     _gov_history.append(now)
                     if is_external:
                         _ext_history.append(now)

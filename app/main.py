@@ -19,7 +19,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from slowapi.middleware import SlowAPIMiddleware
+from slowapi.middleware import _find_route_handler, _should_exempt, async_check_limits
+from starlette.datastructures import MutableHeaders
 
 from app.config import settings
 from app.deps import cancel_fleet_refresh_task, close_session, limiter, set_session
@@ -389,32 +390,99 @@ from app.services.ntcapi_client import ExternalNtcApiBudgetError  # noqa: E402
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_handler)  # pyright: ignore[reportArgumentType]
 app.add_exception_handler(ExternalNtcApiBudgetError, _external_budget_handler)
-app.add_middleware(SlowAPIMiddleware)
 
 
-@app.middleware("http")
-async def add_cache_timestamp_header(request: Request, call_next):
-    from app.services.cache import cache_hit_time
+class _SafeSlowAPIASGIMiddleware:
+    """Streaming-safe pure ASGI SlowAPI middleware.
 
-    container = {}
-    token = cache_hit_time.set(container)
-    try:
-        response = await call_next(request)
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        hit_time = container.get("hit_time")
-        if hit_time is None:
-            val = cache_hit_time.get()
-            if isinstance(val, (int, float)):
-                hit_time = val
-        if hit_time is not None:
-            iso_time = datetime.datetime.fromtimestamp(
-                hit_time, tz=datetime.timezone.utc
-            ).isoformat()
-            response.headers["X-IETT-Updated-At"] = iso_time
-        return response
-    finally:
-        cache_hit_time.reset(token)
+    Avoids Starlette BaseHTTPMiddleware stream piping and slowapi's built-in
+    SlowAPIASGIMiddleware bug where http.response.start is re-emitted on every
+    http.response.body chunk for multi-chunk streaming responses.
+    """
+
+    def __init__(self, app_asgi: Any) -> None:
+        self._app = app_asgi
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        _app = scope["app"]
+        app_limiter = _app.state.limiter
+        if not app_limiter.enabled:
+            await self._app(scope, receive, send)
+            return
+
+        handler = _find_route_handler(_app.routes, scope)
+        if _should_exempt(app_limiter, handler):
+            await self._app(scope, receive, send)
+            return
+
+        request = Request(scope, receive=receive, send=send)
+        error_response, should_inject_headers = await async_check_limits(
+            app_limiter, request, handler, _app
+        )
+        if error_response is not None:
+            await error_response(scope, receive, send)
+            return
+
+        if not should_inject_headers:
+            await self._app(scope, receive, send)
+            return
+
+        headers_injected = False
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            nonlocal headers_injected
+            if not headers_injected and message.get("type") == "http.response.start":
+                headers_injected = True
+                headers = MutableHeaders(scope=message)
+                view_rate_limit = getattr(request.state, "view_rate_limit", None)
+                if view_rate_limit is not None:
+                    app_limiter._inject_asgi_headers(headers, view_rate_limit)
+            await send(message)
+
+        await self._app(scope, receive, send_wrapper)
+
+
+class _SecurityAndCacheHeadersASGIMiddleware:
+    """Pure ASGI middleware attaching security headers and X-IETT-Updated-At without stream buffering."""
+
+    def __init__(self, app_asgi: Any) -> None:
+        self._app = app_asgi
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        from app.services.cache import cache_hit_time  # noqa: PLC0415
+
+        container: dict[str, Any] = {}
+        token = cache_hit_time.set(container)
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Content-Type-Options"] = "nosniff"
+                headers["X-Frame-Options"] = "DENY"
+                hit_time = container.get("hit_time")
+                if hit_time is None:
+                    val = cache_hit_time.get()
+                    if isinstance(val, (int, float)):
+                        hit_time = val
+                if hit_time is not None:
+                    iso_time = datetime.datetime.fromtimestamp(
+                        hit_time, tz=datetime.timezone.utc
+                    ).isoformat()
+                    headers["X-IETT-Updated-At"] = iso_time
+            await send(message)
+
+        try:
+            await self._app(scope, receive, send_wrapper)
+        finally:
+            cache_hit_time.reset(token)
 
 
 _HEALTH_PATHS = frozenset({"/health", "/healthz", "/v1/health"})
@@ -487,120 +555,168 @@ def _is_authorized_pwa_api_request(request: Request) -> bool:
     return True
 
 
-@app.middleware("http")
-async def enforce_internal_api_access(request: Request, call_next):  # noqa: C901, PLR0911
-    """Partition PWA vs external API/MCP surfaces, hide prod docs, and guard /health*."""
-    from app.deps import get_client_country, get_real_ip  # noqa: PLC0415
-    from app.services import external_policy  # noqa: PLC0415
-    from app.services.betterstack_ips import is_health_client_allowed  # noqa: PLC0415
-    from app.services.ntcapi_client import request_surface  # noqa: PLC0415
+class _InternalApiAccessASGIMiddleware:
+    """Pure ASGI middleware partitioning PWA vs external API/MCP surfaces, hiding prod docs, and guarding /health*."""
 
-    path = request.url.path
-    surface_token = request_surface.set("pwa")
-    try:
-        # 0. Hide OpenAPI / Swagger endpoints in production unless explicitly enabled
-        if (
-            path in _DOCS_PATHS
-            and settings.environment.lower() == "production"
-            and not settings.enable_docs
-        ):
-            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    def __init__(self, app_asgi: Any) -> None:
+        self._app = app_asgi
 
-        # 1. Health endpoints: continuously refreshed Better Stack probe IPs + private/internal IPs only
-        if path in _HEALTH_PATHS:
-            client_ip = get_real_ip(request)
-            if not is_health_client_allowed(client_ip):
-                return JSONResponse(status_code=403, content={"detail": "Forbidden"})
-            return await call_next(request)
+    async def __call__(  # noqa: C901, PLR0911
+        self, scope: dict[str, Any], receive: Any, send: Any
+    ) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
 
-        # 2. Public zero-upstream discovery endpoints
-        if path in _PUBLIC_DISCOVERY_PATHS and request.method in {"GET", "HEAD"}:
-            return await call_next(request)
+        from app.deps import get_client_country, get_real_ip  # noqa: PLC0415
+        from app.services import external_policy  # noqa: PLC0415
+        from app.services.betterstack_ips import is_health_client_allowed  # noqa: PLC0415
+        from app.services.ntcapi_client import request_surface  # noqa: PLC0415
 
-        # 3. Streamable HTTP MCP surface (handled directly by app.routers.mcp)
-        if path == "/mcp":
-            request_surface.set("external")
-            request.state.surface = "external"
-            return await call_next(request)
-
-        # 4. API endpoints (/v1/* and /time): PWA priority surface vs controlled external surface
-        if path.startswith("/v1/") or path == "/time":
-            if _is_authorized_pwa_api_request(request):
-                request.state.surface = "pwa"
-                request.state.rate_limit_key = get_real_ip(request)
-                return await call_next(request)
-
-            if not settings.enable_external_api_surface:
-                return external_policy.build_generic_403_response()
-
-            request_surface.set("external")
-            request.state.surface = "external"
-            client_ip = get_real_ip(request)
-            country = get_client_country(request)
-
-            principal, deny_status = external_policy.resolve_external_auth(
-                request,
-                client_ip=client_ip,
-                country=country,
-                transport="rest",
-            )
-            if deny_status == 429:
-                return external_policy.build_rate_limit_429_response(
-                    retry_after=60,
-                    message="Too many failed authentication attempts. Wait 60 seconds before retrying.",
-                )
-            if deny_status is not None or principal is None:
-                return external_policy.build_generic_403_response()
-
-            if not external_policy.is_external_rest_path_allowed(
-                request.method, path, request.query_params
+        request = Request(scope, receive=receive)
+        path = request.url.path
+        surface_token = request_surface.set("pwa")
+        try:
+            # 0. Hide OpenAPI / Swagger endpoints in production unless explicitly enabled
+            if (
+                path in _DOCS_PATHS
+                and settings.environment.lower() == "production"
+                and not settings.enable_docs
             ):
-                return external_policy.build_generic_403_response()
+                await JSONResponse(status_code=404, content={"detail": "Not Found"})(
+                    scope, receive, send
+                )
+                return
 
-            canonical_routes = external_policy.extract_canonical_routes_from_path(
-                path, request.query_params
-            )
-            if not external_policy.is_path_allowed_for_principal(principal, path, canonical_routes):
-                return external_policy.build_generic_403_response()
-
-            if canonical_routes:
-                from app.deps import check_routes_cardinality  # noqa: PLC0415
-
-                if not check_routes_cardinality(
-                    principal.principal_id,
-                    canonical_routes,
-                    limit=principal.distinct_routes_5m,
-                ):
-                    _log_throttled_rate_limit(
-                        request.method,
-                        path,
-                        principal.principal_id,
-                        f"{principal.distinct_routes_5m} distinct routes/5m",
+            # 1. Health endpoints: continuously refreshed Better Stack probe IPs + private/internal IPs only
+            if path in _HEALTH_PATHS:
+                client_ip = get_real_ip(request)
+                if not is_health_client_allowed(client_ip):
+                    await JSONResponse(status_code=403, content={"detail": "Forbidden"})(
+                        scope, receive, send
                     )
-                    return external_policy.build_rate_limit_429_response(
+                    return
+                await self._app(scope, receive, send)
+                return
+
+            # 2. Public zero-upstream discovery endpoints
+            if path in _PUBLIC_DISCOVERY_PATHS and request.method in {"GET", "HEAD"}:
+                await self._app(scope, receive, send)
+                return
+
+            # 3. Streamable HTTP MCP surface (handled directly by app.routers.mcp)
+            if path == "/mcp":
+                request_surface.set("external")
+                request.state.surface = "external"
+                await self._app(scope, receive, send)
+                return
+
+            # 4. API endpoints (/v1/* and /time): PWA priority surface vs controlled external surface
+            if path.startswith("/v1/") or path == "/time":
+                if _is_authorized_pwa_api_request(request):
+                    request.state.surface = "pwa"
+                    request.state.rate_limit_key = get_real_ip(request)
+                    await self._app(scope, receive, send)
+                    return
+
+                if not settings.enable_external_api_surface:
+                    await external_policy.build_generic_403_response()(scope, receive, send)
+                    return
+
+                request_surface.set("external")
+                request.state.surface = "external"
+                client_ip = get_real_ip(request)
+                country = get_client_country(request)
+
+                principal, deny_status = external_policy.resolve_external_auth(
+                    request,
+                    client_ip=client_ip,
+                    country=country,
+                    transport="rest",
+                )
+                if deny_status == 429:
+                    await external_policy.build_rate_limit_429_response(
                         retry_after=60,
-                        message="Too many distinct routes queried in a short window. Wait before retrying.",
+                        message="Too many failed authentication attempts. Wait 60 seconds before retrying.",
+                    )(scope, receive, send)
+                    return
+                if deny_status is not None or principal is None:
+                    await external_policy.build_generic_403_response()(scope, receive, send)
+                    return
+
+                if not external_policy.is_external_rest_path_allowed(
+                    request.method, path, request.query_params
+                ):
+                    await external_policy.build_generic_403_response()(scope, receive, send)
+                    return
+
+                canonical_routes = external_policy.extract_canonical_routes_from_path(
+                    path, request.query_params
+                )
+                if not external_policy.is_path_allowed_for_principal(
+                    principal, path, canonical_routes
+                ):
+                    await external_policy.build_generic_403_response()(scope, receive, send)
+                    return
+
+                if canonical_routes:
+                    from app.deps import check_routes_cardinality  # noqa: PLC0415
+
+                    if not check_routes_cardinality(
+                        principal.principal_id,
+                        canonical_routes,
+                        limit=principal.distinct_routes_5m,
+                    ):
+                        _log_throttled_rate_limit(
+                            request.method,
+                            path,
+                            principal.principal_id,
+                            f"{principal.distinct_routes_5m} distinct routes/5m",
+                        )
+                        await external_policy.build_rate_limit_429_response(
+                            retry_after=60,
+                            message="Too many distinct routes queried in a short window. Wait before retrying.",
+                        )(scope, receive, send)
+                        return
+
+                if not external_policy.check_principal_rpm(principal.principal_id, principal.rpm):
+                    _log_throttled_rate_limit(
+                        request.method, path, principal.principal_id, f"{principal.rpm}/minute"
                     )
+                    await external_policy.build_rate_limit_429_response(
+                        retry_after=60,
+                        message="External API rate limit exceeded. Wait 60 seconds before retrying.",
+                    )(scope, receive, send)
+                    return
 
-            if not external_policy.check_principal_rpm(principal.principal_id, principal.rpm):
-                _log_throttled_rate_limit(
-                    request.method, path, principal.principal_id, f"{principal.rpm}/minute"
-                )
-                return external_policy.build_rate_limit_429_response(
-                    retry_after=60,
-                    message="External API rate limit exceeded. Wait 60 seconds before retrying.",
-                )
+                request.state.external_principal = principal
+                request.state.rate_limit_key = principal.principal_id
+                if principal.auth_mode == "legacy_grace":
 
-            request.state.external_principal = principal
-            request.state.rate_limit_key = principal.principal_id
-            response = await call_next(request)
-            if principal.auth_mode == "legacy_grace":
-                external_policy.apply_legacy_deprecation_headers(response.headers, principal)
-            return response
+                    async def legacy_send_wrapper(message: dict[str, Any]) -> None:
+                        if message.get("type") == "http.response.start":
+                            external_policy.apply_legacy_deprecation_headers(
+                                MutableHeaders(scope=message), principal
+                            )
+                        await send(message)
 
-        return await call_next(request)
-    finally:
-        request_surface.reset(surface_token)
+                    await self._app(scope, receive, legacy_send_wrapper)
+                    return
+
+                await self._app(scope, receive, send)
+                return
+
+            await self._app(scope, receive, send)
+        finally:
+            request_surface.reset(surface_token)
+
+
+# Register pure ASGI middleware stack (Starlette add_middleware is LIFO, so execution order
+# outermost -> innermost is: _RestOnlyCORSMiddleware -> _InternalApiAccessASGIMiddleware ->
+# _SecurityAndCacheHeadersASGIMiddleware -> _SafeSlowAPIASGIMiddleware -> Router).
+app.add_middleware(_SafeSlowAPIASGIMiddleware)  # pyright: ignore[reportArgumentType]
+app.add_middleware(_SecurityAndCacheHeadersASGIMiddleware)  # pyright: ignore[reportArgumentType]
+app.add_middleware(_InternalApiAccessASGIMiddleware)  # pyright: ignore[reportArgumentType]
 
 
 class _RestOnlyCORSMiddleware:

@@ -36,10 +36,17 @@ _inflight: dict[str, asyncio.Future] = {}
 _hits: dict[str, int] = {}
 _misses: dict[str, int] = {}
 
-MAX_CACHE_SIZE = 3000
+MAX_CACHE_SIZE = 10000
 MAX_STATS_SIZE = 1000
 MAX_BG_REFRESH_TASKS = 16
 MAX_CONCURRENT_BG_REFRESH = 8
+_EPHEMERAL_EVICTION_PREFIXES = (
+    "stops:arrivals:",
+    "stops:nearby:",
+    "stops:search:",
+    "routes:buses:",
+    "routes:search:",
+)
 
 
 _SENSITIVE_KEY_PREFIXES = ("stops:nearby:", "stops:search:", "routes:search:")
@@ -141,11 +148,23 @@ async def cache_set(
             for k in expired:
                 _store.pop(k, None)
 
-            # If still too large, forcefully remove some elements in O(N) instead of O(N log N)
+            # If still too large, prefer evicting short-lived dynamic entries before long-TTL metadata
             if len(_store) >= MAX_CACHE_SIZE:
                 import itertools
 
-                to_remove = list(itertools.islice(_store.keys(), MAX_CACHE_SIZE // 10))
+                evict_quota = max(1, MAX_CACHE_SIZE // 10)
+                to_remove = list(
+                    itertools.islice(
+                        (k for k in _store if k.startswith(_EPHEMERAL_EVICTION_PREFIXES)),
+                        evict_quota,
+                    )
+                )
+                if len(to_remove) < evict_quota:
+                    already = set(to_remove)
+                    needed = evict_quota - len(to_remove)
+                    to_remove.extend(
+                        itertools.islice((k for k in _store if k not in already), needed)
+                    )
                 for k in to_remove:
                     _store.pop(k, None)
 
