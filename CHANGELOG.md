@@ -3,6 +3,13 @@
 All notable changes to iett-middle are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.5.2.3] - 2026-12-21
+
+- **Pure ASGI Middleware Stack & Stream Overhead Elimination (`app/main.py`, `app/routers/home.py`):** Replaced all 3 stacked `BaseHTTPMiddleware` layers (`SlowAPIMiddleware` and two `@app.middleware("http")` wrappers) with pure ASGI middleware (`_SafeSlowAPIASGIMiddleware`, `_SecurityAndCacheHeadersMiddleware`, `_InternalApiAccessMiddleware`) and removed redundant per-stop `request.is_disconnected()` polling inside `POST /v1/home/bundle/stream`, eliminating streaming pipe/GIL contention.
+- **2D Spatial Grid Nearby Stop Lookup (`app/deps.py`, `app/routers/stops.py`):** Added a pre-indexed `0.005°` (~550m) spatial cell grid over the 15k stop catalog for `get_nearby_stops()` with safe radius bounds (`NaN`/`inf`/large-radius handling) and removed `asyncio.to_thread` dispatch overhead on the warm path (`~23ms` → `<0.05ms` on ARM64).
+- **NTCAPI GCRA Burst Governor (`app/services/ntcapi_client.py`, `app/config.py`):** Upgraded internal PWA NTCAPI pacing to a GCRA token bucket (`NTCAPI_BURST_SIZE=8`, external/MCP isolated at `burst=1`), eliminating the `80ms` serial stagger on initial cold Home bursts while preserving average throughput limits.
+- **Off-Thread Fleet Prep & Cache Micro-Optimizations (`app/deps.py`, `app/services/fleet_poller.py`, `app/services/cache.py`, `app/services/stop_cache.py`):** Offloaded 7,000-vehicle snapshot serialization and key preparation to `asyncio.to_thread` before atomic dict swap (`update_fleet_async`), cached route-handler signature inspection, removed per-call `SELECT 1;` SQLite health probes, and tuned `MAX_CACHE_SIZE` eviction (`10,000`).
+
 ## [0.5.2.1] - 2026-12-21
 
 - **App-Level Stdout Logging (`app/main.py`):** Attached a duplicate-safe `_AppStdoutHandler(sys.stdout)` (`INFO` level) to `logging.getLogger("app")` during `lifespan` startup (detecting any existing console `StreamHandler` subclass while ignoring `FileHandler`/in-memory capture handlers and preserving propagation to `watchdog_handler`), ensuring structured `home_bundle_complete` JSON logs reach `docker logs` and Better Stack.
