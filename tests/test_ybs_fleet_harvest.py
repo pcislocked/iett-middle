@@ -213,3 +213,77 @@ def test_partial_freshness_guard_rejects_over_12h_stale_midnight_and_missing_tim
     assert bus is not None
     assert bus["latitude"] == pytest.approx(41.0600)
     assert bus["accessible"] is True
+
+
+@pytest.mark.asyncio
+async def test_home_stream_and_bus_lookup_work_when_full_fleet_endpoint_is_down(client):
+    """When FiloDurum_json is down (0 buses in _fleet), Home stream & stop/bus lookups stay healthy."""
+    from app.services import fleet_poller
+    from app.services.iett_client import IettApiError
+
+    deps.clear_fleet_store()
+    assert deps.get_fleet_snapshot() == []
+    assert deps.get_fleet_updated_at() is None
+
+    # Simulate FiloDurum_json returning HTTP error / empty snapshot
+    mock_iett = MagicMock()
+    mock_iett.get_all_buses = AsyncMock(side_effect=IettApiError("500 Policy Falsified"))
+    with patch("app.services.iett_client.IettClient", return_value=mock_iett):
+        await fleet_poller.refresh_fleet_once()
+
+    assert deps.get_fleet_snapshot() == []
+    assert deps.get_fleet_updated_at() is None
+
+    raw_items = [
+        {
+            "hatkodu": "500T",
+            "hatadi": "TUZLA - CEVİZLİBAĞ",
+            "dakika": "3",
+            "saat": "17:03",
+            "kapino": "O-2211",
+            "son_konum": "29.0884,41.0912",
+            "son_hiz": "42",
+            "son_konum_saati": "2026-12-21 17:00:00",
+            "usb": "1",
+            "wifi": "0",
+            "klima": "1",
+            "engelli": "1",
+        }
+    ]
+    with (
+        patch(
+            "app.routers.home.get_stop_info_by_code",
+            return_value={"stop_name": "KAVACIK", "direction": "CEVİZLİBAĞ"},
+        ),
+        patch(
+            "app.routers.stops.ntcapi_client.get_stop_arrivals",
+            AsyncMock(return_value=raw_items),
+        ),
+        patch("app.routers.stops.get_session", return_value=MagicMock()),
+        patch("app.routers.home.cache_get_stale_ok", new=AsyncMock(return_value=[])),
+    ):
+        resp = client.post(
+            "/v1/home/bundle/stream",
+            json={"stop_codes": ["301341"], "include_global_notices": False},
+        )
+        assert resp.status_code == 200
+        assert '"type":"stop"' in resp.text
+        assert '"500T"' in resp.text
+
+        # Follow-up StopPage arrivals works from warm cache even with empty full fleet
+        arr_resp = client.get("/v1/stops/301341/arrivals")
+        assert arr_resp.status_code == 200
+        assert arr_resp.json()[0]["kapino"] == "O-2211"
+
+    # Harvested YBS bus is now queryable via /v1/fleet/{kapino} even while FiloDurum_json is down!
+    bus_resp = client.get("/v1/fleet/O-2211")
+    assert bus_resp.status_code == 200
+    assert bus_resp.json()["route_code"] == "500T"
+
+    # Subsequent empty FiloDurum_json poll must NOT wipe harvested YBS buses
+    mock_iett.get_all_buses = AsyncMock(return_value=[])
+    with patch("app.services.iett_client.IettClient", return_value=mock_iett):
+        await fleet_poller.refresh_fleet_once()
+    assert deps.find_bus_in_fleet("O-2211")[0] is not None
+    # And fleet:stale watchdog timestamp remains None (not masked)
+    assert deps.get_fleet_updated_at() is None
