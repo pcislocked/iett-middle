@@ -3,6 +3,15 @@
 All notable changes to iett-middle are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.5.2] - 2026-12-21
+
+- **Progressive NDJSON Home Stream (`POST /v1/home/bundle/stream`):** Added unbuffered line-by-line streaming (`application/x-ndjson`, `Cache-Control: no-cache, no-store, no-transform`, `X-Accel-Buffering: no`) emitting an immediate `meta` frame followed by slim `stop` (top 4 arrivals) and `route` (upcoming Istanbul departures) frames in completion order, protected by an ASGI-lifecycle-tracked `BUNDLE_MAX_ACTIVE_STREAMS=16` cap (`503 Retry-After: 2`), `16s` hard stream deadline, `BUNDLE_MAX_CONCURRENCY=12`, `240/minute` rate limit, and queued-task cancellation on disconnect. *(Requires `iett-pwa >= v0.5.2` for streaming; `POST /v1/home/bundle` remains available for zero-downtime rollout.)*
+- **Full-in-Cache, Slim-on-Wire & Zero-Waste Upstream Warming:**
+  - Full canonical stop arrivals, full multi-day schedules, and warm 15k catalog stop details (`fetch_stop_detail_data` RAM fast-path) are cached server-side so follow-up `StopPage` / `RoutePage` clicks hit RAM in ~1–3 ms; `GET /v1/routes/{hat_kodu}/schedule?lite=1` now projects upcoming departures at read time without trimming the cached schedule.
+  - Offloaded `bundle_fast` missing plate lookups (`get_bus_location`) and unresolved route names to bounded non-blocking background warmers (with read-time destination repair on `StopPage`), cutting cold-stop synchronous NTCAPI calls from `3` to `1`.
+  - Harvested valid Istanbul-bounded live bus positions from `ntcapi_ybs` stop arrivals into `_fleet` (`is_full_snapshot=False`) with `O(M)` incremental indexing, an O(1) `_route_name_cache`, strict timestamp freshness checks resilient to midnight rollovers and `>12h` `FiloDurum_json` outages, and untouched `_fleet_updated_at` so `fleet:stale` watchdog alerts stay accurate.
+- **Relaxed Internal NTCAPI Governor & Stream Observability:** Raised internal PWA `ntcapi` defaults (`concurrency 6→12`, `min_interval 0.25s→0.08s`, `max_per_window 90→180/60s`, `max_queue_wait 3.0s→4.0s`) while keeping external/MCP strictly isolated (`2` / `15`), added single-line `home_bundle_complete` and `ntcapi_upstream_block` JSON logs, and exposed rolling 5-minute `ntcapi_governor` and `bundle_stream` counters under `GET /health`.
+
 ## [0.5.1.1] - 2026-12-21
 
 - Routed `TrafficClient` (`tkmservices.ibb.gov.tr`) requests through `soap_router.get()` with fast direct-first failover and shared TR proxy-pool fallback (`SOAP_PROXY_URLS`), resolving 15-second timeouts on `GET /v1/traffic/index` and MCP `get_traffic_index` from non-Turkey hosts.
