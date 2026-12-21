@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from app.config import settings
 from app.deps import (
     get_plate_by_kapino,
+    get_route_name_in_memory,
     get_session,
     get_stop_info_by_code,
     has_stop_search_index,
@@ -22,17 +23,18 @@ from app.deps import (
     record_plate_mapping,
     record_stops_batch,
     search_stops_in_memory,
+    update_fleet,
 )
-from app.models.bus import Arrival
+from app.models.bus import Arrival, BusPosition
 from app.models.canonical import CanonicalArrival
 from app.models.route import Announcement
 from app.models.stop import NearbyStop, StopDetail, StopInfo, StopSearchResult
 from app.services import normalizers, ntcapi_client, stop_cache
-from app.services.cache import SkipCache, cache_force_refresh, cache_get_or_fetch
+from app.services.cache import SkipCache, cache_force_refresh, cache_get_or_fetch, cache_peek_fresh
 from app.services.iett_client import IettApiError, IettClient
 from app.services.ntcapi_client import ExternalNtcApiBudgetError, NtcApiError, request_surface
 from app.utils.http import call_optional_async
-from app.utils.search_normalize import compact_key, score_match, tokenize
+from app.utils.search_normalize import compact_key, score_match, tokenize, turkish_upper
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +42,215 @@ router = APIRouter()
 
 _arrivals_force_last: dict[str, float] = {}
 _MAX_FORCE_TRACKED = 5000
+
+_plate_bg_inflight: set[str] = set()
+_plate_bg_tasks: set[asyncio.Task[None]] = set()
+_plate_bg_sem: asyncio.Semaphore | None = None
+_plate_bg_sem_loop: asyncio.AbstractEventLoop | None = None
+_plate_bg_sem_limit: int = 0
+_route_name_bg_inflight: set[str] = set()
+_route_name_bg_tasks: set[asyncio.Task[None]] = set()
+
+
+def _get_plate_bg_sem() -> asyncio.Semaphore:
+    global _plate_bg_sem, _plate_bg_sem_loop, _plate_bg_sem_limit  # noqa: PLW0603
+    loop = asyncio.get_running_loop()
+    limit = max(1, int(settings.plate_bg_enrich_concurrency))
+    if _plate_bg_sem is None or _plate_bg_sem_loop is not loop or _plate_bg_sem_limit != limit:
+        _plate_bg_sem = asyncio.Semaphore(limit)
+        _plate_bg_sem_loop = loop
+        _plate_bg_sem_limit = limit
+    return _plate_bg_sem
+
+
+def _enqueue_plate_enrichment(kapinos: list[str]) -> int:
+    """Schedule bounded non-blocking plate lookups to warm vehicles.db & in-memory maps."""
+    if not kapinos:
+        return 0
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return 0
+
+    max_queue = max(1, int(settings.plate_bg_enrich_queue_max))
+    scheduled = 0
+    for k in kapinos:
+        clean_k = k.strip()
+        if not clean_k or clean_k in _plate_bg_inflight:
+            continue
+        if len(_plate_bg_inflight) >= max_queue or len(_plate_bg_tasks) >= max_queue:
+            break
+        if get_plate_by_kapino(clean_k):
+            continue
+
+        _plate_bg_inflight.add(clean_k)
+
+        async def _worker(kapino: str = clean_k) -> None:
+            try:
+                async with _get_plate_bg_sem():
+                    # Re-check after waiting for semaphore
+                    if get_plate_by_kapino(kapino):
+                        return
+                    status = ntcapi_client.get_governor_status()
+                    if status.get("cooldown_active"):
+                        return
+                    session = get_session()
+                    loc = await asyncio.wait_for(
+                        ntcapi_client.get_bus_location(kapino, session), timeout=1.8
+                    )
+                    if loc and loc.get("plate"):
+                        record_plate_mapping(kapino, loc["plate"])
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Background plate enrichment skipped for %s: %s", kapino, exc)
+            finally:
+                _plate_bg_inflight.discard(kapino)
+
+        task = asyncio.create_task(_worker())
+        _plate_bg_tasks.add(task)
+        task.add_done_callback(_plate_bg_tasks.discard)
+        scheduled += 1
+    return scheduled
+
+
+def _enqueue_route_name_enrichment(route_codes: list[str]) -> int:
+    """Schedule bounded background destination lookups so StopPage reads get full destinations."""
+    if not route_codes:
+        return 0
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return 0
+
+    max_queue = 32
+    scheduled = 0
+    for rc in route_codes:
+        clean_rc = turkish_upper(rc.strip())
+        if not clean_rc or clean_rc in _route_name_bg_inflight:
+            continue
+        if len(_route_name_bg_inflight) >= max_queue or len(_route_name_bg_tasks) >= max_queue:
+            break
+        if _lookup_warm_route_name(clean_rc):
+            continue
+
+        _route_name_bg_inflight.add(clean_rc)
+
+        async def _worker(code: str = clean_rc) -> None:
+            try:
+                async with _get_plate_bg_sem():
+                    if _lookup_warm_route_name(code):
+                        return
+                    client = IettClient(get_session())
+
+                    async def _fetch_name() -> str:
+                        res = await client.search_routes(code)
+                        for r in res:
+                            if r.hat_kodu.upper() == code.upper():
+                                cleaned = normalizers.arrivals.clean_destination(r.name)
+                                if cleaned:
+                                    return cleaned
+                        raise SkipCache("")
+
+                    await asyncio.wait_for(
+                        cache_get_or_fetch(
+                            f"routes:name:{code}",
+                            86400,
+                            _fetch_name,
+                            stale_ttl=settings.cache_stale_ttl,
+                            jitter=True,
+                        ),
+                        timeout=3.0,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Background route name enrichment skipped for %s: %s", code, exc)
+            finally:
+                _route_name_bg_inflight.discard(code)
+
+        task = asyncio.create_task(_worker())
+        _route_name_bg_tasks.add(task)
+        task.add_done_callback(_route_name_bg_tasks.discard)
+        scheduled += 1
+    return scheduled
+
+
+async def cancel_plate_enrichment_tasks() -> None:
+    """Cancel and drain any pending background plate & route-name warmer tasks (lifespan / tests)."""
+    tasks = list(_plate_bg_tasks) + list(_route_name_bg_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _plate_bg_tasks.clear()
+    _plate_bg_inflight.clear()
+    _route_name_bg_tasks.clear()
+    _route_name_bg_inflight.clear()
+
+
+def _harvest_ybs_buses_to_fleet(canonical: list[CanonicalArrival]) -> int:
+    """Harvest valid live bus positions from ntcapi ybs stop arrivals into the fleet store."""
+    harvested: list[BusPosition] = []
+    seen: set[str] = set()
+    for arr in canonical:
+        kapino = arr.get("kapino")
+        lat = arr.get("lat")
+        lon = arr.get("lon")
+        if not kapino or kapino in seen or lat is None or lon is None:
+            continue
+        # Reject null-island / out-of-Istanbul coordinates
+        if not (40.5 <= lat <= 41.7 and 27.5 <= lon <= 30.0):
+            continue
+        seen.add(kapino)
+        amenities = arr.get("amenities")
+        route_code = (arr.get("route_code") or "").strip() or None
+        last_seen = str(arr.get("last_seen_ts") or "").strip()
+        harvested.append(
+            BusPosition(
+                kapino=kapino,
+                plate=arr.get("plate") or get_plate_by_kapino(kapino),
+                latitude=lat,
+                longitude=lon,
+                speed=arr.get("speed_kmh"),
+                last_seen=last_seen,
+                route_code=route_code,
+                accessible=amenities.get("accessible") if isinstance(amenities, dict) else None,
+                has_usb=amenities.get("usb") if isinstance(amenities, dict) else None,
+                has_wifi=amenities.get("wifi") if isinstance(amenities, dict) else None,
+                is_air_conditioned=amenities.get("ac") if isinstance(amenities, dict) else None,
+            )
+        )
+    if harvested:
+        update_fleet(harvested, is_full_snapshot=False)
+    return len(harvested)
+
+
+def _lookup_warm_route_name(rc: str) -> str | None:
+    """Resolve route display name from warm in-memory caches without upstream I/O."""
+    rc_norm = turkish_upper(rc.strip())
+    cached_name = cache_peek_fresh(f"routes:name:{rc_norm}")
+    if not isinstance(cached_name, str) or not cached_name:
+        cached_name = cache_peek_fresh(f"routes:name:{rc}")
+    if isinstance(cached_name, str) and cached_name:
+        return cached_name
+    cached_meta = cache_peek_fresh(f"routes:meta:{rc_norm}")
+    if isinstance(cached_meta, list) and cached_meta:
+        first = cached_meta[0]
+        raw_name = (
+            first.get("direction_name")
+            if isinstance(first, dict)
+            else getattr(first, "direction_name", None)
+        )
+        cleaned = normalizers.arrivals.clean_destination(raw_name)
+        if cleaned:
+            return cleaned
+    mem_route_name = get_route_name_in_memory(rc_norm)
+    if mem_route_name:
+        cleaned = normalizers.arrivals.clean_destination(mem_route_name)
+        if cleaned:
+            return cleaned
+    return None
 
 
 def _reset_arrivals_force_cooldown() -> None:
@@ -334,8 +545,16 @@ async def fetch_stop_arrivals_data(
     *,
     via: str | None = None,
     force: bool = False,
+    bundle_fast: bool = False,
 ) -> list[Arrival]:
-    """Fetch live bus arrivals for stop *dcode* with optional *via* filter and cooldown-guarded force."""
+    """Fetch live bus arrivals for stop *dcode* with optional *via* filter and cooldown-guarded force.
+
+    When *bundle_fast* is True (Home bundle hydration), synchronous destination SOAP lookups and
+    synchronous `get_bus_location` plate enrichment are kept off the critical path: warm RAM caches
+    are used immediately and missing plates are queued to the bounded background plate warmer.
+    Full canonical stop arrivals and harvested YBS fleet positions are still cached completely so
+    follow-up StopPage reads hit warm RAM cache in ~1-3 ms.
+    """
     dcode = dcode.strip()
     key = f"stops:arrivals:{dcode}" + (f":via:{via}" if via else "")
 
@@ -347,6 +566,9 @@ async def fetch_stop_arrivals_data(
         try:
             raw_items = await ntcapi_client.get_stop_arrivals(dcode, session)
             canonical = [normalizers.arrivals.from_ntcapi_ybs(r) for r in raw_items]
+
+            # Zero-waste harvesting: feed valid live bus positions from ybs into the fleet store
+            _harvest_ybs_buses_to_fleet(canonical)
 
             missing_routes = list(
                 {
@@ -360,32 +582,46 @@ async def fetch_stop_arrivals_data(
                 }
             )
             route_names: dict[str, str] = {}
-            client = IettClient(session)
+            unresolved_routes: list[str] = []
+            for rc in missing_routes:
+                warm = _lookup_warm_route_name(rc)
+                if warm:
+                    route_names[rc] = warm
+                else:
+                    unresolved_routes.append(rc)
 
-            async def _resolve_route(rc: str):
-                async def _fetch_name() -> str:
-                    res = await client.search_routes(rc)
-                    for r in res:
-                        if r.hat_kodu.upper() == rc.upper():
-                            cleaned = normalizers.arrivals.clean_destination(r.name)
-                            if cleaned:
-                                return cleaned
-                    raise SkipCache("")
+            if unresolved_routes and bundle_fast:
+                _enqueue_route_name_enrichment(unresolved_routes)
+            elif unresolved_routes and not bundle_fast:
+                client = IettClient(session)
 
-                try:
-                    name: str = await cache_get_or_fetch(
-                        f"routes:name:{rc}",
-                        86400,
-                        _fetch_name,
-                        stale_ttl=settings.cache_stale_ttl,
-                        jitter=True,
-                    )
-                    route_names[rc] = name
-                except Exception as e:
-                    logger.warning("Failed to fetch route name for %s: %s", rc, e)
+                async def _resolve_route(rc: str):
+                    rc_norm = turkish_upper(rc.strip())
 
-            if missing_routes:
-                await asyncio.gather(*[_resolve_route(rc) for rc in missing_routes])
+                    async def _fetch_name() -> str:
+                        res = await client.search_routes(rc)
+                        for r in res:
+                            if turkish_upper(r.hat_kodu) == rc_norm:
+                                cleaned = normalizers.arrivals.clean_destination(r.name)
+                                if cleaned:
+                                    return cleaned
+                        raise SkipCache("")
+
+                    try:
+                        name: str = await cache_get_or_fetch(
+                            f"routes:name:{rc_norm}",
+                            86400,
+                            _fetch_name,
+                            stale_ttl=settings.cache_stale_ttl,
+                            jitter=True,
+                        )
+                        route_names[rc] = name
+                    except Exception as e:
+                        logger.warning("Failed to fetch route name for %s: %s", rc, e)
+
+                await asyncio.gather(*[_resolve_route(rc) for rc in unresolved_routes])
+
+            if route_names:
                 for a in canonical:
                     dest = a.get("destination")
                     rc = a.get("route_code")
@@ -398,34 +634,33 @@ async def fetch_stop_arrivals_data(
                         if enriched:
                             a["destination"] = enriched
 
-            for a in canonical:
-                d = a.get("destination")
-                if d and normalizers.arrivals.is_destination_incomplete(d):
-                    a["destination"] = re.sub(r"^[\s-]+|[\s-]+$", "", d).strip()
-
             missing_plates = [
                 k
                 for a in canonical
                 if (k := a.get("kapino")) and not a.get("plate") and not get_plate_by_kapino(k)
             ]
 
-            async def _resolve_plate(k: str) -> None:
-                try:
-                    loc = await asyncio.wait_for(
-                        ntcapi_client.get_bus_location(k, session), timeout=1.5
-                    )
-                    if loc and loc.get("plate"):
-                        record_plate_mapping(k, loc["plate"])
-                except Exception as exc:
-                    logger.debug("Failed to resolve plate for %s: %s", k, exc)
-
             if missing_plates and request_surface.get() == "pwa":
                 max_enrich = max(0, int(settings.arrivals_plate_enrichment_max))
                 unique_missing = sorted(set(missing_plates))[:max_enrich]
                 if unique_missing:
-                    await asyncio.gather(
-                        *[_resolve_plate(k) for k in unique_missing], return_exceptions=True
-                    )
+                    if bundle_fast:
+                        _enqueue_plate_enrichment(unique_missing)
+                    else:
+
+                        async def _resolve_plate(k: str) -> None:
+                            try:
+                                loc = await asyncio.wait_for(
+                                    ntcapi_client.get_bus_location(k, session), timeout=1.5
+                                )
+                                if loc and loc.get("plate"):
+                                    record_plate_mapping(k, loc["plate"])
+                            except Exception as exc:
+                                logger.debug("Failed to resolve plate for %s: %s", k, exc)
+
+                        await asyncio.gather(
+                            *[_resolve_plate(k) for k in unique_missing], return_exceptions=True
+                        )
 
             for a in canonical:
                 k = a.get("kapino")
@@ -513,11 +748,22 @@ async def fetch_stop_arrivals_data(
             jitter=False,
         )
 
+    # Repair any incomplete destination cached during a bundle_fast pass when serving
+    # full StopPage reads (using warm RAM routes:name / routes:meta / fleet cache with 0 network I/O),
+    # and strip any still-residual leading/trailing hyphens only at final output construction.
     result = []
     for a in arrivals_data:
         kapino = a.get("kapino")
         plate = a.get("plate") or (get_plate_by_kapino(kapino) if kapino else None)
-        result.append(Arrival.model_validate({**a, "plate": plate}))
+        dest = a.get("destination")
+        rc = a.get("route_code")
+        if rc and (not dest or normalizers.arrivals.is_destination_incomplete(dest)):
+            warm_dest = _lookup_warm_route_name(str(rc))
+            if warm_dest:
+                dest = warm_dest
+        if dest and normalizers.arrivals.is_destination_incomplete(dest):
+            dest = re.sub(r"^[\s-]+|[\s-]+$", "", str(dest)).strip()
+        result.append(Arrival.model_validate({**a, "plate": plate, "destination": dest or ""}))
     return result
 
 
@@ -585,8 +831,24 @@ async def fetch_stop_detail_data(dcode: str) -> dict[str, Any]:
     key = f"stops:detail:{dcode}"
 
     async def _fetch() -> dict[str, Any]:
-        client = IettClient(get_session())
         cached_stop = get_stop_info_by_code(dcode)
+        # Fast path from warm 15k in-memory stop catalogue (0 upstream HTML scrape calls)
+        if (
+            cached_stop
+            and cached_stop.get("stop_name")
+            and cached_stop.get("latitude") not in (None, 0.0)
+            and cached_stop.get("longitude") not in (None, 0.0)
+        ):
+            return {
+                "dcode": dcode,
+                "name": cached_stop["stop_name"],
+                "latitude": cached_stop["latitude"],
+                "longitude": cached_stop["longitude"],
+                "direction": cached_stop.get("direction"),
+                "district": cached_stop.get("district"),
+            }
+
+        client = IettClient(get_session())
         try:
             detail = await client.get_stop_detail(dcode)
         except IettApiError as exc:

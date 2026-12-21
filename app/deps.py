@@ -13,7 +13,7 @@ import re
 import time
 from collections import OrderedDict, deque
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -184,6 +184,8 @@ _fleet_refresh_task: asyncio.Task | None = None
 # kapino (upper) → last known route_code (survives when bus parks / goes offline)
 _kapino_last_route: dict[str, str] = {}
 _kapino_updated_at: dict[str, float] = {}
+_route_name_cache: dict[str, str] = {}
+_last_fleet_eviction_mono: float = 0.0
 
 
 _known_plate_mappings: dict[str, str] = {}
@@ -191,15 +193,24 @@ _known_plate_mappings: dict[str, str] = {}
 
 def clear_fleet_store() -> None:
     """Clear all in-memory fleet state (used for test teardown)."""
-    global _fleet_updated_at, _fleet_updated_at_mono
+    global _fleet_updated_at, _fleet_updated_at_mono, _last_fleet_eviction_mono
     _fleet_updated_at = _fleet_updated_at_mono = None
+    _last_fleet_eviction_mono = 0.0
     _fleet.clear()
     _clean_fleet.clear()
     _plate_fleet.clear()
     _trail.clear()
     _kapino_last_route.clear()
     _kapino_updated_at.clear()
+    _route_name_cache.clear()
     _known_plate_mappings.clear()
+
+
+def get_route_name_in_memory(route_code: str) -> str | None:
+    """O(1) lookup of a cached route display name learned from fleet updates."""
+    if not route_code:
+        return None
+    return _route_name_cache.get(route_code.strip().upper())
 
 
 def get_fleet_snapshot() -> list[dict[str, Any]]:
@@ -422,9 +433,75 @@ def get_last_route_by_kapino(kapino: str) -> str | None:
     return _kapino_last_route.get(kapino.upper())
 
 
+_ISTANBUL_TZ = timezone(timedelta(hours=3))
+
+
+def _parse_last_seen_epoch(
+    raw: Any, *, anchor_epoch: float | None = None
+) -> tuple[float | None, bool]:
+    """Parse an IETT bus `last_seen` timestamp into `(utc_epoch, is_time_only)`.
+
+    Time-only strings ("HH:MM:SS" / "HH:MM") represent live observations that cannot
+    originate hours in the future: we select the latest Istanbul calendar-day candidate
+    `<= anchor_epoch + 300s` (5-min clock-skew margin), handling both 23:59 <-> 00:01
+    midnight rollovers and >12h FiloDurum outages cleanly.
+    """
+    if not raw or not isinstance(raw, str):
+        return None, False
+    s = raw.strip()
+    if not s:
+        return None, False
+    if len(s) <= 8 and ":" in s and "-" not in s and "/" not in s:
+        parts = s.split(":")
+        try:
+            hh = int(parts[0])
+            mm = int(parts[1])
+            ss = int(parts[2]) if len(parts) >= 3 else 0
+            anchor = anchor_epoch if anchor_epoch is not None else time.time()
+            anchor_dt = datetime.fromtimestamp(anchor, _ISTANBUL_TZ)
+            base_day = anchor_dt.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+            candidates = (
+                base_day - timedelta(days=1),
+                base_day,
+                base_day + timedelta(days=1),
+            )
+            not_future = [dt for dt in candidates if dt.timestamp() <= anchor + 300.0]
+            best = max(not_future, key=lambda dt: dt.timestamp()) if not_future else candidates[0]
+            return best.timestamp(), True
+        except (ValueError, IndexError):
+            return None, False
+    try:
+        dt = datetime.fromisoformat(s.replace(" ", "T"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_ISTANBUL_TZ)
+        return dt.timestamp(), False
+    except ValueError:
+        return None, False
+
+
+def _is_partial_observation_stale(prev_last_seen: Any, incoming_last_seen: Any) -> bool:
+    """Return True if a partial update must NOT overwrite *prev*'s coordinates/movement.
+
+    - Explicitly dated timestamps are compared strictly (any older timestamp is rejected, even >12h).
+    - Time-only timestamps are anchored to `max(time.time(), prev_ts)` (not >5 min in future) so
+      both midnight rollovers (23:59 vs 00:01) and live YBS updates during >12h FiloDurum outages
+      resolve to the right Istanbul calendar day.
+    - Unverifiable/missing incoming timestamps cannot overwrite a timestamped existing position.
+    """
+    prev_ts, _ = _parse_last_seen_epoch(prev_last_seen)
+    if prev_ts is None:
+        return False
+    anchor = max(time.time(), prev_ts)
+    incoming_ts, _ = _parse_last_seen_epoch(incoming_last_seen, anchor_epoch=anchor)
+    if incoming_ts is None:
+        # Unverifiable partial observation: metadata enrichment only, never overwrite position.
+        return True
+    return incoming_ts < prev_ts
+
+
 def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> None:  # noqa: C901
-    """Called by the background poller.  Updates fleet dict and trail deques."""
-    global _fleet_updated_at, _fleet_updated_at_mono  # noqa: PLW0603
+    """Called by the background poller or partial harvesters. Updates fleet dict and trail deques."""
+    global _fleet_updated_at, _fleet_updated_at_mono, _last_fleet_eviction_mono  # noqa: PLW0603
     from app.config import settings  # noqa: PLC0415
 
     # Max trail entries = (trail_minutes * 60) / poll_interval, rounded up
@@ -433,9 +510,52 @@ def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> Non
         int(settings.fleet_trail_minutes * 60 / settings.fleet_poll_interval) + 1,
     )
 
+    touched_kapinos: list[str] = []
+    old_plates: dict[str, str] = {}
+
     for b in buses:
         k = b.kapino
         prev = _fleet.get(k)
+        dumped = b.model_dump()
+
+        # Freshness guard for partial updates (e.g. ntcapi_ybs stop arrival harvesting):
+        # never overwrite a newer/timestamped fleet position with an older or unverifiable
+        # observation, while still allowing missing plate or amenity fields to be backfilled.
+        if not is_full_snapshot and prev is not None:
+            if _is_partial_observation_stale(prev.get("last_seen"), dumped.get("last_seen")):
+                updated_prev = dict(prev)
+                changed = False
+                if not updated_prev.get("plate") and dumped.get("plate"):
+                    updated_prev["plate"] = dumped["plate"]
+                    changed = True
+                for field in (
+                    "operator_id",
+                    "operator_name",
+                    "vehicle_brand",
+                    "model_year",
+                    "vehicle_type",
+                    "seating_capacity",
+                    "full_capacity",
+                    "accessible",
+                    "has_usb",
+                    "has_wifi",
+                    "has_bicycle_rack",
+                    "is_air_conditioned",
+                    "garage_code",
+                    "garage_name",
+                    "vehicle_software_version",
+                ):
+                    if updated_prev.get(field) is None and dumped.get(field) is not None:
+                        updated_prev[field] = dumped[field]
+                        changed = True
+                if changed:
+                    _fleet[k] = updated_prev
+                    touched_kapinos.append(k)
+                continue
+
+        if prev is not None and prev.get("plate"):
+            old_plates[k] = str(prev["plate"])
+
         prev_lat = prev.get("latitude") if prev is not None else None
         prev_lon = prev.get("longitude") if prev is not None else None
         # Append previous position to trail when bus actually moved
@@ -456,7 +576,6 @@ def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> Non
             )
         elif k not in _trail:
             _trail[k] = deque(maxlen=max_entries)
-        dumped = b.model_dump()
         if prev is not None:
             if not dumped.get("plate") and prev.get("plate"):
                 dumped["plate"] = prev["plate"]
@@ -510,23 +629,32 @@ def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> Non
                 if dumped.get(field) is None and prev.get(field) is not None:
                     dumped[field] = prev[field]
         _fleet[k] = dumped
+        touched_kapinos.append(k)
         # Persist last known route even when bus later goes offline / parks
         if b.route_code:
-            _kapino_last_route[k.upper()] = b.route_code.strip().upper()
+            rc_upper = b.route_code.strip().upper()
+            _kapino_last_route[k.upper()] = rc_upper
+            rname = dumped.get("route_name")
+            if isinstance(rname, str) and rname.strip() and len(_route_name_cache) < 5000:
+                _route_name_cache[rc_upper] = rname.strip()
 
         _kapino_updated_at[k] = time.monotonic()
 
-    # Evict buses not seen in 24 hours (86400 seconds)
+    # Evict buses not seen in 24 hours (86400 seconds).
+    # Only scan the entire fleet on full snapshots or at most once per 60s during partial updates.
     now = time.monotonic()
-    expired = [k for k, ts in _kapino_updated_at.items() if now - ts > 86400]
-    for k in expired:
-        _kapino_updated_at.pop(k, None)
-        _fleet.pop(k, None)
-        _trail.pop(k, None)
-        _kapino_last_route.pop(k.upper(), None)
-        clean_exp = re.sub(r"[^A-Z0-9]", "", k.upper())
-        if clean_exp:
-            _known_plate_mappings.pop(clean_exp, None)
+    expired: list[str] = []
+    if is_full_snapshot or (now - _last_fleet_eviction_mono) >= 60.0:
+        _last_fleet_eviction_mono = now
+        expired = [k for k, ts in _kapino_updated_at.items() if now - ts > 86400]
+        for k in expired:
+            _kapino_updated_at.pop(k, None)
+            _fleet.pop(k, None)
+            _trail.pop(k, None)
+            _kapino_last_route.pop(k.upper(), None)
+            clean_exp = re.sub(r"[^A-Z0-9]", "", k.upper())
+            if clean_exp:
+                _known_plate_mappings.pop(clean_exp, None)
 
     if is_full_snapshot:
         current_kapinos = {b.kapino for b in buses}
@@ -537,24 +665,44 @@ def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> Non
         _fleet_updated_at = datetime.now(UTC)
         _fleet_updated_at_mono = now
 
-    # Rebuild O(1) clean lookup dictionaries
-    new_clean_fleet: dict[str, dict[str, Any]] = {}
-    new_plate_fleet: dict[str, dict[str, Any]] = {}
-    for k, b_dict in _fleet.items():
-        clean_k = re.sub(r"[^A-Z0-9]", "", k.upper())
-        if clean_k:
-            new_clean_fleet[clean_k] = b_dict
-        pl = b_dict.get("plate")
-        if pl:
-            clean_pl = re.sub(r"[^A-Z0-9]", "", str(pl).upper())
-            if clean_pl:
-                new_plate_fleet[clean_pl] = b_dict
+    if not is_full_snapshot and not expired:
+        # O(M) incremental index update for partial harvests (avoids O(N_fleet) regex rebuilds).
+        for k in touched_kapinos:
+            b_dict = _fleet.get(k)
+            if b_dict is None:
+                continue
+            clean_k = re.sub(r"[^A-Z0-9]", "", k.upper())
+            if clean_k:
+                _clean_fleet[clean_k] = b_dict
+            prev_pl = old_plates.get(k)
+            new_pl = b_dict.get("plate")
+            if prev_pl and prev_pl != new_pl:
+                clean_old = re.sub(r"[^A-Z0-9]", "", prev_pl.upper())
+                if clean_old and _plate_fleet.get(clean_old, {}).get("kapino") == k:
+                    _plate_fleet.pop(clean_old, None)
+            if new_pl:
+                clean_pl = re.sub(r"[^A-Z0-9]", "", str(new_pl).upper())
+                if clean_pl:
+                    _plate_fleet[clean_pl] = b_dict
+    else:
+        # Rebuild O(1) clean lookup dictionaries for full snapshots or after 24h eviction.
+        new_clean_fleet: dict[str, dict[str, Any]] = {}
+        new_plate_fleet: dict[str, dict[str, Any]] = {}
+        for k, b_dict in _fleet.items():
+            clean_k = re.sub(r"[^A-Z0-9]", "", k.upper())
+            if clean_k:
+                new_clean_fleet[clean_k] = b_dict
+            pl = b_dict.get("plate")
+            if pl:
+                clean_pl = re.sub(r"[^A-Z0-9]", "", str(pl).upper())
+                if clean_pl:
+                    new_plate_fleet[clean_pl] = b_dict
 
-    # Mutate in place so callers importing _clean_fleet by reference see live updates.
-    _clean_fleet.clear()
-    _clean_fleet.update(new_clean_fleet)
-    _plate_fleet.clear()
-    _plate_fleet.update(new_plate_fleet)
+        # Mutate in place so callers importing _clean_fleet by reference see live updates.
+        _clean_fleet.clear()
+        _clean_fleet.update(new_clean_fleet)
+        _plate_fleet.clear()
+        _plate_fleet.update(new_plate_fleet)
 
     # Populate persistent vehicle cache only with new or changed kapino <-> plate pairs
     new_pairs: list[dict[str, Any]] = []

@@ -309,8 +309,12 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         pass
 
     await cancel_fleet_refresh_task()
+    from app.routers.home import cancel_home_stream_bg_tasks  # noqa: PLC0415
+    from app.routers.stops import cancel_plate_enrichment_tasks  # noqa: PLC0415
     from app.services.cache import cancel_background_tasks  # noqa: PLC0415
 
+    await cancel_home_stream_bg_tasks()
+    await cancel_plate_enrichment_tasks()
     await cancel_background_tasks()
     await close_session()
     from app.services import stop_cache, vehicle_cache  # noqa: PLC0415
@@ -764,7 +768,8 @@ async def health(request: Request):
     fleet_updated = get_fleet_updated_at()
     status_str = "ok" if is_healthy else "degraded"
 
-    from app.services import stop_cache, vehicle_cache  # noqa: PLC0415
+    from app.routers.home import get_bundle_stream_stats  # noqa: PLC0415
+    from app.services import ntcapi_client, stop_cache, vehicle_cache  # noqa: PLC0415
     from app.services.telegram_reporter import TelegramReporter  # noqa: PLC0415
 
     watchdog_monitor = getattr(request.app.state, "watchdog", None)
@@ -807,6 +812,8 @@ async def health(request: Request):
             "stops": stop_cache_info,
         },
         "watchdog": watchdog_status,
+        "ntcapi_governor": ntcapi_client.get_governor_status(),
+        "bundle_stream": get_bundle_stream_stats(),
         "mcp": mcp.get_mcp_stats(),
     }
 

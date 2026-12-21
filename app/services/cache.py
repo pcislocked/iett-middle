@@ -98,6 +98,26 @@ async def cache_get_stale_ok(key: str) -> Any | None:
     return None
 
 
+def cache_is_warm(key: str) -> bool:
+    """Read-only synchronous check whether *key* is currently within fresh or stale TTL."""
+    entry = _store.get(key)
+    if entry is None:
+        return False
+    _, _, stale_exp, _ = entry
+    return time.monotonic() < stale_exp
+
+
+def cache_peek_fresh(key: str) -> Any | None:
+    """Read-only synchronous peek of a cached value without mutating stats or hit_time."""
+    entry = _store.get(key)
+    if entry is None:
+        return None
+    value, _, stale_exp, _ = entry
+    if time.monotonic() < stale_exp:
+        return value
+    return None
+
+
 async def cache_set(
     key: str, value: Any, ttl: int, stale_ttl: int = 0, jitter: bool = False
 ) -> None:
