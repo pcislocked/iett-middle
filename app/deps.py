@@ -782,7 +782,7 @@ def _apply_prepared_fleet(
     # Populate persistent vehicle cache only with new or changed kapino <-> plate pairs
     new_pairs: list[dict[str, Any]] = []
     for k, _k_upper, clean_k, _dumped, _lat, _lon, _rc, raw_plate, norm_p, clean_p in prepared:
-        if not raw_plate or not norm_p:
+        if not raw_plate or not norm_p or clean_plate_by_k.get(k) != clean_p:
             continue
         if clean_k and clean_p and _known_plate_mappings.get(clean_k) != norm_p:
             _known_plate_mappings[clean_k] = norm_p
@@ -1156,7 +1156,7 @@ def get_nearby_stops(lat: float, lon: float, radius_m: float = 500.0) -> list[di
     phi1 = math.radians(lat)
     cos_phi1 = math.cos(phi1)
     out: list[dict[str, Any]] = []
-    if _stop_grid and math.isfinite(radius_m):
+    if _stop_grid and radius_m <= 50_000.0:
         safe_radius = radius_m * 1.01
         dlat = safe_radius / _METERS_PER_LAT_DEG
         dlon = safe_radius / (_METERS_PER_LAT_DEG * max(0.05, abs(cos_phi1)))
@@ -1190,7 +1190,11 @@ def get_nearby_stops(lat: float, lon: float, radius_m: float = 500.0) -> list[di
                     sin_dphi = math.sin(dphi * 0.5)
                     sin_dlam = math.sin(dlam * 0.5)
                     a = sin_dphi * sin_dphi + cos_phi1 * cos_phi2 * sin_dlam * sin_dlam
-                    d = _R_EARTH * 2 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - min(1.0, a))))
+                    d = (
+                        _R_EARTH
+                        * 2
+                        * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - min(1.0, a))))
+                    )
                     if d <= radius_m:
                         out.append({**s, "distance_m": round(d, 1)})
     else:

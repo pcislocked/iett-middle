@@ -73,12 +73,11 @@ class TestMid1PureAsgiMiddleware:
         assert resp.text == "chunk-1\nchunk-2\nchunk-3\n"
         assert "x-ratelimit-limit" in {k.lower() for k in resp.headers}
 
-    def test_security_headers_and_stream_response_intact(self) -> None:
+    def test_security_headers_and_stream_response_intact(self, client: TestClient) -> None:
         with (
             patch("app.routers.home.get_stop_info_by_code", return_value={"stop_name": "TEST"}),
             patch("app.routers.stops.fetch_stop_arrivals_data", new=AsyncMock(return_value=[])),
             patch("app.routers.home.cache_get_stale_ok", new=AsyncMock(return_value=[])),
-            TestClient(app) as client,
         ):
             resp = client.post(
                 "/v1/home/bundle/stream",
@@ -149,6 +148,8 @@ class TestMid2SpatialGridNearby:
             assert deps.get_nearby_stops(41.0, 29.0, float("nan")) == []
             all_inf = deps.get_nearby_stops(41.0, 29.0, float("inf"))
             assert len(all_inf) == len(deps._stop_index)
+            all_extreme = deps.get_nearby_stops(41.0, 29.0, 1e308)
+            assert len(all_extreme) == len(deps._stop_index)
 
             # Deferred coordinate backfill on a previously coordinate-less stop enters _stop_grid
             deps.record_stops_batch(
@@ -315,13 +316,16 @@ class TestMid4UpdateFleetAsync:
             last_seen="2026-12-21 12:00:00",
             has_usb=True,
         )
-        with patch("app.services.vehicle_cache.upsert_vehicles_batch", MagicMock()):
+        upsert_mock = MagicMock()
+        with patch("app.services.vehicle_cache.upsert_vehicles_batch", upsert_mock):
             deps.update_fleet([fresh], is_full_snapshot=True)
+            upsert_mock.reset_mock()
             deps.update_fleet([stale_partial], is_full_snapshot=False)
             assert deps._fleet["B-777"]["plate"] == "34 HO 1000"
             assert deps._fleet["B-777"]["has_usb"] is True
             assert "34HO1000" in deps._plate_fleet
             assert "34OLD99" not in deps._plate_fleet
+            upsert_mock.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_update_fleet_async_respects_monkeypatched_update_fleet(self) -> None:
@@ -352,7 +356,5 @@ class TestMid5CacheEvictionPriority:
         for i in range(5):
             assert await cache.cache_get(f"stops:detail:{i}") is not None
         assert await cache.cache_get("routes:meta:500T") is not None
-        remaining_arrivals = [
-            k for k in cache._store if k.startswith("stops:arrivals:")
-        ]
+        remaining_arrivals = [k for k in cache._store if k.startswith("stops:arrivals:")]
         assert len(remaining_arrivals) == 4

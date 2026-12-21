@@ -337,10 +337,10 @@ async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
                     )
                     next_bucket_slot = prev_slot + min_interval
                     if is_external:
-                        last_actual = _gov_history[-1] if _gov_history else 0.0
+                        last_actual = _gov_history[-1] if _gov_history else None
                         ready_at = max(
                             next_bucket_slot,
-                            (last_actual + min_interval) if last_actual else 0.0,
+                            (last_actual + min_interval) if last_actual is not None else 0.0,
                             (_gov_last_call + min_interval)
                             if _gov_last_call > now - min_interval
                             else 0.0,
