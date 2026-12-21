@@ -437,13 +437,14 @@ _ISTANBUL_TZ = timezone(timedelta(hours=3))
 
 
 def _parse_last_seen_epoch(
-    raw: Any, *, reference_epoch: float | None = None
+    raw: Any, *, anchor_epoch: float | None = None
 ) -> tuple[float | None, bool]:
     """Parse an IETT bus `last_seen` timestamp into `(utc_epoch, is_time_only)`.
 
-    Time-only strings ("HH:MM:SS" / "HH:MM") are resolved against the nearest plausible
-    Istanbul calendar day relative to *reference_epoch* (handling 23:59 <-> 00:01 midnight
-    rollovers cleanly). Explicit date strings are parsed strictly as absolute timestamps.
+    Time-only strings ("HH:MM:SS" / "HH:MM") represent live observations that cannot
+    originate hours in the future: we select the latest Istanbul calendar-day candidate
+    `<= anchor_epoch + 300s` (5-min clock-skew margin), handling both 23:59 <-> 00:01
+    midnight rollovers and >12h FiloDurum outages cleanly.
     """
     if not raw or not isinstance(raw, str):
         return None, False
@@ -456,19 +457,16 @@ def _parse_last_seen_epoch(
             hh = int(parts[0])
             mm = int(parts[1])
             ss = int(parts[2]) if len(parts) >= 3 else 0
-            ref_dt = (
-                datetime.fromtimestamp(reference_epoch, _ISTANBUL_TZ)
-                if reference_epoch is not None
-                else datetime.now(_ISTANBUL_TZ)
-            )
-            ref_ts = ref_dt.timestamp()
-            base_day = ref_dt.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+            anchor = anchor_epoch if anchor_epoch is not None else time.time()
+            anchor_dt = datetime.fromtimestamp(anchor, _ISTANBUL_TZ)
+            base_day = anchor_dt.replace(hour=hh, minute=mm, second=ss, microsecond=0)
             candidates = (
                 base_day - timedelta(days=1),
                 base_day,
                 base_day + timedelta(days=1),
             )
-            best = min(candidates, key=lambda dt: abs(dt.timestamp() - ref_ts))
+            not_future = [dt for dt in candidates if dt.timestamp() <= anchor + 300.0]
+            best = max(not_future, key=lambda dt: dt.timestamp()) if not_future else candidates[0]
             return best.timestamp(), True
         except (ValueError, IndexError):
             return None, False
@@ -485,15 +483,16 @@ def _is_partial_observation_stale(prev_last_seen: Any, incoming_last_seen: Any) 
     """Return True if a partial update must NOT overwrite *prev*'s coordinates/movement.
 
     - Explicitly dated timestamps are compared strictly (any older timestamp is rejected, even >12h).
-    - Time-only timestamps are resolved against the nearest Istanbul date to the counterpart.
+    - Time-only timestamps are anchored to `max(time.time(), prev_ts)` (not >5 min in future) so
+      both midnight rollovers (23:59 vs 00:01) and live YBS updates during >12h FiloDurum outages
+      resolve to the right Istanbul calendar day.
     - Unverifiable/missing incoming timestamps cannot overwrite a timestamped existing position.
     """
-    prev_ts, prev_time_only = _parse_last_seen_epoch(prev_last_seen)
+    prev_ts, _ = _parse_last_seen_epoch(prev_last_seen)
     if prev_ts is None:
         return False
-    # Resolve time-only incoming timestamps relative to prev_ts so 23:59 vs 00:01 aligns cleanly.
-    ref = prev_ts if not prev_time_only else None
-    incoming_ts, _ = _parse_last_seen_epoch(incoming_last_seen, reference_epoch=ref)
+    anchor = max(time.time(), prev_ts)
+    incoming_ts, _ = _parse_last_seen_epoch(incoming_last_seen, anchor_epoch=anchor)
     if incoming_ts is None:
         # Unverifiable partial observation: metadata enrichment only, never overwrite position.
         return True

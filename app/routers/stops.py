@@ -34,7 +34,7 @@ from app.services.cache import SkipCache, cache_force_refresh, cache_get_or_fetc
 from app.services.iett_client import IettApiError, IettClient
 from app.services.ntcapi_client import ExternalNtcApiBudgetError, NtcApiError, request_surface
 from app.utils.http import call_optional_async
-from app.utils.search_normalize import compact_key, score_match, tokenize
+from app.utils.search_normalize import compact_key, score_match, tokenize, turkish_upper
 
 logger = logging.getLogger(__name__)
 
@@ -126,7 +126,7 @@ def _enqueue_route_name_enrichment(route_codes: list[str]) -> int:
     max_queue = 32
     scheduled = 0
     for rc in route_codes:
-        clean_rc = rc.strip().upper()
+        clean_rc = turkish_upper(rc.strip())
         if not clean_rc or clean_rc in _route_name_bg_inflight:
             continue
         if len(_route_name_bg_inflight) >= max_queue or len(_route_name_bg_tasks) >= max_queue:
@@ -228,10 +228,13 @@ def _harvest_ybs_buses_to_fleet(canonical: list[CanonicalArrival]) -> int:
 
 def _lookup_warm_route_name(rc: str) -> str | None:
     """Resolve route display name from warm in-memory caches without upstream I/O."""
-    cached_name = cache_peek_fresh(f"routes:name:{rc}")
+    rc_norm = turkish_upper(rc.strip())
+    cached_name = cache_peek_fresh(f"routes:name:{rc_norm}")
+    if not isinstance(cached_name, str) or not cached_name:
+        cached_name = cache_peek_fresh(f"routes:name:{rc}")
     if isinstance(cached_name, str) and cached_name:
         return cached_name
-    cached_meta = cache_peek_fresh(f"routes:metadata:{rc}")
+    cached_meta = cache_peek_fresh(f"routes:meta:{rc_norm}")
     if isinstance(cached_meta, list) and cached_meta:
         first = cached_meta[0]
         raw_name = (
@@ -242,7 +245,7 @@ def _lookup_warm_route_name(rc: str) -> str | None:
         cleaned = normalizers.arrivals.clean_destination(raw_name)
         if cleaned:
             return cleaned
-    mem_route_name = get_route_name_in_memory(rc)
+    mem_route_name = get_route_name_in_memory(rc_norm)
     if mem_route_name:
         cleaned = normalizers.arrivals.clean_destination(mem_route_name)
         if cleaned:
@@ -593,10 +596,12 @@ async def fetch_stop_arrivals_data(
                 client = IettClient(session)
 
                 async def _resolve_route(rc: str):
+                    rc_norm = turkish_upper(rc.strip())
+
                     async def _fetch_name() -> str:
                         res = await client.search_routes(rc)
                         for r in res:
-                            if r.hat_kodu.upper() == rc.upper():
+                            if turkish_upper(r.hat_kodu) == rc_norm:
                                 cleaned = normalizers.arrivals.clean_destination(r.name)
                                 if cleaned:
                                     return cleaned
@@ -604,7 +609,7 @@ async def fetch_stop_arrivals_data(
 
                     try:
                         name: str = await cache_get_or_fetch(
-                            f"routes:name:{rc}",
+                            f"routes:name:{rc_norm}",
                             86400,
                             _fetch_name,
                             stale_ttl=settings.cache_stale_ttl,
@@ -628,11 +633,6 @@ async def fetch_stop_arrivals_data(
                         enriched = route_names[rc]
                         if enriched:
                             a["destination"] = enriched
-
-            for a in canonical:
-                d = a.get("destination")
-                if d and normalizers.arrivals.is_destination_incomplete(d):
-                    a["destination"] = re.sub(r"^[\s-]+|[\s-]+$", "", d).strip()
 
             missing_plates = [
                 k
@@ -749,8 +749,8 @@ async def fetch_stop_arrivals_data(
         )
 
     # Repair any incomplete destination cached during a bundle_fast pass when serving
-    # full StopPage reads (using warm RAM routes:name / route_name cache with 0 network I/O,
-    # or resolving missing destinations when bundle_fast=False).
+    # full StopPage reads (using warm RAM routes:name / routes:meta / fleet cache with 0 network I/O),
+    # and strip any still-residual leading/trailing hyphens only at final output construction.
     result = []
     for a in arrivals_data:
         kapino = a.get("kapino")
@@ -761,6 +761,8 @@ async def fetch_stop_arrivals_data(
             warm_dest = _lookup_warm_route_name(str(rc))
             if warm_dest:
                 dest = warm_dest
+        if dest and normalizers.arrivals.is_destination_incomplete(dest):
+            dest = re.sub(r"^[\s-]+|[\s-]+$", "", str(dest)).strip()
         result.append(Arrival.model_validate({**a, "plate": plate, "destination": dest or ""}))
     return result
 
@@ -829,8 +831,24 @@ async def fetch_stop_detail_data(dcode: str) -> dict[str, Any]:
     key = f"stops:detail:{dcode}"
 
     async def _fetch() -> dict[str, Any]:
-        client = IettClient(get_session())
         cached_stop = get_stop_info_by_code(dcode)
+        # Fast path from warm 15k in-memory stop catalogue (0 upstream HTML scrape calls)
+        if (
+            cached_stop
+            and cached_stop.get("stop_name")
+            and cached_stop.get("latitude") not in (None, 0.0)
+            and cached_stop.get("longitude") not in (None, 0.0)
+        ):
+            return {
+                "dcode": dcode,
+                "name": cached_stop["stop_name"],
+                "latitude": cached_stop["latitude"],
+                "longitude": cached_stop["longitude"],
+                "direction": cached_stop.get("direction"),
+                "district": cached_stop.get("district"),
+            }
+
+        client = IettClient(get_session())
         try:
             detail = await client.get_stop_detail(dcode)
         except IettApiError as exc:

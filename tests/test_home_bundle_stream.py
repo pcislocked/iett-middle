@@ -441,3 +441,26 @@ def test_stream_meta_nearby_timeout_degrades_gracefully_and_warms_stop_detail(
         assert detail_resp.status_code == 200
         assert detail_resp.json()["name"] == "KAVACIK"
         detail_upstream_mock.assert_not_called()
+
+
+def test_stream_reports_cached_true_for_warm_routes_using_routes_meta_key(client: TestClient):
+    """Warm route schedule + routes:meta:{hat} must mark streamed route frame cached=True."""
+    import asyncio
+
+    asyncio.run(cache.cache_set("routes:schedule:15F", [], 3600))
+    asyncio.run(cache.cache_set("routes:meta:15F", [], 21600))
+
+    with (
+        patch("app.routers.routes.get_route_metadata", new=AsyncMock(return_value=[])),
+        patch("app.routers.routes.fetch_route_schedule_data", new=AsyncMock(return_value=[])),
+        patch("app.routers.home.cache_get_stale_ok", new=AsyncMock(return_value=[])),
+    ):
+        resp = client.post(
+            "/v1/home/bundle/stream",
+            json={"stop_codes": [], "route_codes": ["15F"], "include_global_notices": False},
+        )
+    assert resp.status_code == 200
+    frames = _parse_ndjson(resp.text)
+    route_frame = next(f for f in frames if f["type"] == "route" and f["code"] == "15F")
+    assert route_frame["cached"] is True
+    assert frames[-1]["cached"] == 1

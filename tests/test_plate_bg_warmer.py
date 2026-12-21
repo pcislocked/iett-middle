@@ -96,3 +96,11 @@ async def test_bundle_fast_uses_warm_route_name_and_skips_cold_soap_search():
     assert by_rc["15F"].destination == "BEYKOZ - KADIKÖY"
     assert by_rc["99Z"].destination == "COLD"
     mock_iett.search_routes.assert_not_called()
+
+    # Once routes:name:99Z warms later, follow-up StopPage read repairs the cached "COLD -" destination!
+    await cache_set("routes:name:99Z", "COLD - MERKEZ", 86400)
+    with patch("app.routers.stops.get_session", return_value=MagicMock()):
+        repaired = await stops_router.fetch_stop_arrivals_data("301341", bundle_fast=False)
+    repaired_by_rc = {a.route_code: a for a in repaired}
+    assert repaired_by_rc["99Z"].destination == "COLD - MERKEZ"
+    await stops_router.cancel_plate_enrichment_tasks()

@@ -287,3 +287,41 @@ async def test_home_stream_and_bus_lookup_work_when_full_fleet_endpoint_is_down(
     assert deps.find_bus_in_fleet("O-2211")[0] is not None
     # And fleet:stale watchdog timestamp remains None (not masked)
     assert deps.get_fleet_updated_at() is None
+
+
+def test_partial_freshness_guard_accepts_live_time_only_ybs_during_over_12h_fleet_outage(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """During a >12h FiloDurum outage, live time-only YBS updates must NOT be misresolved to yesterday."""
+    import datetime
+
+    tz_tr = datetime.timezone(datetime.timedelta(hours=3))
+    # Freeze wall clock to 2026-12-21 17:00:05 TR (14 hours after last full snapshot at 03:00:00 TR)
+    frozen_now = datetime.datetime(2026, 12, 21, 17, 0, 5, tzinfo=tz_tr).timestamp()
+    monkeypatch.setattr(deps.time, "time", lambda: frozen_now)
+
+    pre_outage = BusPosition(
+        kapino="D-4001",
+        latitude=41.0100,
+        longitude=29.0100,
+        speed=15,
+        last_seen="2026-12-21 03:00:00",
+        route_code="15F",
+    )
+    deps.update_fleet([pre_outage], is_full_snapshot=True)
+
+    live_ybs = BusPosition(
+        kapino="D-4001",
+        latitude=41.0912,
+        longitude=29.0884,
+        speed=38,
+        last_seen="17:00:00",
+        route_code="15F",
+    )
+    deps.update_fleet([live_ybs], is_full_snapshot=False)
+
+    bus, _ = deps.find_bus_in_fleet("D-4001")
+    assert bus is not None
+    assert bus["latitude"] == pytest.approx(41.0912)
+    assert bus["longitude"] == pytest.approx(29.0884)
+    assert bus["speed"] == 38

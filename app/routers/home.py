@@ -492,8 +492,13 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
                             "direction": mem_info.get("direction"),
                             "district": mem_info.get("district"),
                         }
-                        # Warm stops:detail:{dcode} so immediate StopPage clicks avoid upstream detail fetch.
-                        if not cache_is_warm(f"stops:detail:{dcode}"):
+                        # Warm stops:detail:{dcode} only when coordinates are valid so StopPage
+                        # never caches a coordinate-less entry for 24h.
+                        if (
+                            detail_dict.get("latitude") not in (None, 0.0)
+                            and detail_dict.get("longitude") not in (None, 0.0)
+                            and not cache_is_warm(f"stops:detail:{dcode}")
+                        ):
                             await cache_set(
                                 f"stops:detail:{dcode}",
                                 detail_dict,
@@ -543,7 +548,7 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
                         raise asyncio.CancelledError
 
                     was_warm = cache_is_warm(f"routes:schedule:{hat_kodu}") and cache_is_warm(
-                        f"routes:metadata:{hat_kodu}"
+                        f"routes:meta:{hat_kodu}"
                     )
                     current = asyncio.current_task()
                     if current is not None and not was_warm:
