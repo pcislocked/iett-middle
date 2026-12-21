@@ -47,6 +47,9 @@ _token_lock = LazyLock()
 _gov_lock = LazyLock()
 _gov_history: deque[float] = deque()
 _gov_throttle_events: deque[float] = deque(maxlen=2000)
+_gov_429_events: deque[float] = deque(maxlen=2000)
+_gov_403_events: deque[float] = deque(maxlen=2000)
+_gov_queue_timeout_events: deque[float] = deque(maxlen=2000)
 _gov_last_call: float = 0.0
 _gov_blocked_until: float = 0.0
 _gov_cooldown_reason: str | None = None
@@ -79,6 +82,9 @@ def reset_rate_governor() -> None:
     _ext_sem_limit = 0
     _gov_history.clear()
     _gov_throttle_events.clear()
+    _gov_429_events.clear()
+    _gov_403_events.clear()
+    _gov_queue_timeout_events.clear()
     _gov_last_call = 0.0
     _gov_blocked_until = 0.0
     _gov_cooldown_reason = None
@@ -101,6 +107,10 @@ def get_governor_status(
     )
     throttle_cutoff = now - throttle_window
     recent_throttles = sum(1 for ts in _gov_throttle_events if ts >= throttle_cutoff)
+    rolling_5m_cutoff = now - 300.0
+    http_429_5m = sum(1 for ts in _gov_429_events if ts >= rolling_5m_cutoff)
+    http_403_5m = sum(1 for ts in _gov_403_events if ts >= rolling_5m_cutoff)
+    queue_timeouts_5m = sum(1 for ts in _gov_queue_timeout_events if ts >= rolling_5m_cutoff)
 
     rate_window = max(1.0, float(settings.ntcapi_window_seconds))
     rate_cutoff = now - rate_window
@@ -122,6 +132,9 @@ def get_governor_status(
         "window_seconds": rate_window,
         "consecutive_timeouts": _gov_consecutive_timeouts,
         "total_blocks": _gov_total_blocks,
+        "http_429_5m": http_429_5m,
+        "http_403_5m": http_403_5m,
+        "queue_timeouts_5m": queue_timeouts_5m,
     }
 
 
@@ -162,19 +175,37 @@ def _parse_retry_after(raw: str | None) -> float | None:
 def _record_upstream_block(status: int, retry_after_header: str | None = None) -> None:
     global _gov_blocked_until, _gov_consecutive_timeouts  # noqa: PLW0603
     global _gov_cooldown_reason, _gov_total_blocks  # noqa: PLW0603
+    now = time.monotonic()
     _gov_consecutive_timeouts = 0
     _gov_total_blocks += 1
+    if status == 429:
+        _gov_429_events.append(now)
+    elif status == 403:
+        _gov_403_events.append(now)
     base_cooldown = max(1.0, float(settings.ntcapi_ban_cooldown_seconds))
     retry_after = _parse_retry_after(retry_after_header)
     cooldown = max(base_cooldown, retry_after) if retry_after is not None else base_cooldown
-    until = time.monotonic() + cooldown
+    until = now + cooldown
     if until > _gov_blocked_until:
         _gov_blocked_until = until
         _gov_cooldown_reason = f"HTTP {status}"
+    rate_window = max(1.0, float(settings.ntcapi_window_seconds))
+    in_window = sum(1 for ts in _gov_history if ts > now - rate_window)
+    recent_5m = sum(1 for ts in _gov_throttle_events if ts >= now - 300.0)
     logger.warning(
-        "ntcapi: upstream returned HTTP %s — pausing outbound ntcapi calls for %.0fs",
-        status,
-        cooldown,
+        "%s",
+        json.dumps(
+            {
+                "event": "ntcapi_upstream_block",
+                "status": status,
+                "retry_after_s": retry_after,
+                "cooldown_s": round(cooldown, 1),
+                "in_window_requests": in_window,
+                "max_per_window": max(1, int(settings.ntcapi_max_per_window)),
+                "recent_throttles_5m": recent_5m,
+            },
+            separators=(",", ":"),
+        ),
     )
 
 
@@ -280,6 +311,7 @@ async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
                         "ntcapi external concurrency queue congested"
                     ) from exc
                 _record_throttle_event()
+                _gov_queue_timeout_events.append(time.monotonic())
                 raise NtcApiError(
                     f"ntcapi outbound concurrency queue congested (exceeded {max_queue_wait:.1f}s cap)"
                 ) from exc
@@ -299,6 +331,7 @@ async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
                 wait_sec = _gov_last_call + min_interval - now if min_interval else 0.0
                 if deadline is not None and now + max(0.0, wait_sec) > deadline:
                     _record_throttle_event(now)
+                    _gov_queue_timeout_events.append(now)
                     raise NtcApiError(
                         f"ntcapi outbound pacing queue congested (exceeded {max_queue_wait:.1f}s cap)"
                     )

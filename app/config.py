@@ -67,9 +67,9 @@ class Settings(BaseSettings):
     ntcapi_ybs_username: str = "netuce"
     ntcapi_ybs_password: str = "n1!t8c7M1"
     ntcapi_user_agent: str | None = None
-    ntcapi_max_concurrency: int = 6
-    ntcapi_min_interval: float = 0.25
-    ntcapi_max_per_window: int = 90
+    ntcapi_max_concurrency: int = 12
+    ntcapi_min_interval: float = 0.08
+    ntcapi_max_per_window: int = 180
     external_ntcapi_max_concurrency: int = 2
     external_ntcapi_max_per_window: int = 15
     ntcapi_window_seconds: float = 60.0
@@ -77,7 +77,14 @@ class Settings(BaseSettings):
     ntcapi_consecutive_timeout_threshold: int = 3
     ntcapi_connect_timeout: float = 1.5
     ntcapi_total_timeout: float = 4.0
-    ntcapi_max_queue_wait: float = 3.0
+    ntcapi_max_queue_wait: float = 4.0
+
+    # Progressive Home Bundle streaming & background enrichment guards
+    bundle_max_concurrency: int = 12
+    bundle_max_active_streams: int = 16
+    bundle_stream_deadline_seconds: float = 16.0
+    plate_bg_enrich_concurrency: int = 2
+    plate_bg_enrich_queue_max: int = 64
 
     # data.ibb.gov.tr — IBB Open Data Portal API Key (passed via env IBB_DATA_API_KEY)
     ibb_data_api_key: str | None = None

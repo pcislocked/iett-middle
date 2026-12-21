@@ -38,7 +38,9 @@ Send `POST /v1/home/bundle` with `Content-Type: application/json`. Omit coordina
 
 The handler keeps the first 20 distinct valid stop codes and 10 route codes in input order. Send stop codes as strings of 4–10 digits. Route codes are trimmed and uppercased. Nearby search runs only when both coordinates are present. The radius is 50–2,000 metres (default 500) and the nearby limit is 1–15 (default 5). The three switches above show their defaults.
 
-Up to five of the first nearby results can add arrivals, for at most 25 stops with 20 arrival rows each. Six stop or route tasks can run at once. The endpoint limit is 120 requests per minute. A response can contain large route timetables, so request only the routes you display.
+Up to five of the first nearby results can add arrivals, for at most 25 stops with 20 arrival rows each. Twelve stop or route tasks can run at once (`BUNDLE_MAX_CONCURRENCY`). The endpoint limit is 240 requests per minute. Pass optional `exclude_stop_codes` (up to 25) to avoid re-hydrating stops already rendered from an earlier viewport batch.
+
+For progressive viewport rendering, prefer `POST /v1/home/bundle/stream` (`Accept: application/x-ndjson`). It emits an immediate `meta` line (`server_time`, `nearby`, `global_notices`), streams slim `stop` (top 4 arrivals) and `route` (upcoming departures for today's Istanbul day type) lines in completion order, and closes with a `done` summary line (`X-Accel-Buffering: no`, `Cache-Control: no-cache, no-store, no-transform`). Full canonical stop arrivals, fleet positions, and full multi-day schedules are still cached server-side so follow-up stop/route views hit RAM cache immediately. `GET /v1/routes/{hat_kodu}/schedule?lite=1` applies the same upcoming-departure projection at read time without trimming the cached schedule.
 
 | Response field | How to use it |
 |---|---|
@@ -49,7 +51,7 @@ Up to five of the first nearby results can add arrivals, for at most 25 stops wi
 | `routes[code].metadata`, `schedule`, `error` | Use each successful section independently. A schedule failure can leave valid metadata. |
 | `global_notices`, `official_announcements` | Cached system notices and optional first page of official notices. The latter can be null when disabled or unavailable. |
 
-Handle item errors even on HTTP 200. The PWA polls the bundle every 20 seconds. It falls back to individual lookups for older servers returning 404 or 405. A 429 or temporary outage should never trigger a retry for every saved row.
+Handle item errors even on HTTP 200. The PWA refreshes visible items every 30 seconds by default (`force=false`). It falls back from `/v1/home/bundle/stream` to `/v1/home/bundle`, and then to individual lookups for older servers returning 404, 405 or 501. A 429, 503 or temporary outage never triggers a retry storm for every saved row.
 
 ## Read a Metrobüs timetable
 

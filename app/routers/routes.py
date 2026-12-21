@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import logging
 import time
 from typing import Any, cast
@@ -595,11 +596,93 @@ async def fetch_route_schedule_data(hat_kodu: str) -> list[dict[str, Any]]:
     )
 
 
+_ISTANBUL_TZ = datetime.timezone(datetime.timedelta(hours=3))
+
+
+def _istanbul_day_type(now_tr: datetime.datetime) -> str:
+    wd = now_tr.weekday()  # Mon=0 .. Sun=6
+    if wd == 6:
+        return "P"
+    if wd == 5:
+        return "C"
+    return "H"
+
+
+def project_schedule_lite(
+    schedule: list[Any],
+    *,
+    now_tr: datetime.datetime | None = None,
+    per_direction: int = 4,
+) -> list[dict[str, Any]]:
+    """Project a full cached schedule down to upcoming departures per direction for today's Istanbul day_type.
+
+    The underlying RAM cache always stores the full multi-day timetable; this projection is only
+    applied at serialization time for Home tickers and `?lite=1` callers.
+    """
+    if not schedule:
+        return []
+    now = now_tr or datetime.datetime.now(_ISTANBUL_TZ)
+    day_type = _istanbul_day_type(now)
+    minutes_now = now.hour * 60 + now.minute
+
+    by_dir: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    fallback_by_dir: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+
+    for raw in schedule:
+        item = raw.model_dump() if hasattr(raw, "model_dump") else dict(raw)
+        if item.get("day_type") != day_type:
+            continue
+        direction = str(item.get("direction") or "")
+        dep_time = str(item.get("departure_time") or "")
+        parts = dep_time.split(":")
+        if len(parts) < 2:
+            continue
+        try:
+            dep_mins = int(parts[0]) * 60 + int(parts[1])
+        except ValueError:
+            continue
+
+        slim = {
+            "route_code": str(item.get("route_code") or ""),
+            "route_name": "",
+            "route_variant": "",
+            "direction": direction,
+            "day_type": day_type,
+            "service_type": "",
+            "departure_time": dep_time,
+        }
+        fallback_by_dir.setdefault(direction, []).append((dep_mins, slim))
+        if dep_mins >= minutes_now:
+            by_dir.setdefault(direction, []).append((dep_mins, slim))
+
+    directions = sorted(
+        set(by_dir.keys()) | set(fallback_by_dir.keys()),
+        key=lambda d: (0 if d == "D" else 1 if d == "G" else 2, d),
+    )
+
+    projected: list[dict[str, Any]] = []
+    for direction in directions:
+        upcoming = sorted(by_dir.get(direction, []), key=lambda pair: pair[0])[:per_direction]
+        if upcoming:
+            projected.extend(row for _, row in upcoming)
+        else:
+            # Keep the last departure of the day so the UI still detects that the direction exists
+            # and renders "--" instead of hiding the direction completely after service ends.
+            all_rows = sorted(fallback_by_dir.get(direction, []), key=lambda pair: pair[0])
+            if all_rows:
+                projected.append(all_rows[-1][1])
+    return projected
+
+
 @router.get("/{hat_kodu}/schedule", response_model=list[ScheduledDeparture])
 @limiter.limit("60/minute")
 async def get_route_schedule(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
+    lite: bool = Query(
+        default=False,
+        description="Return only upcoming departures per direction for today's Istanbul day type (reads from full cache).",
+    ),
 ):
     """Get the official timetable schedule for a route.
 
@@ -609,7 +692,10 @@ async def get_route_schedule(
     - Primary source: NTCAPI timetable.
     - Fallback: IETT SOAP timetable.
     """
-    return await fetch_route_schedule_data(hat_kodu)
+    full_schedule = await fetch_route_schedule_data(hat_kodu)
+    if lite:
+        return project_schedule_lite(full_schedule)
+    return full_schedule
 
 
 def fix_encoding(text: str | None) -> str | None:
