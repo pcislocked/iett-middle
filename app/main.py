@@ -118,6 +118,34 @@ class _SuppressHighVolumeStatusFilter(logging.Filter):
         return True
 
 
+class _AppStdoutHandler(logging.StreamHandler):  # type: ignore[type-arg]
+    """Marker StreamHandler emitting `app.*` INFO records to container stdout."""
+
+
+def _is_console_stream_handler(handler: logging.Handler) -> bool:
+    if isinstance(handler, _AppStdoutHandler):
+        return True
+    if not isinstance(handler, logging.StreamHandler) or isinstance(handler, logging.FileHandler):
+        return False
+    return getattr(handler, "stream", None) in (sys.stdout, sys.stderr)
+
+
+def _configure_app_stdout_logging() -> None:
+    """Ensure `app.*` INFO logs (e.g. home_bundle_complete) reach stdout without duplicating."""
+    app_logger = logging.getLogger("app")
+    if app_logger.level == logging.NOTSET or app_logger.level > logging.INFO:
+        app_logger.setLevel(logging.INFO)
+    root_logger = logging.getLogger()
+    has_stream = any(
+        _is_console_stream_handler(h) for h in (*app_logger.handlers, *root_logger.handlers)
+    )
+    if not has_stream:
+        handler = _AppStdoutHandler(sys.stdout)
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+        app_logger.addHandler(handler)
+
+
 def _configure_high_volume_log_suppression() -> None:
     access_logger = logging.getLogger("uvicorn.access")
     if not any(isinstance(f, _SuppressHighVolumeStatusFilter) for f in access_logger.filters):
@@ -216,6 +244,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     )
 
     app.state.start_time = time.time()
+    _configure_app_stdout_logging()
     _configure_high_volume_log_suppression()
     init_external_policy()
     if settings.enable_external_api_surface and settings.environment.lower() == "production":
@@ -605,6 +634,9 @@ app.add_middleware(
         "X-IETT-Updated-At",
         "X-IETT-Fleet-Snapshot",
         "X-IETT-Announcements-Degraded",
+        "X-IETT-Stream",
+        "X-IETT-Gov-State",
+        "X-IETT-Stream-Busy",
     ],
 )
 
