@@ -203,7 +203,7 @@ class Settings(BaseSettings):
     vehicle_cache_path: str = "data/vehicles.db"
     stop_cache_path: str = "data/stops.db"
 
-    app_version: str = "0.5.1.1"
+    app_version: str = "0.5.2"
     proxy_notice_url: str = "https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md"
     usage_policy_url: str = (
         "https://github.com/pcislocked/iett-middle/blob/master/PUBLIC_USAGE_POLICY.txt"
