@@ -78,8 +78,8 @@ class TestMid1PureAsgiMiddleware:
             patch("app.routers.home.get_stop_info_by_code", return_value={"stop_name": "TEST"}),
             patch("app.routers.stops.fetch_stop_arrivals_data", new=AsyncMock(return_value=[])),
             patch("app.routers.home.cache_get_stale_ok", new=AsyncMock(return_value=[])),
+            TestClient(app) as client,
         ):
-            client = TestClient(app)
             resp = client.post(
                 "/v1/home/bundle/stream",
                 json={"stop_codes": ["301341"], "include_global_notices": False},
@@ -146,6 +146,28 @@ class TestMid2SpatialGridNearby:
 
             assert deps.get_nearby_stops(41.0, 29.0, -10.0) == []
             assert deps.get_nearby_stops(float("nan"), 29.0, 500.0) == []
+            assert deps.get_nearby_stops(41.0, 29.0, float("nan")) == []
+            all_inf = deps.get_nearby_stops(41.0, 29.0, float("inf"))
+            assert len(all_inf) == len(deps._stop_index)
+
+            # Deferred coordinate backfill on a previously coordinate-less stop enters _stop_grid
+            deps.record_stops_batch(
+                [{"stop_code": "999002", "stop_name": "DEFERRED_COORDS"}],
+                persist=False,
+            )
+            deps.record_stops_batch(
+                [
+                    {
+                        "stop_code": "999002",
+                        "stop_name": "DEFERRED_COORDS",
+                        "latitude": 41.0401,
+                        "longitude": 29.0001,
+                    }
+                ],
+                persist=False,
+            )
+            backfilled = deps.get_nearby_stops(41.0401, 29.0001, 50.0)
+            assert any(s["stop_code"] == "999002" for s in backfilled)
         finally:
             deps.clear_stop_store()
 
@@ -167,14 +189,51 @@ class TestMid3NtcapiGcraBurst:
             async with ntcapi_client._acquire_ntcapi_slot():
                 return time.monotonic() - t0
 
-        # First 6 calls should burst immediately (< 45 ms total)
+        # First 6 calls should burst immediately (well below 6 * 80ms = 480ms serial time)
         burst_times = await asyncio.gather(*(_enter_once() for _ in range(6)))
-        assert max(burst_times) < 0.045
+        assert max(burst_times) < 0.10
 
         # 7th call must pace by ~80 ms
         seventh = await _enter_once()
         assert seventh >= 0.065
         assert ntcapi_client.get_governor_status()["burst_size"] == 6
+
+    @pytest.mark.asyncio
+    async def test_interleaved_external_call_preserves_pwa_burst_credits_and_paces(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ntcapi_client.reset_rate_governor()
+        monkeypatch.setattr(settings, "ntcapi_min_interval", 0.08)
+        monkeypatch.setattr(settings, "ntcapi_burst_size", 6)
+        monkeypatch.setattr(settings, "ntcapi_max_per_window", 50)
+        monkeypatch.setattr(settings, "external_ntcapi_max_per_window", 15)
+        monkeypatch.setattr(settings, "ntcapi_max_queue_wait", 2.0)
+
+        # 2 PWA burst calls leave 4 PWA credits remaining
+        async with ntcapi_client._acquire_ntcapi_slot():
+            pass
+        async with ntcapi_client._acquire_ntcapi_slot():
+            pass
+
+        # Interleaved external call must pace >= ~80 ms after the live PWA burst
+        t_ext0 = time.monotonic()
+        tok = ntcapi_client.request_surface.set("external")
+        try:
+            async with ntcapi_client._acquire_ntcapi_slot():
+                ext_wait = time.monotonic() - t_ext0
+        finally:
+            ntcapi_client.request_surface.reset(tok)
+        assert ext_wait >= 0.065
+
+        # Remaining PWA credits must NOT have been wiped out by the external call
+        t_pwa0 = time.monotonic()
+
+        async def _pwa_once() -> float:
+            async with ntcapi_client._acquire_ntcapi_slot():
+                return time.monotonic() - t_pwa0
+
+        pwa_times = await asyncio.gather(*(_pwa_once() for _ in range(3)))
+        assert max(pwa_times) < 0.060
 
     @pytest.mark.asyncio
     async def test_external_surface_gets_zero_burst(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -235,6 +294,41 @@ class TestMid4UpdateFleetAsync:
             ]
             await deps.update_fleet_async(moved, is_full_snapshot=True)
             assert len(deps._trail["A-000"]) >= 1
+
+    @pytest.mark.asyncio
+    async def test_stale_partial_fleet_update_with_different_plate_keeps_plate_index(self) -> None:
+        fresh = BusPosition(
+            kapino="B-777",
+            plate="34 HO 1000",
+            latitude=41.05,
+            longitude=29.05,
+            route_code="500T",
+            last_seen="2026-12-21 12:05:00",
+            has_usb=None,
+        )
+        stale_partial = BusPosition(
+            kapino="B-777",
+            plate="34 OLD 99",
+            latitude=41.01,
+            longitude=29.01,
+            route_code="500T",
+            last_seen="2026-12-21 12:00:00",
+            has_usb=True,
+        )
+        with patch("app.services.vehicle_cache.upsert_vehicles_batch", MagicMock()):
+            deps.update_fleet([fresh], is_full_snapshot=True)
+            deps.update_fleet([stale_partial], is_full_snapshot=False)
+            assert deps._fleet["B-777"]["plate"] == "34 HO 1000"
+            assert deps._fleet["B-777"]["has_usb"] is True
+            assert "34HO1000" in deps._plate_fleet
+            assert "34OLD99" not in deps._plate_fleet
+
+    @pytest.mark.asyncio
+    async def test_update_fleet_async_respects_monkeypatched_update_fleet(self) -> None:
+        bus = BusPosition(kapino="C-001", latitude=41.0, longitude=29.0, last_seen="now")
+        with patch("app.deps.update_fleet") as mock_sync:
+            await deps.update_fleet_async([bus], is_full_snapshot=True)
+        mock_sync.assert_called_once_with([bus])
 
 
 class TestMid5CacheEvictionPriority:

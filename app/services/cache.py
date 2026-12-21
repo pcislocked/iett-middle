@@ -153,11 +153,12 @@ async def cache_set(
                 import itertools
 
                 evict_quota = max(1, MAX_CACHE_SIZE // 10)
-                to_remove = [
-                    k
-                    for k in _store
-                    if k.startswith(_EPHEMERAL_EVICTION_PREFIXES)
-                ][:evict_quota]
+                to_remove = list(
+                    itertools.islice(
+                        (k for k in _store if k.startswith(_EPHEMERAL_EVICTION_PREFIXES)),
+                        evict_quota,
+                    )
+                )
                 if len(to_remove) < evict_quota:
                     already = set(to_remove)
                     needed = evict_quota - len(to_remove)

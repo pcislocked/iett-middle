@@ -317,7 +317,7 @@ async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
                     f"ntcapi outbound concurrency queue congested (exceeded {max_queue_wait:.1f}s cap)"
                 ) from exc
 
-        effective_burst = 1 if is_external else max(1, int(settings.ntcapi_burst_size))
+        pwa_burst = max(1, int(settings.ntcapi_burst_size))
         while True:
             async with _gov_lock:
                 now = time.monotonic()
@@ -331,12 +331,24 @@ async def _acquire_ntcapi_slot() -> AsyncIterator[None]:
                     )
 
                 if min_interval > 0.0:
-                    idle_floor = now - (effective_burst * min_interval)
+                    pwa_floor = now - (pwa_burst * min_interval)
                     prev_slot = (
-                        idle_floor if _gov_last_call == 0.0 else max(_gov_last_call, idle_floor)
+                        pwa_floor if _gov_last_call == 0.0 else max(_gov_last_call, pwa_floor)
                     )
-                    scheduled_at = prev_slot + min_interval
-                    wait_sec = scheduled_at - now
+                    next_bucket_slot = prev_slot + min_interval
+                    if is_external:
+                        last_actual = _gov_history[-1] if _gov_history else 0.0
+                        ready_at = max(
+                            next_bucket_slot,
+                            (last_actual + min_interval) if last_actual else 0.0,
+                            (_gov_last_call + min_interval)
+                            if _gov_last_call > now - min_interval
+                            else 0.0,
+                        )
+                        wait_sec = ready_at - now
+                    else:
+                        wait_sec = next_bucket_slot - now
+                    scheduled_at = next_bucket_slot
                 else:
                     scheduled_at = now
                     wait_sec = 0.0

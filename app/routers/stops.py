@@ -411,7 +411,7 @@ async def fetch_nearby_stops_data(
                 type(exc).__name__,
             )
             if get_stop_index_updated_at() is not None:
-                fallback = await asyncio.to_thread(_get_nearby, lat, lon, radius)
+                fallback = _get_nearby(lat, lon, radius)
                 dumped_fb = [
                     s.model_dump() if isinstance(s, NearbyStop) else dict(s) for s in fallback
                 ]

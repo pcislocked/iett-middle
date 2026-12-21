@@ -587,8 +587,6 @@ def _apply_prepared_fleet(
     ) in prepared:
         prev = _fleet.get(k)
         clean_kapino_by_k[k] = clean_k
-        if clean_p:
-            clean_plate_by_k[k] = clean_p
 
         # Freshness guard for partial updates (e.g. ntcapi_ybs stop arrival harvesting):
         # never overwrite a newer/timestamped fleet position with an older or unverifiable
@@ -599,6 +597,8 @@ def _apply_prepared_fleet(
                 changed = False
                 if not updated_prev.get("plate") and dumped.get("plate"):
                     updated_prev["plate"] = dumped["plate"]
+                    if clean_p:
+                        clean_plate_by_k[k] = clean_p
                     changed = True
                 for field in (
                     "operator_id",
@@ -700,6 +700,8 @@ def _apply_prepared_fleet(
             ):
                 if dumped.get(field) is None and prev.get(field) is not None:
                     dumped[field] = prev[field]
+        if clean_p and dumped.get("plate") == _raw_plate:
+            clean_plate_by_k[k] = clean_p
         _fleet[k] = dumped
         touched_kapinos.append((k, clean_k))
         # Persist last known route even when bus later goes offline / parks
@@ -1143,22 +1145,32 @@ def get_nearby_stops(lat: float, lon: float, radius_m: float = 500.0) -> list[di
     Uses a 0.01-degree 2D spatial grid pre-filter followed by exact Haversine,
     producing identical results to a full scan while cutting 15k-stop lookups to <0.5 ms.
     """
-    if radius_m < 0 or not _stop_index or not (math.isfinite(lat) and math.isfinite(lon)):
+    if (
+        math.isnan(radius_m)
+        or radius_m < 0
+        or not _stop_index
+        or not (math.isfinite(lat) and math.isfinite(lon))
+    ):
         return []
 
     phi1 = math.radians(lat)
     cos_phi1 = math.cos(phi1)
-    safe_radius = radius_m * 1.01
-    dlat = safe_radius / _METERS_PER_LAT_DEG
-    dlon = safe_radius / (_METERS_PER_LAT_DEG * max(0.05, abs(cos_phi1)))
-
-    gx_min = math.floor((lat - dlat) / _GRID_CELL_DEG)
-    gx_max = math.floor((lat + dlat) / _GRID_CELL_DEG)
-    gy_min = math.floor((lon - dlon) / _GRID_CELL_DEG)
-    gy_max = math.floor((lon + dlon) / _GRID_CELL_DEG)
-    cell_count = (gx_max - gx_min + 1) * (gy_max - gy_min + 1)
-
     out: list[dict[str, Any]] = []
+    if _stop_grid and math.isfinite(radius_m):
+        safe_radius = radius_m * 1.01
+        dlat = safe_radius / _METERS_PER_LAT_DEG
+        dlon = safe_radius / (_METERS_PER_LAT_DEG * max(0.05, abs(cos_phi1)))
+
+        gx_min = math.floor((lat - dlat) / _GRID_CELL_DEG)
+        gx_max = math.floor((lat + dlat) / _GRID_CELL_DEG)
+        gy_min = math.floor((lon - dlon) / _GRID_CELL_DEG)
+        gy_max = math.floor((lon + dlon) / _GRID_CELL_DEG)
+        cell_count = (gx_max - gx_min + 1) * (gy_max - gy_min + 1)
+    else:
+        dlat = dlon = 0.0
+        gx_min = gx_max = gy_min = gy_max = 0
+        cell_count = _MAX_GRID_QUERY_CELLS + 1
+
     if _stop_grid and cell_count <= _MAX_GRID_QUERY_CELLS:
         lat_min = lat - dlat
         lat_max = lat + dlat
