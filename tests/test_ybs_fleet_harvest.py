@@ -152,3 +152,64 @@ def test_partial_update_fleet_accepts_newer_ybs_and_keeps_incremental_indexes_co
     assert by_new_plate is not None and by_new_plate["kapino"] == "B-2001"
     by_old_plate, _ = deps.find_bus_in_fleet("34 HO 2001")
     assert by_old_plate is None
+
+
+def test_partial_freshness_guard_rejects_over_12h_stale_midnight_and_missing_timestamps():
+    """Explicit >12h old dates, 23:59 vs 00:01 midnight rollover, and empty last_seen must not overwrite."""
+    fresh = BusPosition(
+        kapino="C-3001",
+        latitude=41.0600,
+        longitude=29.0600,
+        speed=40,
+        last_seen="2026-12-22 00:01:00",
+        route_code="15F",
+    )
+    deps.update_fleet([fresh], is_full_snapshot=True)
+
+    # 1. Explicitly dated observation >12h older must be rejected
+    very_old = BusPosition(
+        kapino="C-3001",
+        latitude=41.0001,
+        longitude=29.0001,
+        speed=5,
+        last_seen="2026-12-20 10:00:00",
+        route_code="15F",
+        has_usb=True,
+    )
+    deps.update_fleet([very_old], is_full_snapshot=False)
+    bus, _ = deps.find_bus_in_fleet("C-3001")
+    assert bus is not None
+    assert bus["latitude"] == pytest.approx(41.0600)
+    assert bus["has_usb"] is True
+
+    # 2. Time-only "23:59:00" relative to "2026-12-22 00:01:00" resolves to previous day -> older -> rejected
+    midnight_old = BusPosition(
+        kapino="C-3001",
+        latitude=41.0002,
+        longitude=29.0002,
+        speed=5,
+        last_seen="23:59:00",
+        route_code="15F",
+        has_wifi=True,
+    )
+    deps.update_fleet([midnight_old], is_full_snapshot=False)
+    bus, _ = deps.find_bus_in_fleet("C-3001")
+    assert bus is not None
+    assert bus["latitude"] == pytest.approx(41.0600)
+    assert bus["has_wifi"] is True
+
+    # 3. Missing timestamp cannot overwrite a timestamped position
+    missing_ts = BusPosition(
+        kapino="C-3001",
+        latitude=41.0003,
+        longitude=29.0003,
+        speed=5,
+        last_seen="",
+        route_code="15F",
+        accessible=True,
+    )
+    deps.update_fleet([missing_ts], is_full_snapshot=False)
+    bus, _ = deps.find_bus_in_fleet("C-3001")
+    assert bus is not None
+    assert bus["latitude"] == pytest.approx(41.0600)
+    assert bus["accessible"] is True

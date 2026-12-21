@@ -184,6 +184,8 @@ _fleet_refresh_task: asyncio.Task | None = None
 # kapino (upper) → last known route_code (survives when bus parks / goes offline)
 _kapino_last_route: dict[str, str] = {}
 _kapino_updated_at: dict[str, float] = {}
+_route_name_cache: dict[str, str] = {}
+_last_fleet_eviction_mono: float = 0.0
 
 
 _known_plate_mappings: dict[str, str] = {}
@@ -191,15 +193,24 @@ _known_plate_mappings: dict[str, str] = {}
 
 def clear_fleet_store() -> None:
     """Clear all in-memory fleet state (used for test teardown)."""
-    global _fleet_updated_at, _fleet_updated_at_mono
+    global _fleet_updated_at, _fleet_updated_at_mono, _last_fleet_eviction_mono
     _fleet_updated_at = _fleet_updated_at_mono = None
+    _last_fleet_eviction_mono = 0.0
     _fleet.clear()
     _clean_fleet.clear()
     _plate_fleet.clear()
     _trail.clear()
     _kapino_last_route.clear()
     _kapino_updated_at.clear()
+    _route_name_cache.clear()
     _known_plate_mappings.clear()
+
+
+def get_route_name_in_memory(route_code: str) -> str | None:
+    """O(1) lookup of a cached route display name learned from fleet updates."""
+    if not route_code:
+        return None
+    return _route_name_cache.get(route_code.strip().upper())
 
 
 def get_fleet_snapshot() -> list[dict[str, Any]]:
@@ -425,37 +436,73 @@ def get_last_route_by_kapino(kapino: str) -> str | None:
 _ISTANBUL_TZ = timezone(timedelta(hours=3))
 
 
-def _parse_last_seen_epoch(raw: Any) -> float | None:
-    """Parse an IETT bus `last_seen` timestamp into UTC epoch seconds for freshness comparison."""
+def _parse_last_seen_epoch(
+    raw: Any, *, reference_epoch: float | None = None
+) -> tuple[float | None, bool]:
+    """Parse an IETT bus `last_seen` timestamp into `(utc_epoch, is_time_only)`.
+
+    Time-only strings ("HH:MM:SS" / "HH:MM") are resolved against the nearest plausible
+    Istanbul calendar day relative to *reference_epoch* (handling 23:59 <-> 00:01 midnight
+    rollovers cleanly). Explicit date strings are parsed strictly as absolute timestamps.
+    """
     if not raw or not isinstance(raw, str):
-        return None
+        return None, False
     s = raw.strip()
     if not s:
-        return None
-    # Time-only format ("HH:MM:SS" or "HH:MM") — interpret in today's Istanbul local date.
+        return None, False
     if len(s) <= 8 and ":" in s and "-" not in s and "/" not in s:
         parts = s.split(":")
         try:
             hh = int(parts[0])
             mm = int(parts[1])
             ss = int(parts[2]) if len(parts) >= 3 else 0
-            now_tr = datetime.now(_ISTANBUL_TZ)
-            dt = now_tr.replace(hour=hh, minute=mm, second=ss, microsecond=0)
-            return dt.timestamp()
+            ref_dt = (
+                datetime.fromtimestamp(reference_epoch, _ISTANBUL_TZ)
+                if reference_epoch is not None
+                else datetime.now(_ISTANBUL_TZ)
+            )
+            ref_ts = ref_dt.timestamp()
+            base_day = ref_dt.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+            candidates = (
+                base_day - timedelta(days=1),
+                base_day,
+                base_day + timedelta(days=1),
+            )
+            best = min(candidates, key=lambda dt: abs(dt.timestamp() - ref_ts))
+            return best.timestamp(), True
         except (ValueError, IndexError):
-            return None
+            return None, False
     try:
         dt = datetime.fromisoformat(s.replace(" ", "T"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=_ISTANBUL_TZ)
-        return dt.timestamp()
+        return dt.timestamp(), False
     except ValueError:
-        return None
+        return None, False
+
+
+def _is_partial_observation_stale(prev_last_seen: Any, incoming_last_seen: Any) -> bool:
+    """Return True if a partial update must NOT overwrite *prev*'s coordinates/movement.
+
+    - Explicitly dated timestamps are compared strictly (any older timestamp is rejected, even >12h).
+    - Time-only timestamps are resolved against the nearest Istanbul date to the counterpart.
+    - Unverifiable/missing incoming timestamps cannot overwrite a timestamped existing position.
+    """
+    prev_ts, prev_time_only = _parse_last_seen_epoch(prev_last_seen)
+    if prev_ts is None:
+        return False
+    # Resolve time-only incoming timestamps relative to prev_ts so 23:59 vs 00:01 aligns cleanly.
+    ref = prev_ts if not prev_time_only else None
+    incoming_ts, _ = _parse_last_seen_epoch(incoming_last_seen, reference_epoch=ref)
+    if incoming_ts is None:
+        # Unverifiable partial observation: metadata enrichment only, never overwrite position.
+        return True
+    return incoming_ts < prev_ts
 
 
 def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> None:  # noqa: C901
     """Called by the background poller or partial harvesters. Updates fleet dict and trail deques."""
-    global _fleet_updated_at, _fleet_updated_at_mono  # noqa: PLW0603
+    global _fleet_updated_at, _fleet_updated_at_mono, _last_fleet_eviction_mono  # noqa: PLW0603
     from app.config import settings  # noqa: PLC0415
 
     # Max trail entries = (trail_minutes * 60) / poll_interval, rounded up
@@ -473,16 +520,10 @@ def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> Non
         dumped = b.model_dump()
 
         # Freshness guard for partial updates (e.g. ntcapi_ybs stop arrival harvesting):
-        # never overwrite a newer fleet position with an older last_seen timestamp,
-        # while still allowing missing plate or amenity fields to be backfilled.
+        # never overwrite a newer/timestamped fleet position with an older or unverifiable
+        # observation, while still allowing missing plate or amenity fields to be backfilled.
         if not is_full_snapshot and prev is not None:
-            prev_ts = _parse_last_seen_epoch(prev.get("last_seen"))
-            incoming_ts = _parse_last_seen_epoch(dumped.get("last_seen"))
-            if (
-                prev_ts is not None
-                and incoming_ts is not None
-                and 0 < (prev_ts - incoming_ts) < 43200
-            ):
+            if _is_partial_observation_stale(prev.get("last_seen"), dumped.get("last_seen")):
                 updated_prev = dict(prev)
                 changed = False
                 if not updated_prev.get("plate") and dumped.get("plate"):
@@ -592,21 +633,29 @@ def update_fleet(buses: list[BusPosition], is_full_snapshot: bool = True) -> Non
         touched_kapinos.append(k)
         # Persist last known route even when bus later goes offline / parks
         if b.route_code:
-            _kapino_last_route[k.upper()] = b.route_code.strip().upper()
+            rc_upper = b.route_code.strip().upper()
+            _kapino_last_route[k.upper()] = rc_upper
+            rname = dumped.get("route_name")
+            if isinstance(rname, str) and rname.strip() and len(_route_name_cache) < 5000:
+                _route_name_cache[rc_upper] = rname.strip()
 
         _kapino_updated_at[k] = time.monotonic()
 
-    # Evict buses not seen in 24 hours (86400 seconds)
+    # Evict buses not seen in 24 hours (86400 seconds).
+    # Only scan the entire fleet on full snapshots or at most once per 60s during partial updates.
     now = time.monotonic()
-    expired = [k for k, ts in _kapino_updated_at.items() if now - ts > 86400]
-    for k in expired:
-        _kapino_updated_at.pop(k, None)
-        _fleet.pop(k, None)
-        _trail.pop(k, None)
-        _kapino_last_route.pop(k.upper(), None)
-        clean_exp = re.sub(r"[^A-Z0-9]", "", k.upper())
-        if clean_exp:
-            _known_plate_mappings.pop(clean_exp, None)
+    expired: list[str] = []
+    if is_full_snapshot or (now - _last_fleet_eviction_mono) >= 60.0:
+        _last_fleet_eviction_mono = now
+        expired = [k for k, ts in _kapino_updated_at.items() if now - ts > 86400]
+        for k in expired:
+            _kapino_updated_at.pop(k, None)
+            _fleet.pop(k, None)
+            _trail.pop(k, None)
+            _kapino_last_route.pop(k.upper(), None)
+            clean_exp = re.sub(r"[^A-Z0-9]", "", k.upper())
+            if clean_exp:
+                _known_plate_mappings.pop(clean_exp, None)
 
     if is_full_snapshot:
         current_kapinos = {b.kapino for b in buses}

@@ -193,13 +193,14 @@ def test_stream_and_schedule_lite_preserve_full_route_cache(client: TestClient):
         assert stream_resp.status_code == 200
         frames = _parse_ndjson(stream_resp.text)
         route_frame = next(f for f in frames if f["type"] == "route" and f["code"] == "15F")
-        assert 1 <= len(route_frame["data"]["schedule"]) <= 8
+        # stream route frames now carry up to 6 departures per direction (<=12 total)
+        assert 1 <= len(route_frame["data"]["schedule"]) <= 12
         assert all(r["day_type"] == today_type for r in route_frame["data"]["schedule"])
 
         # ?lite=1 endpoint also returns compact slice from warm cache
         lite_resp = client.get("/v1/routes/15F/schedule?lite=1")
         assert lite_resp.status_code == 200
-        assert 1 <= len(lite_resp.json()) <= 8
+        assert 1 <= len(lite_resp.json()) <= 12
 
         # Full /schedule endpoint returns ALL 108 rows from warm cache (0 extra upstream calls)
         full_resp = client.get("/v1/routes/15F/schedule")
@@ -372,3 +373,71 @@ def test_project_schedule_lite_handles_late_night_without_hiding_direction():
     assert d_rows[0]["departure_time"] == "23:30"
     assert g_rows[0]["departure_time"] == "23:58"
     assert cache.cache_is_warm("nonexistent:key") is False
+
+
+@pytest.mark.asyncio
+async def test_stream_releases_active_slot_when_cancelled_before_body_iteration():
+    """_TrackedBundleStreamResponse must never leak _active_streams if ASGI cancels pre-iteration."""
+
+    class FakeRequest:
+        async def is_disconnected(self) -> bool:
+            return True
+
+    payload = home_router.HomeBundleRequest(stop_codes=["301341"], include_global_notices=False)
+    resp = await home_router.stream_home_bundle.__wrapped__(FakeRequest(), payload)  # type: ignore[arg-type,attr-defined]
+    assert home_router.get_bundle_stream_stats()["active_streams"] == 1
+    # Simulate ASGI response teardown without iterating generator
+    resp._on_release()
+    assert home_router.get_bundle_stream_stats()["active_streams"] == 0
+    # Close uniterated async generator cleanly
+    await resp.body_iterator.aclose()
+
+
+def test_stream_meta_nearby_timeout_degrades_gracefully_and_warms_stop_detail(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    """Slow nearby lookup must not hang meta past deadline, and warm catalog populates stops:detail."""
+    monkeypatch.setattr(settings, "bundle_stream_deadline_seconds", 0.3)
+
+    async def hanging_nearby(*args, **kwargs):
+        await asyncio.sleep(5.0)
+        return []
+
+    detail_upstream_mock = AsyncMock(return_value=None)
+
+    with (
+        patch("app.routers.stops.fetch_nearby_stops_data", side_effect=hanging_nearby),
+        patch(
+            "app.routers.home.get_stop_info_by_code",
+            return_value={
+                "stop_name": "KAVACIK",
+                "latitude": 41.09,
+                "longitude": 29.08,
+                "direction": "KOZYATAĞI",
+                "district": "Beykoz",
+            },
+        ),
+        patch("app.routers.stops.fetch_stop_arrivals_data", AsyncMock(return_value=[])),
+        patch("app.routers.stops.IettClient.get_stop_detail", detail_upstream_mock),
+        patch("app.routers.home.cache_get_stale_ok", new=AsyncMock(return_value=[])),
+    ):
+        resp = client.post(
+            "/v1/home/bundle/stream",
+            json={
+                "stop_codes": ["301341"],
+                "lat": 41.09,
+                "lon": 29.08,
+                "include_global_notices": False,
+            },
+        )
+        assert resp.status_code == 200
+        frames = _parse_ndjson(resp.text)
+        assert frames[0]["type"] == "meta"
+        assert frames[0]["nearby"] == []
+        assert frames[-1]["type"] == "done"
+
+        # Follow-up StopPage detail hits warm RAM cache (0 upstream get_stop_detail calls)
+        detail_resp = client.get("/v1/stops/301341")
+        assert detail_resp.status_code == 200
+        assert detail_resp.json()["name"] == "KAVACIK"
+        detail_upstream_mock.assert_not_called()

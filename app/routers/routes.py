@@ -612,7 +612,7 @@ def project_schedule_lite(
     schedule: list[Any],
     *,
     now_tr: datetime.datetime | None = None,
-    per_direction: int = 4,
+    per_direction: int = 6,
 ) -> list[dict[str, Any]]:
     """Project a full cached schedule down to upcoming departures per direction for today's Istanbul day_type.
 

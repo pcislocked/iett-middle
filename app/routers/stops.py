@@ -14,8 +14,8 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from app.config import settings
 from app.deps import (
-    get_buses_by_route,
     get_plate_by_kapino,
+    get_route_name_in_memory,
     get_session,
     get_stop_info_by_code,
     has_stop_search_index,
@@ -48,6 +48,8 @@ _plate_bg_tasks: set[asyncio.Task[None]] = set()
 _plate_bg_sem: asyncio.Semaphore | None = None
 _plate_bg_sem_loop: asyncio.AbstractEventLoop | None = None
 _plate_bg_sem_limit: int = 0
+_route_name_bg_inflight: set[str] = set()
+_route_name_bg_tasks: set[asyncio.Task[None]] = set()
 
 
 def _get_plate_bg_sem() -> asyncio.Semaphore:
@@ -112,15 +114,79 @@ def _enqueue_plate_enrichment(kapinos: list[str]) -> int:
     return scheduled
 
 
+def _enqueue_route_name_enrichment(route_codes: list[str]) -> int:
+    """Schedule bounded background destination lookups so StopPage reads get full destinations."""
+    if not route_codes:
+        return 0
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return 0
+
+    max_queue = 32
+    scheduled = 0
+    for rc in route_codes:
+        clean_rc = rc.strip().upper()
+        if not clean_rc or clean_rc in _route_name_bg_inflight:
+            continue
+        if len(_route_name_bg_inflight) >= max_queue or len(_route_name_bg_tasks) >= max_queue:
+            break
+        if _lookup_warm_route_name(clean_rc):
+            continue
+
+        _route_name_bg_inflight.add(clean_rc)
+
+        async def _worker(code: str = clean_rc) -> None:
+            try:
+                async with _get_plate_bg_sem():
+                    if _lookup_warm_route_name(code):
+                        return
+                    client = IettClient(get_session())
+
+                    async def _fetch_name() -> str:
+                        res = await client.search_routes(code)
+                        for r in res:
+                            if r.hat_kodu.upper() == code.upper():
+                                cleaned = normalizers.arrivals.clean_destination(r.name)
+                                if cleaned:
+                                    return cleaned
+                        raise SkipCache("")
+
+                    await asyncio.wait_for(
+                        cache_get_or_fetch(
+                            f"routes:name:{code}",
+                            86400,
+                            _fetch_name,
+                            stale_ttl=settings.cache_stale_ttl,
+                            jitter=True,
+                        ),
+                        timeout=3.0,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Background route name enrichment skipped for %s: %s", code, exc)
+            finally:
+                _route_name_bg_inflight.discard(code)
+
+        task = asyncio.create_task(_worker())
+        _route_name_bg_tasks.add(task)
+        task.add_done_callback(_route_name_bg_tasks.discard)
+        scheduled += 1
+    return scheduled
+
+
 async def cancel_plate_enrichment_tasks() -> None:
-    """Cancel and drain any pending background plate warmer tasks (lifespan / tests)."""
-    tasks = list(_plate_bg_tasks)
+    """Cancel and drain any pending background plate & route-name warmer tasks (lifespan / tests)."""
+    tasks = list(_plate_bg_tasks) + list(_route_name_bg_tasks)
     for task in tasks:
         task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     _plate_bg_tasks.clear()
     _plate_bg_inflight.clear()
+    _route_name_bg_tasks.clear()
+    _route_name_bg_inflight.clear()
 
 
 def _harvest_ybs_buses_to_fleet(canonical: list[CanonicalArrival]) -> int:
@@ -176,8 +242,9 @@ def _lookup_warm_route_name(rc: str) -> str | None:
         cleaned = normalizers.arrivals.clean_destination(raw_name)
         if cleaned:
             return cleaned
-    for bus in get_buses_by_route(rc):
-        cleaned = normalizers.arrivals.clean_destination(bus.get("route_name"))
+    mem_route_name = get_route_name_in_memory(rc)
+    if mem_route_name:
+        cleaned = normalizers.arrivals.clean_destination(mem_route_name)
         if cleaned:
             return cleaned
     return None
@@ -520,7 +587,9 @@ async def fetch_stop_arrivals_data(
                 else:
                     unresolved_routes.append(rc)
 
-            if unresolved_routes and not bundle_fast:
+            if unresolved_routes and bundle_fast:
+                _enqueue_route_name_enrichment(unresolved_routes)
+            elif unresolved_routes and not bundle_fast:
                 client = IettClient(session)
 
                 async def _resolve_route(rc: str):
@@ -679,11 +748,20 @@ async def fetch_stop_arrivals_data(
             jitter=False,
         )
 
+    # Repair any incomplete destination cached during a bundle_fast pass when serving
+    # full StopPage reads (using warm RAM routes:name / route_name cache with 0 network I/O,
+    # or resolving missing destinations when bundle_fast=False).
     result = []
     for a in arrivals_data:
         kapino = a.get("kapino")
         plate = a.get("plate") or (get_plate_by_kapino(kapino) if kapino else None)
-        result.append(Arrival.model_validate({**a, "plate": plate}))
+        dest = a.get("destination")
+        rc = a.get("route_code")
+        if rc and (not dest or normalizers.arrivals.is_destination_incomplete(dest)):
+            warm_dest = _lookup_warm_route_name(str(rc))
+            if warm_dest:
+                dest = warm_dest
+        result.append(Arrival.model_validate({**a, "plate": plate, "destination": dest or ""}))
     return result
 
 

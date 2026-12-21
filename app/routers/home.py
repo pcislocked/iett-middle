@@ -39,6 +39,7 @@ from app.services.cache import (
     cache_get_stale_ok,
     cache_hit_time,
     cache_is_warm,
+    cache_set,
 )
 from app.services.iett_scraper import fetch_official_announcements
 from app.services.notice_poller import GLOBAL_NOTICES_CACHE_KEY
@@ -353,6 +354,26 @@ async def get_home_bundle(request: Request, payload: HomeBundleRequest) -> HomeB
     )
 
 
+class _TrackedBundleStreamResponse(StreamingResponse):
+    """StreamingResponse that guarantees active-stream slot release across the full ASGI lifecycle."""
+
+    def __init__(self, *args: Any, on_release: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._on_release = on_release
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._on_release()
+
+    def __del__(self) -> None:
+        try:
+            self._on_release()
+        except Exception:
+            pass
+
+
 @router.post("/bundle/stream")
 @limiter.limit("240/minute")
 async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # noqa: C901
@@ -374,12 +395,20 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
         )
 
     _active_streams += 1
+    slot_released = False
+
+    def _release_slot() -> None:
+        nonlocal slot_released
+        global _active_streams  # noqa: PLW0603
+        if not slot_released:
+            slot_released = True
+            _active_streams = max(0, _active_streams - 1)
+
     req_id = uuid.uuid4().hex[:12]
     gov_status = ntcapi_client.get_governor_status()
     gov_state = "cooldown" if gov_status.get("cooldown_active") else "ok"
 
     async def _stream() -> AsyncIterator[bytes]:
-        global _active_streams  # noqa: PLW0603
         t0 = time.monotonic()
         deadline = t0 + max(1.0, float(settings.bundle_stream_deadline_seconds))
         sem = asyncio.Semaphore(max(1, int(settings.bundle_max_concurrency)))
@@ -394,10 +423,9 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
         first_stop_ms: float | None = None
         nearby_hydrated = 0
 
-        # Track whether each task has already entered upstream I/O so disconnect
-        # immediately cancels queued tasks while letting already-dispatched cache
-        # fetches finish cleanly within bounded background capacity.
-        task_started: dict[asyncio.Task[tuple[dict[str, Any], bool, bool]], bool] = {}
+        # Track tasks that have genuinely entered an uncached upstream fetch so disconnect
+        # cancels queued/detail/unstarted tasks immediately and only shields active leaders.
+        task_in_upstream: dict[asyncio.Task[tuple[dict[str, Any], bool, bool]], bool] = {}
 
         def _on_detached_done(done_t: asyncio.Task[Any]) -> None:
             _detached_warm_tasks.discard(done_t)
@@ -406,7 +434,7 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
 
         def _cleanup_pending(pending: set[asyncio.Task[tuple[dict[str, Any], bool, bool]]]) -> None:
             for t in pending:
-                if not task_started.get(t, False):
+                if not task_in_upstream.get(t, False):
                     t.cancel()
                 elif len(_detached_warm_tasks) < MAX_BG_REFRESH_TASKS:
                     _detached_warm_tasks.add(t)
@@ -417,7 +445,19 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
         pending_tasks: set[asyncio.Task[tuple[dict[str, Any], bool, bool]]] = set()
 
         try:
-            nearby_items, target_stops = await _resolve_nearby_and_targets(payload)
+            meta_timeout = max(0.2, min(4.0, deadline - time.monotonic()))
+            try:
+                nearby_items, target_stops = await asyncio.wait_for(
+                    _resolve_nearby_and_targets(payload),
+                    timeout=meta_timeout,
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                logger.warning(
+                    "home/bundle/stream nearby metadata timed out after %.1fs", meta_timeout
+                )
+                nearby_items = []
+                target_stops = list(payload.stop_codes)
+
             nearby_hydrated = max(0, len(target_stops) - len(payload.stop_codes))
             global_notices = await _fetch_global_notices_if_enabled(payload.include_global_notices)
 
@@ -433,9 +473,8 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
 
             async def _run_stop(dcode: str) -> tuple[dict[str, Any], bool, bool]:
                 async with sem:
-                    current = asyncio.current_task()
-                    if current is not None:
-                        task_started[current] = True  # type: ignore[index]
+                    if await request.is_disconnected():
+                        raise asyncio.CancelledError
 
                     was_warm = cache_is_warm(f"stops:arrivals:{dcode}")
                     detail_dict: dict[str, Any] | None = None
@@ -451,12 +490,29 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
                             "latitude": mem_info.get("latitude"),
                             "longitude": mem_info.get("longitude"),
                             "direction": mem_info.get("direction"),
+                            "district": mem_info.get("district"),
                         }
+                        # Warm stops:detail:{dcode} so immediate StopPage clicks avoid upstream detail fetch.
+                        if not cache_is_warm(f"stops:detail:{dcode}"):
+                            await cache_set(
+                                f"stops:detail:{dcode}",
+                                detail_dict,
+                                settings.cache_ttl_stops,
+                                settings.cache_stale_ttl,
+                                jitter=True,
+                            )
                     else:
                         try:
                             detail_dict = await stops_router.fetch_stop_detail_data(dcode)
                         except Exception as exc:
                             err_msg = type(exc).__name__
+
+                    if await request.is_disconnected():
+                        raise asyncio.CancelledError
+
+                    current = asyncio.current_task()
+                    if current is not None and not was_warm:
+                        task_in_upstream[current] = True  # type: ignore[index]
 
                     stamp: dict[str, float] = {}
                     token = cache_hit_time.set(stamp)
@@ -483,13 +539,16 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
 
             async def _run_route(hat_kodu: str) -> tuple[dict[str, Any], bool, bool]:
                 async with sem:
-                    current = asyncio.current_task()
-                    if current is not None:
-                        task_started[current] = True  # type: ignore[index]
+                    if await request.is_disconnected():
+                        raise asyncio.CancelledError
 
                     was_warm = cache_is_warm(f"routes:schedule:{hat_kodu}") and cache_is_warm(
                         f"routes:metadata:{hat_kodu}"
                     )
+                    current = asyncio.current_task()
+                    if current is not None and not was_warm:
+                        task_in_upstream[current] = True  # type: ignore[index]
+
                     metadata_list: list[dict[str, Any]] = []
                     schedule_list: list[Any] = []
                     err_msg: str | None = None
@@ -519,27 +578,29 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
                     return frame, was_warm, err_msg is not None
 
             async def _run_official() -> tuple[dict[str, Any], bool, bool]:
-                current = asyncio.current_task()
-                if current is not None:
-                    task_started[current] = True  # type: ignore[index]
+                if await request.is_disconnected():
+                    raise asyncio.CancelledError
                 was_warm = cache_is_warm("announcements:official:0")
+                current = asyncio.current_task()
+                if current is not None and not was_warm:
+                    task_in_upstream[current] = True  # type: ignore[index]
                 data = await _fetch_official_announcements_data()
                 frame = {"type": "official", "cached": was_warm, "data": data}
                 return frame, was_warm, data is None
 
             for code in target_stops:
                 t = asyncio.create_task(_run_stop(code))
-                task_started[t] = False
+                task_in_upstream[t] = False
                 pending_tasks.add(t)
 
             for code in payload.route_codes:
                 t = asyncio.create_task(_run_route(code))
-                task_started[t] = False
+                task_in_upstream[t] = False
                 pending_tasks.add(t)
 
             if payload.include_official_announcements:
                 t = asyncio.create_task(_run_official())
-                task_started[t] = False
+                task_in_upstream[t] = False
                 pending_tasks.add(t)
 
             while pending_tasks:
@@ -604,7 +665,7 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
         finally:
             if pending_tasks:
                 _cleanup_pending(pending_tasks)
-            _active_streams = max(0, _active_streams - 1)
+            _release_slot()
             ttlb_ms = round((time.monotonic() - t0) * 1000.0, 1)
             _stream_history.append((time.monotonic(), aborted, timed_out_count, ttfl_ms, ttlb_ms))
             logger.info(
@@ -630,8 +691,9 @@ async def stream_home_bundle(request: Request, payload: HomeBundleRequest):  # n
                 ),
             )
 
-    return StreamingResponse(
+    return _TrackedBundleStreamResponse(
         _stream(),
+        on_release=_release_slot,
         media_type="application/x-ndjson; charset=utf-8",
         headers={
             "Cache-Control": "no-cache, no-store, no-transform",
