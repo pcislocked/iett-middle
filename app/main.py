@@ -627,6 +627,9 @@ app.add_middleware(
         "X-IETT-Updated-At",
         "X-IETT-Fleet-Snapshot",
         "X-IETT-Announcements-Degraded",
+        "X-IETT-Stream",
+        "X-IETT-Gov-State",
+        "X-IETT-Stream-Busy",
     ],
 )
 
