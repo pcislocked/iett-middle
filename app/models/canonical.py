@@ -35,6 +35,7 @@ class Amenities(TypedDict, total=False):
     wifi: bool | None  # Wi-Fi on board
     ac: bool | None  # Air conditioning (klima)
     accessible: bool | None  # Wheelchair accessible (engelli)
+    bicycle: bool | None  # Bicycle rack on board (bisiklet)
 
 
 # ---------------------------------------------------------------------------
@@ -54,6 +55,9 @@ class CanonicalArrival(TypedDict, total=False):
     # NOTE: ybs son_konum string is "lon,lat" — normaliser swaps the order
     speed_kmh: int | None  # 13
     last_seen_ts: str | None  # "15:03:29"
+    route_variant: str | None  # "15TY_D_D2886" or "15KB_G_D0"
+    prediction_type: Literal["live", "scheduled"] | None  # ybs tahmintipi: 1="live", 0="scheduled"
+    stop_order: int | None  # 1-based stop sequence in route variant
     amenities: Amenities  # all None when source doesn't provide
     _source: str  # e.g. "ntcapi_ybs" | "iett_html"
 
