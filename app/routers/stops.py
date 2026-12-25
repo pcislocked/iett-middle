@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import itertools
 import logging
 import math as _math
 import re
 import time
-from typing import Any
+from typing import Any, Literal, cast
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 from app.config import settings
 from app.deps import (
+    drain_pending_stop_persistence,
     get_plate_by_kapino,
     get_route_name_in_memory,
     get_session,
     get_stop_info_by_code,
+    get_trusted_client_ip,
     has_stop_search_index,
     limiter,
     record_plate_mapping,
@@ -28,9 +32,25 @@ from app.deps import (
 from app.models.bus import Arrival, BusPosition
 from app.models.canonical import CanonicalArrival
 from app.models.route import Announcement
-from app.models.stop import NearbyStop, StopDetail, StopInfo, StopSearchResult
-from app.services import normalizers, ntcapi_client, stop_cache
-from app.services.cache import SkipCache, cache_force_refresh, cache_get_or_fetch, cache_peek_fresh
+from app.models.stop import (
+    CacheInfo,
+    CacheRefreshResponse,
+    NearbyStop,
+    StopAnnouncementsEnvelope,
+    StopDetail,
+    StopInfo,
+    StopSearchResult,
+)
+from app.services import normalizers, ntcapi_client, refresh_guard, route_cache, stop_cache
+from app.services.cache import (
+    SkipCache,
+    cache_delete,
+    cache_force_refresh,
+    cache_get_or_fetch,
+    cache_peek_created_at,
+    cache_peek_fresh,
+    cache_set,
+)
 from app.services.iett_client import IettApiError, IettClient
 from app.services.ntcapi_client import ExternalNtcApiBudgetError, NtcApiError, request_surface
 from app.utils.http import call_optional_async
@@ -50,6 +70,19 @@ _plate_bg_sem_loop: asyncio.AbstractEventLoop | None = None
 _plate_bg_sem_limit: int = 0
 _route_name_bg_inflight: set[str] = set()
 _route_name_bg_tasks: set[asyncio.Task[None]] = set()
+_route_stops_bg_inflight: set[str] = set()
+_route_stops_bg_tasks: set[asyncio.Task[None]] = set()
+_route_stops_bg_sem: asyncio.Semaphore | None = None
+_route_stops_bg_sem_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_route_stops_bg_sem() -> asyncio.Semaphore:
+    global _route_stops_bg_sem, _route_stops_bg_sem_loop  # noqa: PLW0603
+    loop = asyncio.get_running_loop()
+    if _route_stops_bg_sem is None or _route_stops_bg_sem_loop is not loop:
+        _route_stops_bg_sem = asyncio.Semaphore(1)
+        _route_stops_bg_sem_loop = loop
+    return _route_stops_bg_sem
 
 
 def _get_plate_bg_sem() -> asyncio.Semaphore:
@@ -176,9 +209,63 @@ def _enqueue_route_name_enrichment(route_codes: list[str]) -> int:
     return scheduled
 
 
+def _enqueue_route_stops_enrichment(route_codes: list[str]) -> int:
+    """Schedule bounded background route-stop warms so depar variants classify in O(1)."""
+    if not route_codes:
+        return 0
+    if request_surface.get() == "external":
+        return 0
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return 0
+    gov = ntcapi_client.get_governor_status()
+    if gov.get("cooldown_active") or float(gov.get("cooldown_remaining_seconds") or 0) > 0:
+        return 0
+
+    max_per_call = 2
+    max_queue = 16
+    scheduled = 0
+    for rc in route_codes:
+        if scheduled >= max_per_call:
+            break
+        clean_rc = turkish_upper(rc.strip())
+        if not clean_rc or clean_rc in _route_stops_bg_inflight:
+            continue
+        if len(_route_stops_bg_inflight) >= max_queue or len(_route_stops_bg_tasks) >= max_queue:
+            break
+        if route_cache.has_route_stops_in_memory(clean_rc):
+            continue
+
+        _route_stops_bg_inflight.add(clean_rc)
+
+        async def _worker(code: str = clean_rc) -> None:
+            try:
+                async with _get_route_stops_bg_sem():
+                    if route_cache.has_route_stops_in_memory(code):
+                        return
+                    if ntcapi_client.get_governor_status().get("cooldown_active"):
+                        return
+                    from app.routers.routes import get_route_stops  # noqa: PLC0415
+
+                    await asyncio.wait_for(get_route_stops(code), timeout=4.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Background route stops enrichment skipped for %s: %s", code, exc)
+            finally:
+                _route_stops_bg_inflight.discard(code)
+
+        task = asyncio.create_task(_worker())
+        _route_stops_bg_tasks.add(task)
+        task.add_done_callback(_route_stops_bg_tasks.discard)
+        scheduled += 1
+    return scheduled
+
+
 async def cancel_plate_enrichment_tasks() -> None:
-    """Cancel and drain any pending background plate & route-name warmer tasks (lifespan / tests)."""
-    tasks = list(_plate_bg_tasks) + list(_route_name_bg_tasks)
+    """Cancel and drain any pending background plate, route-name & route-stops warmer tasks."""
+    tasks = list(_plate_bg_tasks) + list(_route_name_bg_tasks) + list(_route_stops_bg_tasks)
     for task in tasks:
         task.cancel()
     if tasks:
@@ -187,6 +274,8 @@ async def cancel_plate_enrichment_tasks() -> None:
     _plate_bg_inflight.clear()
     _route_name_bg_tasks.clear()
     _route_name_bg_inflight.clear()
+    _route_stops_bg_tasks.clear()
+    _route_stops_bg_inflight.clear()
 
 
 def _harvest_ybs_buses_to_fleet(canonical: list[CanonicalArrival]) -> int:
@@ -218,6 +307,7 @@ def _harvest_ybs_buses_to_fleet(canonical: list[CanonicalArrival]) -> int:
                 accessible=amenities.get("accessible") if isinstance(amenities, dict) else None,
                 has_usb=amenities.get("usb") if isinstance(amenities, dict) else None,
                 has_wifi=amenities.get("wifi") if isinstance(amenities, dict) else None,
+                has_bicycle_rack=amenities.get("bicycle") if isinstance(amenities, dict) else None,
                 is_air_conditioned=amenities.get("ac") if isinstance(amenities, dict) else None,
             )
         )
@@ -250,12 +340,22 @@ def _lookup_warm_route_name(rc: str) -> str | None:
         cleaned = normalizers.arrivals.clean_destination(mem_route_name)
         if cleaned:
             return cleaned
+    cached_disk_name = route_cache.get_cached_route_name(rc_norm)
+    if cached_disk_name:
+        cleaned = normalizers.arrivals.clean_destination(cached_disk_name)
+        if cleaned:
+            return cleaned
     return None
 
 
 def _reset_arrivals_force_cooldown() -> None:
-    """Clear per-stop force-refresh cooldown map (for tests)."""
+    """Clear per-stop force-refresh cooldown map and bg stops inflight state (for tests)."""
     _arrivals_force_last.clear()
+    for task in list(_route_stops_bg_tasks):
+        if not task.done():
+            task.cancel()
+    _route_stops_bg_tasks.clear()
+    _route_stops_bg_inflight.clear()
 
 
 def _haversine_m(user_lat: float, user_lon: float, stop_lat: float, stop_lon: float) -> float:
@@ -569,6 +669,21 @@ async def fetch_stop_arrivals_data(
             # Zero-waste harvesting: feed valid live bus positions from ybs into the fleet store
             _harvest_ybs_buses_to_fleet(canonical)
 
+            # Prefer cached directional variant direction_name before falling back to static route_names.
+            for a in canonical:
+                dest = a.get("destination")
+                if not dest or normalizers.arrivals.is_destination_incomplete(dest):
+                    var_dir_name = route_cache.get_cached_variant_direction_name(
+                        a.get("route_variant")
+                    )
+                    if var_dir_name:
+                        cleaned_var = normalizers.arrivals.clean_destination(var_dir_name)
+                        if cleaned_var and not normalizers.arrivals.is_destination_incomplete(
+                            cleaned_var
+                        ):
+                            a["destination"] = cleaned_var
+                            a["destination_is_directional"] = True
+
             missing_routes = list(
                 {
                     rc
@@ -632,6 +747,7 @@ async def fetch_stop_arrivals_data(
                         enriched = route_names[rc]
                         if enriched:
                             a["destination"] = enriched
+                            a["destination_is_directional"] = False
 
             missing_plates = [
                 k
@@ -751,18 +867,61 @@ async def fetch_stop_arrivals_data(
     # full StopPage reads (using warm RAM routes:name / routes:meta / fleet cache with 0 network I/O),
     # and strip any still-residual leading/trailing hyphens only at final output construction.
     result = []
+    cold_depar_routes: list[str] = []
+    seen_cold_depar: set[str] = set()
+    can_bg_warm = not bundle_fast and request_surface.get() == "pwa"
     for a in arrivals_data:
         kapino = a.get("kapino")
         plate = a.get("plate") or (get_plate_by_kapino(kapino) if kapino else None)
         dest = a.get("destination")
+        dest_is_dir = a.get("destination_is_directional")
         rc = a.get("route_code")
-        if rc and (not dest or normalizers.arrivals.is_destination_incomplete(dest)):
-            warm_dest = _lookup_warm_route_name(str(rc))
-            if warm_dest:
-                dest = warm_dest
+        route_variant = a.get("route_variant")
+        if not dest or normalizers.arrivals.is_destination_incomplete(dest):
+            var_dir_name = route_cache.get_cached_variant_direction_name(route_variant)
+            if var_dir_name:
+                cleaned_var = normalizers.arrivals.clean_destination(var_dir_name)
+                if cleaned_var and not normalizers.arrivals.is_destination_incomplete(cleaned_var):
+                    dest = cleaned_var
+                    dest_is_dir = True
+            if rc and (not dest or normalizers.arrivals.is_destination_incomplete(dest)):
+                warm_dest = _lookup_warm_route_name(str(rc))
+                if warm_dest:
+                    dest = warm_dest
+                    dest_is_dir = False
         if dest and normalizers.arrivals.is_destination_incomplete(dest):
             dest = re.sub(r"^[\s-]+|[\s-]+$", "", str(dest)).strip()
-        result.append(Arrival.model_validate({**a, "plate": plate, "destination": dest or ""}))
+            dest_is_dir = False
+        is_true_depar = route_cache.classify_true_depar(
+            route_variant,
+            hat_kodu=str(rc) if rc else None,
+        )
+        if can_bg_warm and rc and route_variant:
+            v_str = str(route_variant).strip()
+            rc_str = str(rc).strip()
+            rc_norm = turkish_upper(rc_str)
+            if (
+                v_str
+                and rc_norm
+                and rc_norm not in seen_cold_depar
+                and not route_cache._is_canonical_variant(v_str.upper())
+                and not route_cache.has_route_stops_in_memory(rc_norm)
+            ):
+                seen_cold_depar.add(rc_norm)
+                cold_depar_routes.append(rc_norm)
+        result.append(
+            Arrival.model_validate(
+                {
+                    **a,
+                    "plate": plate,
+                    "destination": dest or "",
+                    "destination_is_directional": dest_is_dir,
+                    "is_true_depar": is_true_depar,
+                }
+            )
+        )
+    if cold_depar_routes:
+        _enqueue_route_stops_enrichment(cold_depar_routes)
     return result
 
 
@@ -915,11 +1074,11 @@ async def get_stop_detail(
     return StopDetail.model_validate(detail_data)
 
 
-async def fetch_stop_announcements_data(
+async def fetch_stop_announcements_envelope(
     dcode: str,
     response: Response | None = None,
-) -> list[Announcement]:
-    """Fetch merged route disruptions and stop-level traffic notices for *dcode*."""
+) -> StopAnnouncementsEnvelope:
+    """Fetch merged route disruptions and stop-level traffic notices with degradation envelope."""
     dcode = dcode.strip()
     key = f"stops:announcements:{dcode}"
 
@@ -1014,8 +1173,20 @@ async def fetch_stop_announcements_data(
                 )
                 seen.add(key_tuple)
 
-        if not global_ok or not stop_ok:
-            raise SkipCache({"_degraded": True, "items": combined})
+        failed_sources: list[Literal["global", "stop"]] = []
+        if not global_ok:
+            failed_sources.append("global")
+        if not stop_ok:
+            failed_sources.append("stop")
+
+        if failed_sources:
+            raise SkipCache(
+                {
+                    "_degraded": True,
+                    "failed_sources": failed_sources,
+                    "items": combined,
+                }
+            )
 
         return combined
 
@@ -1026,18 +1197,41 @@ async def fetch_stop_announcements_data(
         if response is not None:
             response.headers["X-IETT-Announcements-Degraded"] = "true"
         announcements_data = announcements_result["items"]
-    else:
-        announcements_data = announcements_result
-    return [Announcement.model_validate(a) for a in announcements_data]
+        failed_sources_out: list[Literal["global", "stop"]] = list(
+            announcements_result.get("failed_sources") or []
+        )
+        return StopAnnouncementsEnvelope(
+            items=[Announcement.model_validate(a) for a in announcements_data],
+            degraded=True,
+            failed_sources=failed_sources_out,
+        )
+    return StopAnnouncementsEnvelope(
+        items=[Announcement.model_validate(a) for a in announcements_result],
+        degraded=False,
+        failed_sources=[],
+    )
 
 
-@router.get("/{dcode}/announcements", response_model=list[Announcement])
+async def fetch_stop_announcements_data(
+    dcode: str,
+    response: Response | None = None,
+) -> list[Announcement]:
+    """Fetch merged route disruptions and stop-level traffic notices for *dcode*."""
+    env = await fetch_stop_announcements_envelope(dcode, response=response)
+    return env.items
+
+
+@router.get("/{dcode}/announcements", response_model=list[Announcement] | StopAnnouncementsEnvelope)
 @limiter.limit("600/minute")
 async def get_stop_announcements(
     request: Request,
     response: Response,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
-) -> list[Announcement]:
+    envelope: bool = Query(
+        False,
+        description="When true, wrap announcements in {items, degraded, failed_sources} JSON envelope.",
+    ),
+) -> list[Announcement] | StopAnnouncementsEnvelope:
     """Live traffic and route announcements for a specific stop.
 
     This endpoint gives you all alerts that might affect a passenger waiting at this stop.
@@ -1046,7 +1240,10 @@ async def get_stop_announcements(
       1) **Route Disruptions:** Global route disruptions for **all routes** passing through this stop.
       2) **Stop Traffic:** Stop-specific real-time traffic/congestion notices (e.g., "TRAFİK YOĞUNLUĞU").
     """
-    return await fetch_stop_announcements_data(dcode, response=response)
+    env = await fetch_stop_announcements_envelope(dcode, response=response)
+    if envelope:
+        return env
+    return env.items
 
 
 def _has_stop_info_fields(info: dict[str, Any] | None) -> bool:
@@ -1060,6 +1257,66 @@ def _has_stop_info_fields(info: dict[str, Any] | None) -> bool:
     )
 
 
+def _build_stop_cache_info(
+    *,
+    ts: float | None,
+    source: str,
+    dcode: str,
+) -> CacheInfo:
+    now = time.time()
+    cached_at = (
+        datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
+        if ts is not None
+        else None
+    )
+    age_seconds = max(0, int(now - ts)) if ts is not None else None
+    cooldown_rem = refresh_guard.get_entity_cooldown_remaining(f"stop:{dcode}")
+    return CacheInfo(
+        cached_at=cached_at,
+        age_seconds=age_seconds,
+        source=cast(Any, source),
+        refresh_cooldown_remaining_s=cooldown_rem,
+    )
+
+
+async def _fetch_stop_info_upstream(
+    dcode: str,
+) -> tuple[dict[str, Any] | None, IettApiError | None]:
+    """Fetch stop info from Tier 1 (HTML) -> Tier 2 (SOAP) without falling back to disk."""
+    client = IettClient(get_session())
+    info: dict[str, Any] | None = None
+    scrape_exc: IettApiError | None = None
+
+    # Tier 1: StationDetail HTML scrape (primary, zero extra SOAP unless needed)
+    try:
+        scraped = await client.scrape_stop_info(dcode)
+        if isinstance(scraped, dict):
+            info = scraped
+    except IettApiError as exc:
+        scrape_exc = exc
+        logger.warning(
+            "scrape_stop_info failed for %s, trying GetDurak_json fallback: %s", dcode, exc
+        )
+
+    # Tier 2: GetDurak_json SOAP fallback
+    if not _has_stop_info_fields(info):
+        try:
+            soap_info = await call_optional_async(client, "get_stop_info_soap", dcode, timeout=5.0)
+            if isinstance(soap_info, dict) and _has_stop_info_fields(soap_info):
+                info = (
+                    {
+                        **soap_info,
+                        **{k: v for k, v in info.items() if v is not None},
+                    }
+                    if info
+                    else soap_info
+                )
+        except (IettApiError, asyncio.TimeoutError) as soap_exc:
+            logger.warning("get_stop_info_soap fallback failed for %s: %s", dcode, soap_exc)
+
+    return info, scrape_exc
+
+
 @router.get("/{dcode}/info", response_model=StopInfo)
 @limiter.limit("600/minute")
 async def get_stop_info(
@@ -1067,45 +1324,19 @@ async def get_stop_info(
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
 ):
     """Fetch stop metadata with 3-tier fallback (StationDetail HTML -> GetDurak_json SOAP -> stop_cache)."""
+    dcode = dcode.strip()
     key = f"stop:info:{dcode}"
+    fetch_state: dict[str, Any] = {"succeeded": False, "source": "live", "ts": None}
 
     async def _fetch():
-        client = IettClient(get_session())
-        info: dict[str, Any] | None = None
-        scrape_exc: IettApiError | None = None
-
-        # Tier 1: StationDetail HTML scrape (primary, zero extra SOAP unless needed)
-        try:
-            scraped = await client.scrape_stop_info(dcode)
-            if isinstance(scraped, dict):
-                info = scraped
-        except IettApiError as exc:
-            scrape_exc = exc
-            logger.warning(
-                "scrape_stop_info failed for %s, trying GetDurak_json fallback: %s", dcode, exc
-            )
-
-        # Tier 2: GetDurak_json SOAP fallback
-        if not _has_stop_info_fields(info):
-            try:
-                soap_info = await call_optional_async(
-                    client, "get_stop_info_soap", dcode, timeout=5.0
-                )
-                if isinstance(soap_info, dict) and _has_stop_info_fields(soap_info):
-                    info = (
-                        {
-                            **soap_info,
-                            **{k: v for k, v in info.items() if v is not None},
-                        }
-                        if info
-                        else soap_info
-                    )
-            except (IettApiError, asyncio.TimeoutError) as soap_exc:
-                logger.warning("get_stop_info_soap fallback failed for %s: %s", dcode, soap_exc)
+        info, scrape_exc = await _fetch_stop_info_upstream(dcode)
 
         if _has_stop_info_fields(info):
             assert info is not None
             record_stops_batch([info])
+            fetch_state["source"] = "live"
+            fetch_state["ts"] = time.time()
+            fetch_state["succeeded"] = True
             return info
 
         # Tier 3: Local SQLite / memory stop_cache fallback
@@ -1114,7 +1345,7 @@ async def get_stop_info(
         if cached or mem:
             src_mem = mem or {}
             src_db = cached or {}
-            cache_info = {
+            cache_info_payload = {
                 "dcode": dcode,
                 "ilce": src_db.get("district") or src_mem.get("district"),
                 "fiziki_durum": src_db.get("fiziki_durum") or src_mem.get("fiziki_durum"),
@@ -1124,19 +1355,181 @@ async def get_stop_info(
                     else src_mem.get("akilli_durak")
                 ),
             }
-            if _has_stop_info_fields(cache_info):
+            if _has_stop_info_fields(cache_info_payload):
+                fetch_state["source"] = "disk" if cached else "memory"
+                raw_ts = src_db.get("updated_at")
+                fetch_state["ts"] = float(raw_ts) if raw_ts is not None else time.time()
+                fetch_state["succeeded"] = True
                 # Avoid locking partial/degraded fallback rows into the 24 h cache.
-                if cache_info["fiziki_durum"] is None or cache_info["akilli_durak"] is None:
-                    raise SkipCache(cache_info)
-                return cache_info
+                if (
+                    cache_info_payload["fiziki_durum"] is None
+                    or cache_info_payload["akilli_durak"] is None
+                ):
+                    raise SkipCache(cache_info_payload)
+                return cache_info_payload
 
         if info is not None:
+            fetch_state["source"] = "live"
+            fetch_state["ts"] = time.time()
+            fetch_state["succeeded"] = True
             return info
         raise HTTPException(502, detail="Durak bilgi servisine ulaşılamadı.") from scrape_exc
 
-    return await cache_get_or_fetch(
+    data = await cache_get_or_fetch(
         key,
         86400,  # 24 hours
         _fetch,
         stale_ttl=86400 * 2,
     )
+    if fetch_state["succeeded"]:
+        source = fetch_state["source"]
+        ts = fetch_state["ts"]
+    else:
+        source = "memory"
+        ts = cache_peek_created_at(key)
+        if ts is None:
+            cached_row = await asyncio.to_thread(stop_cache.get_stop, dcode)
+            if cached_row and cached_row.get("updated_at") is not None:
+                ts = float(cached_row["updated_at"])
+                source = "disk"
+
+    cache_meta = _build_stop_cache_info(ts=ts, source=source, dcode=dcode)
+    return {**data, "cache_info": cache_meta}
+
+
+async def invalidate_and_refresh_stop(dcode: str) -> dict[str, Any]:
+    """Atomically invalidate RAM caches for *dcode*, fetch fresh upstream data, and update stops.db + deps.
+
+    Requires both stop physical info and stop detail to refresh cleanly from upstream before
+    committing ``stops.db`` updates or reporting ``refreshed``.
+    """
+    dcode = dcode.strip()
+
+    for ram_key in (
+        f"stop:info:{dcode}",
+        f"stops:detail:{dcode}",
+        f"stops:routes:{dcode}",
+        f"stops:announcements:{dcode}",
+    ):
+        await cache_delete(ram_key)
+
+    last_exc: Exception | None = None
+    fresh_info: dict[str, Any] | None = None
+    fresh_detail: dict[str, Any] | None = None
+    fresh_routes: list[str] | None = None
+
+    info, scrape_exc = await _fetch_stop_info_upstream(dcode)
+    if scrape_exc is not None:
+        last_exc = scrape_exc
+    if _has_stop_info_fields(info):
+        assert info is not None
+        fresh_info = info
+
+    client = IettClient(get_session())
+    try:
+        detail = await client.get_stop_detail(dcode)
+        if detail is not None:
+            fresh_detail = detail.model_dump()
+    except Exception as exc:
+        last_exc = exc
+        logger.warning("Stop force-refresh detail failed for %s: %s", dcode, exc)
+
+    if fresh_info is None or fresh_detail is None:
+        raise HTTPException(
+            status_code=502,
+            detail="Durak önbelleği upstream servislerden tam olarak yenilenemedi.",
+        ) from last_exc
+
+    await cache_set(f"stop:info:{dcode}", fresh_info, 86400, stale_ttl=86400 * 2)
+    await cache_set(
+        f"stops:detail:{dcode}",
+        fresh_detail,
+        settings.cache_ttl_stops,
+        stale_ttl=settings.cache_stale_ttl,
+    )
+
+    try:
+        route_codes = await client.get_routes_at_stop(dcode)
+        if isinstance(route_codes, list):
+            fresh_routes = sorted(route_codes)
+            await cache_set(
+                f"stops:routes:{dcode}",
+                fresh_routes,
+                settings.cache_ttl_search,
+                stale_ttl=settings.cache_stale_ttl,
+            )
+    except Exception as exc:
+        logger.debug("Stop force-refresh routes skipped for %s: %s", dcode, exc)
+
+    merged: dict[str, Any] = {"stop_code": dcode}
+    if fresh_detail:
+        merged.update(fresh_detail)
+    if fresh_info:
+        for k, v in fresh_info.items():
+            if v is not None:
+                merged[k] = v
+    if not merged.get("stop_name") and not merged.get("name"):
+        existing_mem = get_stop_info_by_code(dcode)
+        if existing_mem and existing_mem.get("stop_name"):
+            merged["stop_name"] = existing_mem["stop_name"]
+
+    await drain_pending_stop_persistence()
+    await asyncio.to_thread(stop_cache.upsert_stops_batch, [merged])
+    record_stops_batch([merged], persist=False, force_update=True)
+
+    return {
+        "info": fresh_info,
+        "detail": fresh_detail,
+        "routes": fresh_routes,
+    }
+
+
+def _raise_stop_governor_cooldown_503() -> None:
+    gov = ntcapi_client.get_governor_status()
+    if gov.get("cooldown_active"):
+        rem = gov.get("cooldown_remaining_seconds")
+        retry_s = max(
+            1,
+            _math.ceil(float(rem if rem is not None else settings.ntcapi_ban_cooldown_seconds)),
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Upstream servis geçici soğuma modunda; lütfen daha sonra tekrar deneyin.",
+            headers={"Retry-After": str(retry_s)},
+        )
+
+
+@router.post("/{dcode}/cache/refresh", response_model=CacheRefreshResponse)
+@limiter.limit("1/minute")
+async def refresh_stop_cache(
+    request: Request,
+    dcode: str = Path(..., pattern=r"^\d{4,10}$"),
+):
+    """PWA-only strict force-refresh for a stop's cached info, detail, and routes."""
+    dcode = dcode.strip()
+    _raise_stop_governor_cooldown_503()
+
+    entity_key = f"stop:{dcode}"
+    client_ip = get_trusted_client_ip(request)
+    async with refresh_guard.get_entity_lock(entity_key):
+        allowed, retry_after, detail_msg, res_token = refresh_guard.reserve_force_refresh(
+            entity_key, client_ip
+        )
+        if not allowed:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": detail_msg, "retry_after_seconds": retry_after},
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        try:
+            _raise_stop_governor_cooldown_503()
+            await invalidate_and_refresh_stop(dcode)
+        except BaseException:
+            refresh_guard.release_force_refresh_reservation(client_ip, res_token)
+            raise
+
+        refresh_guard.commit_force_refresh_reservation(entity_key, client_ip, res_token)
+        now = time.time()
+        cache_meta = _build_stop_cache_info(ts=now, source="live", dcode=dcode)
+        return CacheRefreshResponse(status="refreshed", cache_info=cache_meta)

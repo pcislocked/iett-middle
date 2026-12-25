@@ -71,6 +71,9 @@ def get_real_ip(request: Request) -> str:
     return peer_host or "unknown"
 
 
+get_trusted_client_ip = get_real_ip
+
+
 def get_client_country(request: Request) -> str:
     if _is_trusted_proxy_peer(request.client.host if request.client else None):
         country = request.headers.get("CF-IPCountry", "").strip()
@@ -213,6 +216,19 @@ def get_route_name_in_memory(route_code: str) -> str | None:
     return _route_name_cache.get(route_code.strip().upper())
 
 
+def update_route_name_in_memory(route_code: str, name: str | None) -> None:
+    """Update or clear a route's in-memory display name mirror."""
+    if not route_code:
+        return
+    key = route_code.strip().upper()
+    cleaned = name.strip() if isinstance(name, str) else ""
+    if cleaned:
+        if len(_route_name_cache) < 5000 or key in _route_name_cache:
+            _route_name_cache[key] = cleaned
+    else:
+        _route_name_cache.pop(key, None)
+
+
 def get_fleet_snapshot() -> list[dict[str, Any]]:
     """Return current fleet as a list of dicts (thread-safe read)."""
     return list(_fleet.values())
@@ -240,11 +256,11 @@ def find_bus_in_fleet(
             ):
                 return b, b.get("kapino")
 
-        # Check persistent cache for alternate plate or door code mapping
+        # Check persistent cache via non-blocking O(1) memory mirror
         try:
             from app.services import vehicle_cache
 
-            veh = vehicle_cache.get_vehicle(clean_q)
+            veh = vehicle_cache.get_vehicle_fast(clean_q)
             if veh:
                 canonical_clean = veh.get("clean_kapino")
                 if canonical_clean:
@@ -262,11 +278,11 @@ def find_bus_in_fleet(
     if bus:
         return bus, bus.get("kapino")
 
-    # Check persistent cache for alternate plate or door code mapping
+    # Check persistent cache via non-blocking O(1) memory mirror
     try:
         from app.services import vehicle_cache
 
-        veh = vehicle_cache.get_vehicle(clean_q)
+        veh = vehicle_cache.get_vehicle_fast(clean_q)
         if veh:
             canonical_clean = veh.get("clean_kapino")
             if canonical_clean:
@@ -369,7 +385,7 @@ def get_plate_by_kapino(kapino: str) -> str | None:
 
         from app.services import vehicle_cache  # noqa: PLC0415
 
-        veh = vehicle_cache.get_vehicle(clean_k)
+        veh = vehicle_cache.get_vehicle_fast(clean_k)
         if veh and veh.get("plate"):
             return veh["plate"]
 
@@ -669,6 +685,16 @@ def _apply_prepared_fleet(
                 # last variant only while the vehicle remains on the same route
                 # and direction, so a reassignment cannot carry stale trip data.
                 dumped["route_variant"] = prev["route_variant"]
+            current_variant = (dumped.get("route_variant") or "").strip().upper()
+            previous_variant = (prev.get("route_variant") or "").strip().upper()
+            if (
+                dumped.get("is_true_depar") is None
+                and prev.get("is_true_depar") is not None
+                and same_trip_identity
+                and current_variant
+                and current_variant == previous_variant
+            ):
+                dumped["is_true_depar"] = prev["is_true_depar"]
             if not is_full_snapshot:
                 for field in (
                     "speed",
@@ -700,6 +726,16 @@ def _apply_prepared_fleet(
             ):
                 if dumped.get(field) is None and prev.get(field) is not None:
                     dumped[field] = prev[field]
+        if dumped.get("is_true_depar") is None and dumped.get("route_variant"):
+            from app.services import route_cache  # noqa: PLC0415
+
+            classified_depar = route_cache.classify_true_depar(
+                dumped.get("route_variant"),
+                hat_kodu=dumped.get("route_code"),
+                direction=dumped.get("direction_letter"),
+            )
+            if classified_depar is not None:
+                dumped["is_true_depar"] = classified_depar
         if clean_p and dumped.get("plate") == _raw_plate:
             clean_plate_by_k[k] = clean_p
         _fleet[k] = dumped
@@ -929,12 +965,37 @@ def clear_stop_store() -> None:
     _stop_by_code.clear()
     _stop_search_entries.clear()
     _stop_grid.clear()
+    _coalesced_stop_writes.clear()
     _stop_index_updated_at = None
     _full_stop_catalog_loaded = False
 
 
-def record_stops_batch(items: list[dict[str, Any]], persist: bool = True) -> None:
-    """Record discovered stops into in-memory store and persist asynchronously to SQLite stop cache."""
+def _remove_from_stop_grid(stop_code: str, lat: float, lon: float) -> None:
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return
+    cell = _grid_cell(lat, lon)
+    bucket = _stop_grid.get(cell)
+    if not bucket:
+        return
+    kept = [item for item in bucket if item[4].get("stop_code") != stop_code]
+    if kept:
+        _stop_grid[cell] = kept
+    else:
+        _stop_grid.pop(cell, None)
+
+
+def record_stops_batch(
+    items: list[dict[str, Any]],
+    persist: bool = True,
+    *,
+    force_update: bool = False,
+) -> None:
+    """Record discovered stops into in-memory store and persist asynchronously to SQLite stop cache.
+
+    When *force_update* is True (e.g. manual force-refresh), non-empty incoming fields overwrite
+    existing in-memory fields, refresh search keys, and relocate the stop in ``_stop_grid`` if
+    coordinates changed.
+    """
     global _stop_index_updated_at  # noqa: PLW0603
     if not items:
         return
@@ -977,38 +1038,56 @@ def record_stops_batch(items: list[dict[str, Any]], persist: bool = True) -> Non
 
         existing = _stop_by_code.get(code)
         if existing:
-            had_coords = (
-                existing.get("latitude") is not None and existing.get("longitude") is not None
-            )
-            if not existing.get("stop_name") and name:
+            old_lat = existing.get("latitude")
+            old_lon = existing.get("longitude")
+            had_coords = old_lat is not None and old_lon is not None
+
+            if name and (force_update or not existing.get("stop_name")):
                 existing["stop_name"] = name
                 _index_stop_search_entry(code, existing)
             elif not name and existing.get("stop_name"):
                 cleaned["stop_name"] = existing["stop_name"]
 
-            if existing.get("latitude") is None and cleaned["latitude"] is not None:
+            if cleaned["latitude"] is not None and (
+                force_update or existing.get("latitude") is None
+            ):
                 existing["latitude"] = cleaned["latitude"]
-            if existing.get("longitude") is None and cleaned["longitude"] is not None:
+            if cleaned["longitude"] is not None and (
+                force_update or existing.get("longitude") is None
+            ):
                 existing["longitude"] = cleaned["longitude"]
-            if not existing.get("district") and cleaned["district"]:
+            if cleaned["district"] and (force_update or not existing.get("district")):
                 existing["district"] = cleaned["district"]
-            if not existing.get("direction") and cleaned["direction"]:
+            if cleaned["direction"] and (force_update or not existing.get("direction")):
                 existing["direction"] = cleaned["direction"]
-            if not existing.get("fiziki_durum") and cleaned["fiziki_durum"]:
+            if cleaned["fiziki_durum"] and (force_update or not existing.get("fiziki_durum")):
                 existing["fiziki_durum"] = cleaned["fiziki_durum"]
-            if existing.get("akilli_durak") is None and cleaned["akilli_durak"] is not None:
+            if cleaned["akilli_durak"] is not None and (
+                force_update or existing.get("akilli_durak") is None
+            ):
                 existing["akilli_durak"] = cleaned["akilli_durak"]
-            if not existing.get("durak_tipi") and cleaned["durak_tipi"]:
+            if cleaned["durak_tipi"] and (force_update or not existing.get("durak_tipi")):
                 existing["durak_tipi"] = cleaned["durak_tipi"]
-            if not existing.get("engelli_kullanim") and cleaned["engelli_kullanim"]:
+            if cleaned["engelli_kullanim"] and (
+                force_update or not existing.get("engelli_kullanim")
+            ):
                 existing["engelli_kullanim"] = cleaned["engelli_kullanim"]
 
-            if (
-                not had_coords
-                and existing.get("latitude") is not None
-                and existing.get("longitude") is not None
-            ):
+            new_lat = existing.get("latitude")
+            new_lon = existing.get("longitude")
+            has_coords = new_lat is not None and new_lon is not None
+            if not had_coords and has_coords:
                 _stop_index.append(existing)
+                _add_to_stop_grid(existing)
+                _stop_index_updated_at = datetime.now(UTC)
+            elif (
+                force_update
+                and old_lat is not None
+                and old_lon is not None
+                and has_coords
+                and (old_lat != new_lat or old_lon != new_lon)
+            ):
+                _remove_from_stop_grid(code, float(old_lat), float(old_lon))
                 _add_to_stop_grid(existing)
                 _stop_index_updated_at = datetime.now(UTC)
         else:
@@ -1025,13 +1104,99 @@ def record_stops_batch(items: list[dict[str, Any]], persist: bool = True) -> Non
     if persist and cleaned_items:
         items_to_persist = [item for item in cleaned_items if item.get("stop_name")]
         if items_to_persist:
-            from app.services import stop_cache  # noqa: PLC0415
-
             try:
                 loop = asyncio.get_running_loop()
-                loop.run_in_executor(None, stop_cache.upsert_stops_batch, items_to_persist)
             except RuntimeError:
+                from app.services import stop_cache  # noqa: PLC0415
+
                 stop_cache.upsert_stops_batch(items_to_persist)
+            else:
+                _enqueue_coalesced_stop_writes(loop, items_to_persist)
+
+
+_MAX_COALESCED_STOP_WRITES = 20_000
+_coalesced_stop_writes: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_inflight_stop_persist_future: asyncio.Future[Any] | None = None
+_inflight_stop_persist_loop_id: int | None = None
+_pending_stop_persist_futures: set[asyncio.Future[Any]] = set()
+
+
+def _schedule_next_stop_persist_batch(loop: asyncio.AbstractEventLoop) -> None:
+    global _inflight_stop_persist_future, _inflight_stop_persist_loop_id  # noqa: PLW0603
+    if not _coalesced_stop_writes:
+        return
+    loop_id = id(loop)
+    if (
+        _inflight_stop_persist_future is not None
+        and not _inflight_stop_persist_future.done()
+        and _inflight_stop_persist_loop_id == loop_id
+    ):
+        return
+
+    from app.services import stop_cache  # noqa: PLC0415
+
+    batch = list(_coalesced_stop_writes.values())
+    _coalesced_stop_writes.clear()
+    try:
+        fut = loop.run_in_executor(None, stop_cache.upsert_stops_batch, batch)
+    except RuntimeError:
+        # Loop closing: persist synchronously so queued writes are not lost.
+        stop_cache.upsert_stops_batch(batch)
+        return
+
+    _inflight_stop_persist_future = fut
+    _inflight_stop_persist_loop_id = loop_id
+    _pending_stop_persist_futures.add(fut)
+
+    def _on_done(done_fut: asyncio.Future[Any]) -> None:
+        global _inflight_stop_persist_future  # noqa: PLW0603
+        _pending_stop_persist_futures.discard(done_fut)
+        exc = None if done_fut.cancelled() else done_fut.exception()
+        if exc is not None:
+            logger.warning("Background stop_cache batch persistence failed: %s", exc)
+        if _inflight_stop_persist_future is done_fut:
+            _inflight_stop_persist_future = None
+        if _coalesced_stop_writes and not loop.is_closed():
+            _schedule_next_stop_persist_batch(loop)
+
+    fut.add_done_callback(_on_done)
+
+
+def _enqueue_coalesced_stop_writes(
+    loop: asyncio.AbstractEventLoop,
+    items: list[dict[str, Any]],
+) -> None:
+    cap = max(1, int(_MAX_COALESCED_STOP_WRITES))
+    for item in items:
+        code = str(item.get("stop_code") or item.get("dcode") or "").strip()
+        if not code:
+            continue
+        existing = _coalesced_stop_writes.get(code)
+        if existing is not None:
+            for k, v in item.items():
+                if v is not None:
+                    existing[k] = v
+            _coalesced_stop_writes.move_to_end(code)
+        else:
+            while len(_coalesced_stop_writes) >= cap:
+                _coalesced_stop_writes.popitem(last=False)
+            _coalesced_stop_writes[code] = dict(item)
+
+    _schedule_next_stop_persist_batch(loop)
+
+
+async def drain_pending_stop_persistence() -> None:
+    """Await in-flight and coalesced background stop_cache writes before closing or force-refreshing SQLite."""
+    loop = asyncio.get_running_loop()
+    while True:
+        if _coalesced_stop_writes:
+            _schedule_next_stop_persist_batch(loop)
+        pending = [f for f in list(_pending_stop_persist_futures) if not f.done()]
+        if not pending and not _coalesced_stop_writes:
+            break
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    _pending_stop_persist_futures.clear()
 
 
 def get_stop_index_updated_at() -> datetime | None:

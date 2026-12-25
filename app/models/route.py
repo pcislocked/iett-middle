@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from typing import Literal
+
+from pydantic import BaseModel, Field
 
 
 class ScheduledDeparture(BaseModel):
@@ -39,8 +41,27 @@ class RouteSearchResult(BaseModel):
     name: str  # e.g. "TUZLA ŞİFA MAHALLESİ - 4. LEVENT METRO"
 
 
+class CacheInfo(BaseModel):
+    cached_at: str | None = None
+    age_seconds: int | None = None
+    source: Literal["disk", "memory", "live"] = "live"
+    refresh_cooldown_remaining_s: int = 0
+
+
+class CacheRefreshResponse(BaseModel):
+    status: Literal["refreshed"] = "refreshed"
+    cache_info: CacheInfo
+
+
+class StopAnnouncementsEnvelope(BaseModel):
+    items: list[Announcement]
+    degraded: bool = False
+    failed_sources: list[Literal["global", "stop"]] = Field(default_factory=list)
+
+
 class RouteInfo(BaseModel):
     hat_kodu: str
     trip_duration_min: int | None
     hat_tipi: str | None
     tarife: str | None
+    cache_info: CacheInfo | None = None

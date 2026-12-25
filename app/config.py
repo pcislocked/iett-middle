@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     osrm_base: str = "https://router.project-osrm.org"
 
     cache_ttl_fleet: int = 30
+    cache_max_size: int = 3000
+    cache_force_refresh_cooldown_seconds: int = 3600
+    cache_force_refresh_ip_hourly_max: int = 5
     cache_ttl_arrivals: int = 30
     arrivals_force_refresh_cooldown: int = 10
     arrivals_plate_enrichment_max: int = 2
@@ -203,6 +206,12 @@ class Settings(BaseSettings):
 
     vehicle_cache_path: str = "data/vehicles.db"
     stop_cache_path: str = "data/stops.db"
+    route_cache_path: str = "data/routes.db"
+    route_cache_ttl_seconds: int = 30 * 86400
+    enable_route_cache_trickle: bool = True
+    route_cache_trickle_min_seconds: int = 240
+    route_cache_trickle_max_seconds: int = 420
+    route_cache_trickle_block_sleep_seconds: int = 21600
 
     app_version: str = "0.5.2.3"
     proxy_notice_url: str = "https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md"

@@ -8,7 +8,7 @@ Sources:
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
 from app.models.canonical import Amenities, CanonicalArrival
 
@@ -66,12 +66,27 @@ def from_ntcapi_ybs(item: dict[str, Any]) -> CanonicalArrival:
         son_konum        → "lon,lat" string  →  lat, lon  (NOTE: swapped!)
         son_hiz          → speed_kmh
         son_konum_saati  → last_seen_ts
-        usb/wifi/klima/engelli → amenities
+        guzergah         → route_variant
+        tahmintipi       → prediction_type (1 → "live", 0 → "scheduled")
+        stopOrder        → stop_order
+        usb/wifi/klima/engelli/bisiklet → amenities
     """
     lat, lon = _parse_son_konum(item.get("son_konum"))
+    route_variant = str(item.get("guzergah") or "").strip() or None
+    hattip_clean = clean_destination(item.get("hattip") or "")
+    hatadi_clean = clean_destination(item.get("hatadi") or "")
+    if hattip_clean and not is_destination_incomplete(hattip_clean):
+        destination = hattip_clean
+        destination_is_directional = True
+    elif hatadi_clean:
+        destination = hatadi_clean
+        destination_is_directional = False
+    else:
+        destination = hattip_clean
+        destination_is_directional = False
     return CanonicalArrival(
         route_code=str(item.get("hatkodu") or ""),
-        destination=clean_destination(item.get("hattip") or item.get("hatadi") or ""),
+        destination=destination,
         eta_minutes=_safe_int(item.get("dakika")),
         eta_raw=str(item.get("saat") or ""),
         kapino=_normalize_kapino(item.get("kapino")),
@@ -80,11 +95,17 @@ def from_ntcapi_ybs(item: dict[str, Any]) -> CanonicalArrival:
         lon=lon,
         speed_kmh=_safe_int(item.get("son_hiz")),
         last_seen_ts=item.get("son_konum_saati") or None,
+        route_variant=route_variant,
+        prediction_type=_parse_prediction_type(item.get("tahmintipi")),
+        stop_order=_safe_int(item.get("stopOrder")),
+        data_source="ntcapi_ybs",
+        destination_is_directional=destination_is_directional,
         amenities=Amenities(
             usb=_safe_bool(item.get("usb")),
             wifi=_safe_bool(item.get("wifi")),
             ac=_safe_bool(item.get("klima")),
             accessible=_safe_bool(item.get("engelli")),
+            bicycle=_safe_bool(item.get("bisiklet")),
         ),
         _source="ntcapi_ybs",
     )
@@ -108,7 +129,12 @@ def from_iett_html(item: dict[str, Any]) -> CanonicalArrival:
         lon=item.get("lon"),
         speed_kmh=item.get("speed_kmh"),
         last_seen_ts=item.get("last_seen_ts"),
-        amenities=Amenities(usb=None, wifi=None, ac=None, accessible=None),
+        route_variant=None,
+        prediction_type=None,
+        stop_order=None,
+        data_source="iett_html",
+        destination_is_directional=False,
+        amenities=Amenities(usb=None, wifi=None, ac=None, accessible=None, bicycle=None),
         _source="iett_html",
     )
 
@@ -118,7 +144,21 @@ def from_iett_html(item: dict[str, Any]) -> CanonicalArrival:
 # ---------------------------------------------------------------------------
 
 
+def _parse_prediction_type(value: Any) -> Literal["live", "scheduled"] | None:
+    """Map ntcapi ybs ``tahmintipi`` flag (1/'1' -> 'live', 0/'0' -> 'scheduled')."""
+    if value is None or isinstance(value, bool):
+        return None
+    s = str(value).strip()
+    if s == "1":
+        return "live"
+    if s == "0":
+        return "scheduled"
+    return None
+
+
 def _safe_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
     try:
         return int(value)
     except (TypeError, ValueError):

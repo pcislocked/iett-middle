@@ -44,7 +44,7 @@ def _brute_force_nearby(
 class TestMid1PureAsgiMiddleware:
     def test_app_has_zero_base_http_middleware(self) -> None:
         for mw in app.user_middleware:
-            assert not issubclass(mw.cls, BaseHTTPMiddleware), (
+            assert not (isinstance(mw.cls, type) and issubclass(mw.cls, BaseHTTPMiddleware)), (
                 f"Found BaseHTTPMiddleware in stack: {mw.cls!r}"
             )
 

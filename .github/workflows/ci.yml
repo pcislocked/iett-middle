@@ -36,7 +36,7 @@ jobs:
         run: ruff check app/ tests/
 
       - name: Type check (pyright)
-        run: pyright app/
+        run: pyright app/ tests/
 
       - name: Test (pytest)
-        run: pytest tests/ -v --tb=short --cov=app --cov-fail-under=80
+        run: pytest tests/ -v --tb=short --cov=app --cov-fail-under=88

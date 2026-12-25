@@ -6,6 +6,10 @@ from typing import Any
 
 from pydantic import BaseModel, PrivateAttr
 
+from app.models.route import CacheInfo as CacheInfo
+from app.models.route import CacheRefreshResponse as CacheRefreshResponse
+from app.models.route import StopAnnouncementsEnvelope as StopAnnouncementsEnvelope
+
 
 class StopSearchResult(BaseModel):
     dcode: str
@@ -57,3 +61,4 @@ class StopInfo(BaseModel):
     ilce: str | None
     fiziki_durum: str | None
     akilli_durak: bool | None
+    cache_info: CacheInfo | None = None

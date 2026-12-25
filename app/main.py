@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import hmac
+import json
 import logging
 import sys
 import time
@@ -23,7 +24,13 @@ from slowapi.middleware import _find_route_handler, _should_exempt, async_check_
 from starlette.datastructures import MutableHeaders
 
 from app.config import settings
-from app.deps import cancel_fleet_refresh_task, close_session, limiter, set_session
+from app.deps import (
+    cancel_fleet_refresh_task,
+    close_session,
+    drain_pending_stop_persistence,
+    limiter,
+    set_session,
+)
 from app.routers import (
     announcements,
     arac,
@@ -123,6 +130,36 @@ class _AppStdoutHandler(logging.StreamHandler):  # type: ignore[type-arg]
     """Marker StreamHandler emitting `app.*` INFO records to container stdout."""
 
 
+class _StructuredStdoutFormatter(logging.Formatter):
+    """Emit pure single-line JSON when the log message is a JSON object, else delegate/format."""
+
+    def __init__(
+        self,
+        fmt: str | None = None,
+        datefmt: str | None = None,
+        *,
+        base_formatter: logging.Formatter | None = None,
+    ) -> None:
+        super().__init__(fmt, datefmt)
+        self._base_formatter = base_formatter
+
+    def format(self, record: logging.LogRecord) -> str:
+        msg = record.getMessage()
+        stripped = msg.strip()
+        if stripped.startswith("{") and stripped.endswith("}") and "\n" not in stripped:
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    parsed.setdefault("level", record.levelname.lower())
+                    parsed.setdefault("logger", record.name)
+                    return json.dumps(parsed, ensure_ascii=False)
+            except Exception:
+                pass
+        if self._base_formatter is not None:
+            return self._base_formatter.format(record)
+        return super().format(record)
+
+
 def _is_console_stream_handler(handler: logging.Handler) -> bool:
     if isinstance(handler, _AppStdoutHandler):
         return True
@@ -132,19 +169,28 @@ def _is_console_stream_handler(handler: logging.Handler) -> bool:
 
 
 def _configure_app_stdout_logging() -> None:
-    """Ensure `app.*` INFO logs (e.g. home_bundle_complete) reach stdout without duplicating."""
+    """Ensure `app.*` INFO logs (e.g. home_bundle_complete, watchdog_incident) reach stdout as JSON."""
     app_logger = logging.getLogger("app")
     if app_logger.level == logging.NOTSET or app_logger.level > logging.INFO:
         app_logger.setLevel(logging.INFO)
     root_logger = logging.getLogger()
-    has_stream = any(
-        _is_console_stream_handler(h) for h in (*app_logger.handlers, *root_logger.handlers)
-    )
-    if not has_stream:
+    console_handlers = [
+        h for h in (*app_logger.handlers, *root_logger.handlers) if _is_console_stream_handler(h)
+    ]
+    if not console_handlers:
         handler = _AppStdoutHandler(sys.stdout)
         handler.setLevel(logging.INFO)
-        handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+        handler.setFormatter(_StructuredStdoutFormatter("%(levelname)s:%(name)s:%(message)s"))
         app_logger.addHandler(handler)
+    else:
+        for handler in console_handlers:
+            if not isinstance(handler.formatter, _StructuredStdoutFormatter):
+                handler.setFormatter(
+                    _StructuredStdoutFormatter(
+                        "%(levelname)s:%(name)s:%(message)s",
+                        base_formatter=handler.formatter,
+                    )
+                )
 
 
 def _configure_high_volume_log_suppression() -> None:
@@ -232,6 +278,7 @@ def _make_trace_config() -> aiohttp.TraceConfig:
 async def lifespan(app: FastAPI):  # noqa: ARG001
     import asyncio  # noqa: PLC0415
 
+    from app.services import route_cache  # noqa: PLC0415
     from app.services.betterstack_ips import betterstack_ip_refresh_loop  # noqa: PLC0415
     from app.services.cache import sweep_forever  # noqa: PLC0415
     from app.services.external_policy import init_external_policy  # noqa: PLC0415
@@ -275,6 +322,20 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     set_session(http_session)
     logger.info("HTTP session started")
 
+    try:
+        route_preload = await asyncio.to_thread(route_cache.preload_in_memory)
+        logger.info("Preloaded persistent route cache: %s", route_preload)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to preload persistent route cache: %s", exc)
+
+    try:
+        from app.services import vehicle_cache as _vc_preload  # noqa: PLC0415
+
+        vehicle_preload = await asyncio.to_thread(_vc_preload.preload_in_memory)
+        logger.info("Preloaded persistent vehicle cache: %d mappings", vehicle_preload)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to preload persistent vehicle cache: %s", exc)
+
     watchdog_handler = RingBufferLogHandler(maxlen=settings.watchdog_log_buffer_lines)
     logging.getLogger().addHandler(watchdog_handler)
     watchdog_monitor = WatchdogMonitor(watchdog_handler)
@@ -289,8 +350,13 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     notice_poller = asyncio.create_task(notice_poll_loop())
     watchdog_task = asyncio.create_task(watchdog_loop(app, watchdog_monitor))
     betterstack_ip_refresher = asyncio.create_task(betterstack_ip_refresh_loop(http_session))
+    route_trickle_task: asyncio.Task[Any] | None = (
+        asyncio.create_task(route_cache.route_trickle_loop())
+        if settings.enable_route_cache_trickle
+        else None
+    )
 
-    app.state.bg_tasks = {
+    bg_tasks: dict[str, asyncio.Task[Any]] = {
         "fleet_refresher": fleet_refresher,
         "stop_indexer": stop_indexer,
         "cache_sweeper": cache_sweeper,
@@ -298,8 +364,18 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         "watchdog": watchdog_task,
         "betterstack_ip_refresher": betterstack_ip_refresher,
     }
+    if route_trickle_task is not None:
+        bg_tasks["route_trickle"] = route_trickle_task
+    app.state.bg_tasks = bg_tasks
 
     yield
+
+    if route_trickle_task is not None:
+        route_trickle_task.cancel()
+        try:
+            await route_trickle_task
+        except asyncio.CancelledError:
+            pass
 
     betterstack_ip_refresher.cancel()
     try:
@@ -346,11 +422,13 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     await cancel_home_stream_bg_tasks()
     await cancel_plate_enrichment_tasks()
     await cancel_background_tasks()
+    await drain_pending_stop_persistence()
     await close_session()
     from app.services import stop_cache, vehicle_cache  # noqa: PLC0415
 
-    vehicle_cache.close_connection()
-    stop_cache.close_connection()
+    await asyncio.to_thread(route_cache.close_all_connections)
+    await asyncio.to_thread(vehicle_cache.close_connection)
+    await asyncio.to_thread(stop_cache.close_connection)
     logger.info("HTTP session and database connections closed")
 
 
@@ -914,10 +992,9 @@ async def health(request: Request):
             tasks_status[name] = "running"
 
     fleet_updated = get_fleet_updated_at()
-    status_str = "ok" if is_healthy else "degraded"
 
     from app.routers.home import get_bundle_stream_stats  # noqa: PLC0415
-    from app.services import ntcapi_client, stop_cache, vehicle_cache  # noqa: PLC0415
+    from app.services import ntcapi_client, route_cache, stop_cache, vehicle_cache  # noqa: PLC0415
     from app.services.telegram_reporter import TelegramReporter  # noqa: PLC0415
 
     watchdog_monitor = getattr(request.app.state, "watchdog", None)
@@ -933,6 +1010,10 @@ async def health(request: Request):
         }
     )
 
+    if watchdog_status.get("active_incidents"):
+        is_healthy = False
+    status_str = "ok" if is_healthy else "degraded"
+
     try:
         vehicle_cache_info = await asyncio.to_thread(vehicle_cache.get_cache_info)
     except Exception as exc:
@@ -944,6 +1025,12 @@ async def health(request: Request):
     except Exception as exc:
         logger.warning("stop_cache.get_cache_info failed: %s", type(exc).__name__)
         stop_cache_info = {"error": type(exc).__name__}
+
+    try:
+        route_cache_info = await asyncio.to_thread(route_cache.get_cache_stats)
+    except Exception as exc:
+        logger.warning("route_cache.get_cache_stats failed: %s", type(exc).__name__)
+        route_cache_info = {"error": type(exc).__name__}
 
     return {
         "status": status_str,
@@ -958,6 +1045,7 @@ async def health(request: Request):
         "persistent_caches": {
             "vehicles": vehicle_cache_info,
             "stops": stop_cache_info,
+            "routes": route_cache_info,
         },
         "watchdog": watchdog_status,
         "ntcapi_governor": ntcapi_client.get_governor_status(),

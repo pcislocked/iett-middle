@@ -76,6 +76,16 @@ Windows include the start and exclude the end. For example, 00:30 belongs to the
 
 For vehicle maps, `route_variant` is optional and depends on the upstream YBS feed. On UK, `UK_G_D0` is the full ring, `UK_G_D7104` runs Kadıköy → Uzunçayır and `UK_D_D7105` runs Uzunçayır → Kadıköy. The PWA omits the unused `UK_G_D7178` timetable variant. Avoid inferring a short trip solely from a missing variant.
 
+## Additive telemetry, degraded envelopes & cache controls
+
+All v0.5.3 fields are additive and default to `null` when unavailable from a fallback source:
+
+- **Stop arrivals (`GET /v1/stops/{dcode}/arrivals`):** `amenities.bicycle`, `route_variant`, `prediction_type` (`"live"` or `"scheduled"`), `stop_order` (1-based sequence), `data_source` (`"ntcapi_ybs"` or `"iett_html"`), and `destination_is_directional` (`true` when `destination` comes from a variant-specific directional label rather than a static line name or HTML fallback). Home NDJSON slim payloads remain compact.
+- **Route buses (`GET /v1/routes/{hat_kodu}/buses`):** `last_stop_passed_at`, `last_stop_passed_age_s` (computed server-side in a single local clock domain), `last_stop_code`, `last_stop_name` (resolved strictly per depar variant from the persistent route cache, with bounded cold-route auto-warming on first access), and `last_stop_distance_m` (integer Haversine distance in metres between the vehicle's live GPS coordinates and the resolved last passed stop).
+- **Stop announcements (`GET /v1/stops/{dcode}/announcements`):** Bare calls continue returning `Announcement[]`. Pass `?envelope=true` to receive `{ "items": Announcement[], "degraded": boolean, "failed_sources": ("global" | "stop")[] }` so clients can distinguish upstream source failures from an empty notice list.
+- **Fleet status (`GET /v1/fleet/meta`):** Returns `bus_count`, `updated_at`, `is_full_snapshot` (`updated_at !== null`), `age_seconds` (seconds since last full snapshot, or `null`), and `stale` (`true` when `age_seconds` exceeds the fleet stale threshold or no full snapshot arrived past startup grace).
+- **Entity cache metadata & force-refresh:** `GET /v1/routes/{hat_kodu}/info` and `GET /v1/stops/{dcode}/info` include `cache_info` (`cached_at`, `age_seconds`, `source`: `"disk" | "memory" | "live"`, `refresh_cooldown_remaining_s`). Same-origin PWA clients can trigger `POST /v1/routes/{hat_kodu}/cache/refresh` or `POST /v1/stops/{dcode}/cache/refresh` (strictly rate-limited to 1/minute burst, 5/hour per IP, and a 1-hour global per-entity cooldown; returns `429` with `retry_after_seconds` or `503` during upstream cooldown). External API keys do not expose cache-refresh endpoints.
+
 ## Ask an assistant for a single overview
 
 Follow the [MCP initialization example and headers](../llms.txt). Send each JSON-RPC object as its own POST. After initialization, inspect the server's advertised tools.
@@ -94,7 +104,7 @@ For a route's next three departures and notices, omit vehicle positions to keep 
 |---|---|
 | `get_nearby_departures` | Supply `lat`, `lon`. Default radius 500 m (50–2,000), default `limit_stops` 4 (1–5). Up to 10 arrivals per stop. Set `include_announcements` to true for up to five notices per stop. |
 | `get_stop_overview` | Supply `stop_code`, 1–5 `stop_codes`, or a 2–50 character `query` for the top three matches. Optional `via_stop_code`. Up to 15 arrivals and five notices per stop. Notices default on. |
-| `get_route_overview` | Supply `route_code`. Vehicles, schedules and notices default on. Up to 25 vehicles, eight frequency bands per direction and ten notices. `next_departures` defaults to 5 (1–15). |
+| `get_route_overview` | Supply `route_code`. Vehicles, schedules and notices default on. Up to 25 vehicles, eight frequency bands per direction and ten notices. `next_departures` defaults to 5 (1–15). `schedule.directions[dir].total_departures` reports deduplicated per-minute departures for the active Istanbul `day_type` and direction, matching `frequency_bands`. |
 
 For a successful tool call, parse `result.content[0].text` as JSON. Route schedules group `upcoming_departures` by `schedule.directions`. Open `live_url` for the selected entity or `metrobus_url` for the entire corridor. Check `error` and `result.isError` first. The tool text limit is 24 KiB and the request limit is 16 KiB. Reduce the requested scope when `truncated` is true.
 

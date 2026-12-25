@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from app.models.canonical import Amenities
@@ -25,11 +27,20 @@ class BusPosition(BaseModel):
     route_code: str | None = None
     # YBS distinguishes full loops from short turns with the same direction.
     route_variant: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    is_true_depar: bool | None = None
     route_name: str | None = None
     direction: str | None = None  # terminal name, e.g. "YENİ CAMİİ"
     direction_letter: str | None = None  # "G" or "D", derived from guzergahkodu
     nearest_stop: str | None = None
     stop_sequence: int | None = None  # current stop index along the route
+    # Point-passing stop-pass telemetry (computed server-side in same clock domain).
+    last_stop_passed_at: str | None = None
+    last_stop_passed_age_s: int | None = None
+    last_stop_code: str | None = None
+    last_stop_name: str | None = None
+    last_stop_distance_m: int | None = None
+    last_stop_durak_id: int | None = None
+    next_stop_segment_m: int | None = None
     # Optional ARAC enrichments. Kept nullable for backward compatibility.
     operator_id: int | None = None
     operator_name: str | None = None
@@ -84,5 +95,12 @@ class Arrival(BaseModel):
     lon: float | None = None
     speed_kmh: int | None = None
     last_seen_ts: str | None = None
+    # Additive ybs stop-arrivals telemetry (None when sourced from HTML fallback)
+    route_variant: str | None = None
+    is_true_depar: bool | None = None
+    prediction_type: Literal["live", "scheduled"] | None = None
+    stop_order: int | None = None
+    data_source: Literal["ntcapi_ybs", "iett_html"] | None = None
+    destination_is_directional: bool | None = None
     # Nested amenity flags — None means data unavailable for this source
     amenities: Amenities | None = None

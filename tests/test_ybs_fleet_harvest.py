@@ -154,14 +154,26 @@ def test_partial_update_fleet_accepts_newer_ybs_and_keeps_incremental_indexes_co
     assert by_old_plate is None
 
 
-def test_partial_freshness_guard_rejects_over_12h_stale_midnight_and_missing_timestamps():
+def test_partial_freshness_guard_rejects_over_12h_stale_midnight_and_missing_timestamps(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """Explicit >12h old dates, 23:59 vs 00:01 midnight rollover, and empty last_seen must not overwrite."""
+    import datetime
+
+    tz_tr = datetime.timezone(datetime.timedelta(hours=3))
+    today_tr = datetime.datetime.now(tz_tr).date()
+    two_days_ago_tr = today_tr - datetime.timedelta(days=2)
+    frozen_now = datetime.datetime(
+        today_tr.year, today_tr.month, today_tr.day, 0, 2, 0, tzinfo=tz_tr
+    ).timestamp()
+    monkeypatch.setattr(deps.time, "time", lambda: frozen_now)
+
     fresh = BusPosition(
         kapino="C-3001",
         latitude=41.0600,
         longitude=29.0600,
         speed=40,
-        last_seen="2026-12-22 00:01:00",
+        last_seen=f"{today_tr.isoformat()} 00:01:00",
         route_code="15F",
     )
     deps.update_fleet([fresh], is_full_snapshot=True)
@@ -172,7 +184,7 @@ def test_partial_freshness_guard_rejects_over_12h_stale_midnight_and_missing_tim
         latitude=41.0001,
         longitude=29.0001,
         speed=5,
-        last_seen="2026-12-20 10:00:00",
+        last_seen=f"{two_days_ago_tr.isoformat()} 10:00:00",
         route_code="15F",
         has_usb=True,
     )
@@ -182,7 +194,7 @@ def test_partial_freshness_guard_rejects_over_12h_stale_midnight_and_missing_tim
     assert bus["latitude"] == pytest.approx(41.0600)
     assert bus["has_usb"] is True
 
-    # 2. Time-only "23:59:00" relative to "2026-12-22 00:01:00" resolves to previous day -> older -> rejected
+    # 2. Time-only "23:59:00" relative to today 00:01:00 resolves to previous day -> older -> rejected
     midnight_old = BusPosition(
         kapino="C-3001",
         latitude=41.0002,

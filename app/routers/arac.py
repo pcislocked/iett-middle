@@ -286,6 +286,18 @@ async def create_arac_session(
     )
 
 
+_COMPACT_PLATE_RE = re.compile(r"^(\d{2})\s*([A-Za-z]{1,3})\s*(\d{1,5})$")
+
+
+def _normalize_arac_search_query(q: str) -> str:
+    """Normalize compact plate queries (e.g. '34ho1002' -> '34 HO 1002') for ARAC select list."""
+    stripped = q.strip()
+    match = _COMPACT_PLATE_RE.match(stripped)
+    if match:
+        return f"{match.group(1)} {match.group(2).upper()} {match.group(3)}"
+    return stripped
+
+
 @router.get("/suggest")
 @limiter.limit("30/minute")
 async def suggest_arac_bus(
@@ -295,6 +307,7 @@ async def suggest_arac_bus(
     """Suggest vehicles by Kapı No or Plaka via ARAC API with persistent cache fallback."""
     from app.services import vehicle_cache
 
+    search_q = _normalize_arac_search_query(q)
     session, must_close = _get_shared_or_temp_session()
     try:
         client = AracClient(session)
@@ -304,12 +317,12 @@ async def suggest_arac_bus(
                 {
                     "page": 1,
                     "pageSize": 20,
-                    "search": q,
+                    "search": search_q,
                 },
             )
             if isinstance(payload, dict) and payload.get("isSuccess"):
                 items = payload.get("data", [])
-                if isinstance(items, list):
+                if isinstance(items, list) and len(items) > 0:
                     loop = asyncio.get_running_loop()
                     loop.run_in_executor(None, vehicle_cache.upsert_vehicles_batch, items)
                     return [

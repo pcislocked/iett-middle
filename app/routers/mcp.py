@@ -364,8 +364,9 @@ _MCP_TOOLS: tuple[dict[str, Any], ...] = (
         "title": "Hat Özeti (Otobüs, Saat, Duyuru)",
         "description": (
             "Composite tool: return route details, clickable live_url, live buses, Istanbul "
-            "TRT-aware upcoming departure times + frequency summary, and active announcements "
-            "for a single IETT route in one call."
+            "TRT-aware upcoming departure times + frequency summary (where total_departures "
+            "counts deduplicated per-minute departures for the filtered day_type and direction, "
+            "matching frequency_bands), and active announcements for a single IETT route in one call."
         ),
         "annotations": {
             "title": "Hat Özeti (Otobüs, Saat, Duyuru)",
@@ -1167,7 +1168,7 @@ async def _execute_tool(
             for d_code, times in sorted(by_dir.items()):
                 freq = group_departure_frequencies(times, now_minutes=now_min, next_limit=next_n)
                 directions_summary[d_code] = {
-                    "total_departures": len(times),
+                    "total_departures": freq["total_departures"],
                     "first_departure": freq["first_departure"],
                     "last_departure": freq["last_departure"],
                     "upcoming_departures": freq["upcoming_departures"],
