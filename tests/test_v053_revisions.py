@@ -1310,3 +1310,283 @@ class TestTrueDeparClassification:
         # Capped at max 2 routes per call
         assert mock_rs.await_count == 2
         await stops_router.cancel_plate_enrichment_tasks()
+
+
+class TestAstraRound3ReviewEdgeCases:
+    """Astra 6.3 Round-3 review edge cases: fleet merge, missing stop codes, concurrent preload, bg guards."""
+
+    def test_fleet_merge_preserves_and_invalidates_is_true_depar_across_partial_and_full_snapshots(
+        self,
+    ) -> None:
+        from app import deps
+        from app.models.bus import BusPosition
+
+        def _reset_fleet() -> None:
+            deps._fleet.clear()
+            deps._clean_fleet.clear()
+            deps._plate_fleet.clear()
+            deps._trail.clear()
+            deps._kapino_last_route.clear()
+
+        _reset_fleet()
+        try:
+            # 1. Initial route bus with classified is_true_depar=False (e.g. 15KB_G_D6642)
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="M-4745",
+                        latitude=41.09,
+                        longitude=29.09,
+                        last_seen="2026-12-25 20:55:24",
+                        route_code="15KB",
+                        route_variant="15KB_G_D6642",
+                        direction_letter="G",
+                        is_true_depar=False,
+                    )
+                ],
+                is_full_snapshot=False,
+            )
+            # 2. Subsequent partial update omitting is_true_depar & route_variant on same route
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="M-4745",
+                        latitude=41.091,
+                        longitude=29.091,
+                        last_seen="2026-12-25 20:55:40",
+                        route_code="15KB",
+                        direction_letter="G",
+                    )
+                ],
+                is_full_snapshot=False,
+            )
+            bus_partial, _ = deps.find_bus_in_fleet("M-4745")
+            assert bus_partial is not None
+            assert bus_partial["route_variant"] == "15KB_G_D6642"
+            assert bus_partial["is_true_depar"] is False
+
+            # 3. Full SOAP snapshot omitting route_variant on same route preserves classification
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="M-4745",
+                        latitude=41.092,
+                        longitude=29.092,
+                        last_seen="2026-12-25 20:56:00",
+                        route_code="15KB",
+                    )
+                ],
+                is_full_snapshot=True,
+            )
+            bus_full, _ = deps.find_bus_in_fleet("M-4745")
+            assert bus_full is not None
+            assert bus_full["is_true_depar"] is False
+
+            # 4. Reassignment to a different route or variant drops stale classification
+            deps.update_fleet(
+                [
+                    BusPosition(
+                        kapino="M-4745",
+                        latitude=41.093,
+                        longitude=29.093,
+                        last_seen="2026-12-25 21:30:00",
+                        route_code="11ÇB",
+                        route_variant="11ÇB_G_D1234",
+                        direction_letter="G",
+                    )
+                ],
+                is_full_snapshot=False,
+            )
+            bus_reassigned, _ = deps.find_bus_in_fleet("M-4745")
+            assert bus_reassigned is not None
+            assert bus_reassigned["is_true_depar"] is None
+        finally:
+            _reset_fleet()
+
+    def test_missing_stop_codes_return_none_instead_of_false_equivalence(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(settings, "route_cache_path", str(tmp_path / "missing_scode.db"))
+        route_cache.close_all_connections()
+        try:
+            route_cache.upsert_route_stops(
+                "15KB",
+                [
+                    {
+                        "route_code": "15KB_G_D0",
+                        "direction": "G",
+                        "sequence": 1,
+                        "stop_code": "401001",
+                        "stop_name": "KAVACIK AKTARMA",
+                    },
+                    {
+                        "route_code": "15KB_G_D0",
+                        "direction": "G",
+                        "sequence": 2,
+                        "stop_code": "",
+                        "stop_name": "İSİMLİ KODSUZ DURAK",
+                    },
+                    {
+                        "route_code": "15KB_G_D0",
+                        "direction": "G",
+                        "sequence": 3,
+                        "stop_code": "225672",
+                        "stop_name": "BOSTANCI KÖPRÜSÜ",
+                    },
+                    {
+                        "route_code": "15KB_G_D6233",
+                        "direction": "G",
+                        "sequence": 1,
+                        "stop_code": "401001",
+                        "stop_name": "KAVACIK AKTARMA",
+                    },
+                    {
+                        "route_code": "15KB_G_D6233",
+                        "direction": "G",
+                        "sequence": 2,
+                        "stop_code": "225672",
+                        "stop_name": "BOSTANCI KÖPRÜSÜ",
+                    },
+                ],
+            )
+            # Incomplete canonical sequence ([A, "", C]) must NOT match [A, C] as False
+            assert route_cache.classify_true_depar("15KB_G_D6233", hat_kodu="15KB") is None
+
+            route_cache.close_all_connections()
+            route_cache.preload_in_memory()
+            assert route_cache.classify_true_depar("15KB_G_D6233", hat_kodu="15KB") is None
+        finally:
+            route_cache.close_all_connections()
+
+    def test_preload_retries_when_concurrent_replace_mutates_generation(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(settings, "route_cache_path", str(tmp_path / "preload_race.db"))
+        route_cache.close_all_connections()
+        try:
+            route_cache.upsert_route_stops(
+                "15KB",
+                [
+                    {
+                        "route_code": "15KB_G_D0",
+                        "direction": "G",
+                        "sequence": 1,
+                        "stop_code": "401001",
+                        "stop_name": "KAVACIK AKTARMA",
+                        "latitude": 41.09,
+                        "longitude": 29.09,
+                    },
+                    {
+                        "route_code": "15KB_G_D0",
+                        "direction": "G",
+                        "sequence": 2,
+                        "stop_code": "225672",
+                        "stop_name": "BOSTANCI KÖPRÜSÜ",
+                        "latitude": 40.96,
+                        "longitude": 29.10,
+                    },
+                    {
+                        "route_code": "15KB_G_D6642",
+                        "direction": "G",
+                        "sequence": 1,
+                        "stop_code": "401001",
+                        "stop_name": "KAVACIK AKTARMA",
+                        "latitude": 41.09,
+                        "longitude": 29.09,
+                    },
+                    {
+                        "route_code": "15KB_G_D6642",
+                        "direction": "G",
+                        "sequence": 2,
+                        "stop_code": "225672",
+                        "stop_name": "BOSTANCI KÖPRÜSÜ",
+                        "latitude": 40.96,
+                        "longitude": 29.10,
+                    },
+                ],
+            )
+            assert route_cache.classify_true_depar("15KB_G_D6642", hat_kodu="15KB") is False
+
+            orig_exec = route_cache._execute_with_reconnect
+            injected = False
+
+            def _interleaved_exec(fn, *, write=False):  # type: ignore[no-untyped-def]
+                nonlocal injected
+                res = orig_exec(fn, write=write)
+                if not injected:
+                    injected = True
+                    # Concurrent replace_route_data makes D6642 diverge from D0 mid-preload
+                    route_cache.replace_route_data(
+                        "15KB",
+                        stops=[
+                            {
+                                "route_code": "15KB_G_D0",
+                                "direction": "G",
+                                "sequence": 1,
+                                "stop_code": "401001",
+                                "stop_name": "KAVACIK AKTARMA",
+                                "latitude": 41.09,
+                                "longitude": 29.09,
+                            },
+                            {
+                                "route_code": "15KB_G_D0",
+                                "direction": "G",
+                                "sequence": 2,
+                                "stop_code": "225672",
+                                "stop_name": "BOSTANCI KÖPRÜSÜ",
+                                "latitude": 40.96,
+                                "longitude": 29.10,
+                            },
+                            {
+                                "route_code": "15KB_G_D6642",
+                                "direction": "G",
+                                "sequence": 1,
+                                "stop_code": "401001",
+                                "stop_name": "KAVACIK AKTARMA",
+                                "latitude": 41.09,
+                                "longitude": 29.09,
+                            },
+                        ],
+                    )
+                return res
+
+            monkeypatch.setattr(route_cache, "_execute_with_reconnect", _interleaved_exec)
+            route_cache.preload_in_memory()
+            # Preload must NOT overwrite the concurrent replace_route_data update with stale False
+            assert route_cache.classify_true_depar("15KB_G_D6642", hat_kodu="15KB") is True
+        finally:
+            route_cache.close_all_connections()
+
+    @pytest.mark.asyncio
+    async def test_bg_route_stops_warmer_skips_external_surface_and_governor_cooldown(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        from app.routers import stops as stops_router
+        from app.services import ntcapi_client
+
+        stops_router._reset_arrivals_force_cooldown()
+        try:
+            # 1. External surface -> skipped
+            surf_tok = ntcapi_client.request_surface.set("external")
+            try:
+                assert stops_router._enqueue_route_stops_enrichment(["15KB"]) == 0
+            finally:
+                ntcapi_client.request_surface.reset(surf_tok)
+
+            # 2. Governor cooldown -> skipped
+            monkeypatch.setattr(
+                ntcapi_client,
+                "get_governor_status",
+                lambda: {"cooldown_remaining_s": 45.0},
+            )
+            with patch(
+                "app.routers.routes.get_route_stops", new=AsyncMock(return_value=[])
+            ) as mock_rs:
+                count = stops_router._enqueue_route_stops_enrichment(["15KB"])
+                if count and stops_router._route_stops_bg_tasks:
+                    await stops_router.asyncio.gather(*list(stops_router._route_stops_bg_tasks))
+                mock_rs.assert_not_awaited()
+        finally:
+            await stops_router.cancel_plate_enrichment_tasks()

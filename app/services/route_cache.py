@@ -56,6 +56,7 @@ _route_dir_durak_canonical_keys: set[tuple[str, str, int]] = set()
 _variant_seq_codes: dict[str, dict[int, str]] = {}
 _variant_stop_seq_tuples: dict[str, tuple[str, ...]] = {}
 _canonical_dir_stop_seq_tuples: dict[tuple[str, str], tuple[str, ...]] = {}
+_mutation_gen: int = 0
 
 # Recent trickle attempts (hat_kodu -> monotonic ts) so empty/retired routes do not hot-loop
 _trickle_attempted: dict[str, float] = {}
@@ -260,7 +261,9 @@ def _execute_with_reconnect(fn: Callable[[sqlite3.Connection], _T], *, write: bo
 
 
 def _clear_memory_mirrors() -> None:
+    global _mutation_gen  # noqa: PLW0603
     with _mem_lock:
+        _mutation_gen += 1
         _hat_id_by_route.clear()
         _route_name_by_route.clear()
         _routes_with_stops.clear()
@@ -551,7 +554,7 @@ def classify_true_depar(
         canon_tuple = (
             _canonical_dir_stop_seq_tuples.get((h_norm, d_norm)) if (h_norm and d_norm) else None
         )
-        if not var_tuple or not canon_tuple:
+        if not var_tuple or not canon_tuple or "" in var_tuple or "" in canon_tuple:
             return None
         return var_tuple != canon_tuple
 
@@ -601,8 +604,7 @@ def _index_stop_in_memory(
         _variant_stop_map[(variant_norm, seq)] = entry
         if dir_norm:
             _variant_dir_stop_map[(variant_norm, dir_norm, seq)] = entry
-        if stop_code:
-            _variant_seq_codes.setdefault(variant_norm, {})[seq] = stop_code
+        _variant_seq_codes.setdefault(variant_norm, {})[seq] = stop_code
     if hat_norm and dir_norm:
         rd_key = (hat_norm, dir_norm, seq)
         is_canon = _is_canonical_variant(variant_norm)
@@ -644,149 +646,158 @@ def preload_in_memory() -> dict[str, int]:
         ).fetchall()
         return cat_rows, var_rows, stop_rows
 
-    cat_rows, var_rows, stop_rows = _execute_with_reconnect(_op, write=False)
+    cat_rows: list[sqlite3.Row] = []
+    var_rows: list[sqlite3.Row] = []
+    stop_rows: list[sqlite3.Row] = []
+    for attempt in range(3):
+        with _mem_lock:
+            gen_before = _mutation_gen
 
-    new_hat_ids: dict[str, int] = {}
-    new_names: dict[str, str] = {}
-    new_routes_with_stops: set[str] = set()
-    new_var_dir_names: dict[str, str] = {}
-    new_v_stops: dict[tuple[str, int], tuple[str, str, float | None, float | None]] = {}
-    new_vd_stops: dict[tuple[str, str, int], tuple[str, str, float | None, float | None]] = {}
-    new_rd_stops: dict[tuple[str, str, int], tuple[str, str, float | None, float | None]] = {}
-    new_rd_canon: set[tuple[str, str, int]] = set()
-    new_durak_id_stops: dict[int, tuple[str, str, float | None, float | None]] = {}
-    new_v_durak_seq: dict[tuple[str, int], int] = {}
-    new_rd_durak_seq: dict[tuple[str, str, int], int] = {}
-    new_rd_durak_canon: set[tuple[str, str, int]] = set()
-    new_v_seq_codes: dict[str, dict[int, str]] = {}
-    new_v_meta: dict[str, tuple[str, str]] = {}
+        cat_rows, var_rows, stop_rows = _execute_with_reconnect(_op, write=True)
 
-    for row in cat_rows:
-        hk = _norm_code(row["hat_kodu"])
-        if not hk:
-            continue
-        name = str(row["name"] or "").strip()
-        if name:
-            new_names[hk] = name
-        hid = row["hat_id"]
-        if hid is not None:
+        new_hat_ids: dict[str, int] = {}
+        new_names: dict[str, str] = {}
+        new_routes_with_stops: set[str] = set()
+        new_var_dir_names: dict[str, str] = {}
+        new_v_stops: dict[tuple[str, int], tuple[str, str, float | None, float | None]] = {}
+        new_vd_stops: dict[tuple[str, str, int], tuple[str, str, float | None, float | None]] = {}
+        new_rd_stops: dict[tuple[str, str, int], tuple[str, str, float | None, float | None]] = {}
+        new_rd_canon: set[tuple[str, str, int]] = set()
+        new_durak_id_stops: dict[int, tuple[str, str, float | None, float | None]] = {}
+        new_v_durak_seq: dict[tuple[str, int], int] = {}
+        new_rd_durak_seq: dict[tuple[str, str, int], int] = {}
+        new_rd_durak_canon: set[tuple[str, str, int]] = set()
+        new_v_seq_codes: dict[str, dict[int, str]] = {}
+        new_v_meta: dict[str, tuple[str, str]] = {}
+
+        for row in cat_rows:
+            hk = _norm_code(row["hat_kodu"])
+            if not hk:
+                continue
+            name = str(row["name"] or "").strip()
+            if name:
+                new_names[hk] = name
+            hid = row["hat_id"]
+            if hid is not None:
+                try:
+                    new_hat_ids[hk] = int(hid)
+                except (TypeError, ValueError):
+                    pass
+
+        for row in var_rows:
+            hk = _norm_code(row["hat_kodu"])
+            vc = _norm_code(row["variant_code"])
+            dname = str(row["direction_name"] or "").strip()
+            if vc and dname:
+                new_var_dir_names[vc] = dname
+            if not hk:
+                continue
+            hid = row["hat_id"]
+            if hid is not None:
+                try:
+                    new_hat_ids[hk] = int(hid)
+                except (TypeError, ValueError):
+                    pass
+            if dname and hk not in new_names:
+                new_names[hk] = dname
+
+        for row in stop_rows:
+            hk = _norm_code(row["hat_kodu"])
+            vc = _norm_code(row["variant_code"])
+            dn = _norm_dir(row["direction"])
             try:
-                new_hat_ids[hk] = int(hid)
+                seq = int(row["sequence"])
             except (TypeError, ValueError):
-                pass
-
-    for row in var_rows:
-        hk = _norm_code(row["hat_kodu"])
-        vc = _norm_code(row["variant_code"])
-        dname = str(row["direction_name"] or "").strip()
-        if vc and dname:
-            new_var_dir_names[vc] = dname
-        if not hk:
-            continue
-        hid = row["hat_id"]
-        if hid is not None:
-            try:
-                new_hat_ids[hk] = int(hid)
-            except (TypeError, ValueError):
-                pass
-        if dname and hk not in new_names:
-            new_names[hk] = dname
-
-    for row in stop_rows:
-        hk = _norm_code(row["hat_kodu"])
-        vc = _norm_code(row["variant_code"])
-        dn = _norm_dir(row["direction"])
-        try:
-            seq = int(row["sequence"])
-        except (TypeError, ValueError):
-            continue
-        scode = str(row["stop_code"] or "").strip()
-        sname = str(row["stop_name"] or "").strip()
-        if not scode and not sname:
-            continue
-        lat = _safe_float_opt(row["latitude"])
-        lon = _safe_float_opt(row["longitude"])
-        did = _safe_durak_id_opt(row["durak_id"])
-        entry = (scode, sname, lat, lon)
-        if hk:
-            new_routes_with_stops.add(hk)
-        if vc:
-            new_v_stops[(vc, seq)] = entry
-            if dn:
-                new_vd_stops[(vc, dn, seq)] = entry
-            if scode:
-                new_v_seq_codes.setdefault(vc, {})[seq] = scode
-            if hk and dn:
-                new_v_meta[vc] = (hk, dn)
-        if hk and dn:
-            rd_key = (hk, dn, seq)
-            is_canon = _is_canonical_variant(vc)
-            if is_canon or rd_key not in new_rd_canon:
-                new_rd_stops[rd_key] = entry
-                if is_canon:
-                    new_rd_canon.add(rd_key)
-        if did is not None:
-            existing_did = new_durak_id_stops.get(did)
-            if existing_did is not None and existing_did[0] == scode:
-                did_lat = lat if lat is not None else existing_did[2]
-                did_lon = lon if lon is not None else existing_did[3]
-                new_durak_id_stops[did] = (scode, sname, did_lat, did_lon)
-            else:
-                new_durak_id_stops[did] = entry
+                continue
+            scode = str(row["stop_code"] or "").strip()
+            sname = str(row["stop_name"] or "").strip()
+            if not scode and not sname:
+                continue
+            lat = _safe_float_opt(row["latitude"])
+            lon = _safe_float_opt(row["longitude"])
+            did = _safe_durak_id_opt(row["durak_id"])
+            entry = (scode, sname, lat, lon)
+            if hk:
+                new_routes_with_stops.add(hk)
             if vc:
-                new_v_durak_seq[(vc, did)] = seq
+                new_v_stops[(vc, seq)] = entry
+                if dn:
+                    new_vd_stops[(vc, dn, seq)] = entry
+                new_v_seq_codes.setdefault(vc, {})[seq] = scode
+                if hk and dn:
+                    new_v_meta[vc] = (hk, dn)
             if hk and dn:
-                rdd_key = (hk, dn, did)
+                rd_key = (hk, dn, seq)
                 is_canon = _is_canonical_variant(vc)
-                if is_canon or rdd_key not in new_rd_durak_canon:
-                    new_rd_durak_seq[rdd_key] = seq
+                if is_canon or rd_key not in new_rd_canon:
+                    new_rd_stops[rd_key] = entry
                     if is_canon:
-                        new_rd_durak_canon.add(rdd_key)
+                        new_rd_canon.add(rd_key)
+            if did is not None:
+                existing_did = new_durak_id_stops.get(did)
+                if existing_did is not None and existing_did[0] == scode:
+                    did_lat = lat if lat is not None else existing_did[2]
+                    did_lon = lon if lon is not None else existing_did[3]
+                    new_durak_id_stops[did] = (scode, sname, did_lat, did_lon)
+                else:
+                    new_durak_id_stops[did] = entry
+                if vc:
+                    new_v_durak_seq[(vc, did)] = seq
+                if hk and dn:
+                    rdd_key = (hk, dn, did)
+                    is_canon = _is_canonical_variant(vc)
+                    if is_canon or rdd_key not in new_rd_durak_canon:
+                        new_rd_durak_seq[rdd_key] = seq
+                        if is_canon:
+                            new_rd_durak_canon.add(rdd_key)
 
-    new_v_seq_tuples: dict[str, tuple[str, ...]] = {}
-    new_canon_seq_tuples: dict[tuple[str, str], tuple[str, ...]] = {}
-    for vc, seq_map in new_v_seq_codes.items():
-        if not seq_map:
-            continue
-        ordered = tuple(
-            scode for _, scode in sorted(seq_map.items(), key=lambda pair: (pair[0], pair[1]))
-        )
-        new_v_seq_tuples[vc] = ordered
-        meta = new_v_meta.get(vc)
-        if meta is not None and _is_canonical_variant(vc):
-            new_canon_seq_tuples[meta] = ordered
+        new_v_seq_tuples: dict[str, tuple[str, ...]] = {}
+        new_canon_seq_tuples: dict[tuple[str, str], tuple[str, ...]] = {}
+        for vc, seq_map in new_v_seq_codes.items():
+            if not seq_map:
+                continue
+            ordered = tuple(
+                scode for _, scode in sorted(seq_map.items(), key=lambda pair: (pair[0], pair[1]))
+            )
+            new_v_seq_tuples[vc] = ordered
+            meta = new_v_meta.get(vc)
+            if meta is not None and _is_canonical_variant(vc):
+                new_canon_seq_tuples[meta] = ordered
 
-    with _mem_lock:
-        _hat_id_by_route.clear()
-        _hat_id_by_route.update(new_hat_ids)
-        _route_name_by_route.clear()
-        _route_name_by_route.update(new_names)
-        _routes_with_stops.clear()
-        _routes_with_stops.update(new_routes_with_stops)
-        _variant_direction_name.clear()
-        _variant_direction_name.update(new_var_dir_names)
-        _variant_stop_map.clear()
-        _variant_stop_map.update(new_v_stops)
-        _variant_dir_stop_map.clear()
-        _variant_dir_stop_map.update(new_vd_stops)
-        _route_dir_stop_map.clear()
-        _route_dir_stop_map.update(new_rd_stops)
-        _route_dir_canonical_keys.clear()
-        _route_dir_canonical_keys.update(new_rd_canon)
-        _durak_id_stop_map.clear()
-        _durak_id_stop_map.update(new_durak_id_stops)
-        _variant_durak_seq_map.clear()
-        _variant_durak_seq_map.update(new_v_durak_seq)
-        _route_dir_durak_seq_map.clear()
-        _route_dir_durak_seq_map.update(new_rd_durak_seq)
-        _route_dir_durak_canonical_keys.clear()
-        _route_dir_durak_canonical_keys.update(new_rd_durak_canon)
-        _variant_seq_codes.clear()
-        _variant_seq_codes.update(new_v_seq_codes)
-        _variant_stop_seq_tuples.clear()
-        _variant_stop_seq_tuples.update(new_v_seq_tuples)
-        _canonical_dir_stop_seq_tuples.clear()
-        _canonical_dir_stop_seq_tuples.update(new_canon_seq_tuples)
+        with _mem_lock:
+            if _mutation_gen != gen_before and attempt < 2:
+                continue
+            _hat_id_by_route.clear()
+            _hat_id_by_route.update(new_hat_ids)
+            _route_name_by_route.clear()
+            _route_name_by_route.update(new_names)
+            _routes_with_stops.clear()
+            _routes_with_stops.update(new_routes_with_stops)
+            _variant_direction_name.clear()
+            _variant_direction_name.update(new_var_dir_names)
+            _variant_stop_map.clear()
+            _variant_stop_map.update(new_v_stops)
+            _variant_dir_stop_map.clear()
+            _variant_dir_stop_map.update(new_vd_stops)
+            _route_dir_stop_map.clear()
+            _route_dir_stop_map.update(new_rd_stops)
+            _route_dir_canonical_keys.clear()
+            _route_dir_canonical_keys.update(new_rd_canon)
+            _durak_id_stop_map.clear()
+            _durak_id_stop_map.update(new_durak_id_stops)
+            _variant_durak_seq_map.clear()
+            _variant_durak_seq_map.update(new_v_durak_seq)
+            _route_dir_durak_seq_map.clear()
+            _route_dir_durak_seq_map.update(new_rd_durak_seq)
+            _route_dir_durak_canonical_keys.clear()
+            _route_dir_durak_canonical_keys.update(new_rd_durak_canon)
+            _variant_seq_codes.clear()
+            _variant_seq_codes.update(new_v_seq_codes)
+            _variant_stop_seq_tuples.clear()
+            _variant_stop_seq_tuples.update(new_v_seq_tuples)
+            _canonical_dir_stop_seq_tuples.clear()
+            _canonical_dir_stop_seq_tuples.update(new_canon_seq_tuples)
+            break
 
     return {
         "catalog": len(cat_rows),
@@ -933,7 +944,9 @@ def upsert_catalog(routes: list[dict[str, Any]], *, updated_at: float | None = N
 
     _execute_with_reconnect(_op, write=True)
 
+    global _mutation_gen  # noqa: PLW0603
     with _mem_lock:
+        _mutation_gen += 1
         for code, name, hat_id, _ in rows:
             if name:
                 _route_name_by_route[code] = name
@@ -1014,7 +1027,9 @@ def upsert_route_variants(
 
     _execute_with_reconnect(_op, write=True)
 
+    global _mutation_gen  # noqa: PLW0603
     with _mem_lock:
+        _mutation_gen += 1
         if first_hat_id is not None:
             _hat_id_by_route[hk] = first_hat_id
         if first_dir_name and hk not in _route_name_by_route:
@@ -1144,7 +1159,9 @@ def upsert_route_stops(
 
     _execute_with_reconnect(_op, write=True)
 
+    global _mutation_gen  # noqa: PLW0603
     with _mem_lock:
+        _mutation_gen += 1
         touched_variants: dict[str, tuple[str, str]] = {}
         for h_n, v_n, d_n, seq, scode, sname, lat, lon, durak_id in mem_entries:
             _index_stop_in_memory(h_n, v_n, d_n, seq, scode, sname, lat, lon, durak_id)
@@ -1329,7 +1346,9 @@ def replace_route_data(
 
     old_stop_variants, old_meta_variants, evict_durak_ids = _execute_with_reconnect(_op, write=True)
 
+    global _mutation_gen  # noqa: PLW0603
     with _mem_lock:
+        _mutation_gen += 1
         if var_rows:
             if first_hat_id is not None:
                 _hat_id_by_route[hk] = first_hat_id

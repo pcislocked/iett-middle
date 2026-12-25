@@ -685,6 +685,16 @@ def _apply_prepared_fleet(
                 # last variant only while the vehicle remains on the same route
                 # and direction, so a reassignment cannot carry stale trip data.
                 dumped["route_variant"] = prev["route_variant"]
+            current_variant = (dumped.get("route_variant") or "").strip().upper()
+            previous_variant = (prev.get("route_variant") or "").strip().upper()
+            if (
+                dumped.get("is_true_depar") is None
+                and prev.get("is_true_depar") is not None
+                and same_trip_identity
+                and current_variant
+                and current_variant == previous_variant
+            ):
+                dumped["is_true_depar"] = prev["is_true_depar"]
             if not is_full_snapshot:
                 for field in (
                     "speed",
@@ -716,6 +726,16 @@ def _apply_prepared_fleet(
             ):
                 if dumped.get(field) is None and prev.get(field) is not None:
                     dumped[field] = prev[field]
+        if dumped.get("is_true_depar") is None and dumped.get("route_variant"):
+            from app.services import route_cache  # noqa: PLC0415
+
+            classified_depar = route_cache.classify_true_depar(
+                dumped.get("route_variant"),
+                hat_kodu=dumped.get("route_code"),
+                direction=dumped.get("direction_letter"),
+            )
+            if classified_depar is not None:
+                dumped["is_true_depar"] = classified_depar
         if clean_p and dumped.get("plate") == _raw_plate:
             clean_plate_by_k[k] = clean_p
         _fleet[k] = dumped
