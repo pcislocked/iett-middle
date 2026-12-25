@@ -8,6 +8,7 @@ import re
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
@@ -31,10 +32,12 @@ _fallback_reason: str | None = None
 _all_conns: set[sqlite3.Connection] = set()
 _conn_gen = 0
 
+_MAX_MEM_VEHICLES = 25_000
 _mem_lock = threading.Lock()
-_mem_by_kapino: dict[str, dict[str, Any]] = {}
+_mem_by_kapino: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _mem_by_plate: dict[str, str] = {}
 _mem_preloaded = False
+_mutation_gen = 0
 
 
 def _clean_str(val: str | None) -> str:
@@ -219,11 +222,20 @@ close_all_connections = close_connection
 
 
 def _clear_memory_mirror() -> None:
-    global _mem_preloaded
+    global _mem_preloaded, _mutation_gen
     with _mem_lock:
+        _mutation_gen += 1
         _mem_by_kapino.clear()
         _mem_by_plate.clear()
         _mem_preloaded = False
+
+
+def _evict_overflow_locked() -> None:
+    while len(_mem_by_kapino) > _MAX_MEM_VEHICLES:
+        evicted_ck, evicted_item = _mem_by_kapino.popitem(last=False)
+        evicted_plate = evicted_item.get("clean_plate")
+        if evicted_plate and _mem_by_plate.get(evicted_plate) == evicted_ck:
+            _mem_by_plate.pop(evicted_plate, None)
 
 
 def _index_vehicle_in_memory(
@@ -236,7 +248,9 @@ def _index_vehicle_in_memory(
     hash_updated_at: float | None,
     updated_at: float,
 ) -> None:
+    global _mutation_gen
     with _mem_lock:
+        _mutation_gen += 1
         prev = _mem_by_kapino.get(clean_kapino)
         old_clean_plate = prev.get("clean_plate") if prev else None
         merged = {
@@ -259,41 +273,71 @@ def _index_vehicle_in_memory(
             "updated_at": updated_at,
         }
         _mem_by_kapino[clean_kapino] = merged
+        _mem_by_kapino.move_to_end(clean_kapino)
         new_clean_plate = merged.get("clean_plate")
         if old_clean_plate and old_clean_plate != new_clean_plate:
             if _mem_by_plate.get(old_clean_plate) == clean_kapino:
                 _mem_by_plate.pop(old_clean_plate, None)
         if new_clean_plate:
+            prev_owner = _mem_by_plate.get(new_clean_plate)
+            if prev_owner and prev_owner != clean_kapino:
+                prev_owner_item = _mem_by_kapino.get(prev_owner)
+                if prev_owner_item and prev_owner_item.get("clean_plate") == new_clean_plate:
+                    prev_owner_item["clean_plate"] = None
             _mem_by_plate[new_clean_plate] = clean_kapino
+        _evict_overflow_locked()
 
 
 def preload_in_memory() -> int:
-    """Preload all persisted vehicle mappings into O(1) RAM mirrors off the event loop."""
+    """Preload persisted vehicle mappings into bounded O(1) RAM mirrors off the event loop."""
     global _mem_preloaded
 
     def _op(conn: sqlite3.Connection) -> list[sqlite3.Row]:
         return conn.execute(
             """
             SELECT clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
-            FROM vehicle_cache;
+            FROM vehicle_cache
+            ORDER BY updated_at ASC;
             """
         ).fetchall()
 
-    rows = _execute_with_reconnect(_op, write=False)
-    with _mem_lock:
-        _mem_by_kapino.clear()
-        _mem_by_plate.clear()
-        for r in rows:
+    for attempt in range(3):
+        with _mem_lock:
+            gen_before = _mutation_gen
+        rows = _execute_with_reconnect(_op, write=False)
+        cap = max(1, int(_MAX_MEM_VEHICLES))
+        selected_rows = rows[-cap:] if len(rows) > cap else rows
+        new_by_kapino: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        new_by_plate: dict[str, str] = {}
+        for r in selected_rows:
             ck = str(r["clean_kapino"] or "")
             if not ck:
                 continue
-            cp = r["clean_plate"]
             item = dict(r)
-            _mem_by_kapino[ck] = item
+            cp = str(item["clean_plate"]) if item.get("clean_plate") else ""
             if cp:
-                _mem_by_plate[str(cp)] = ck
-        _mem_preloaded = True
-        return len(_mem_by_kapino)
+                prev_owner = new_by_plate.get(cp)
+                if prev_owner and prev_owner != ck:
+                    prev_item = new_by_kapino.get(prev_owner)
+                    if prev_item and prev_item.get("clean_plate") == cp:
+                        prev_item["clean_plate"] = None
+                new_by_plate[cp] = ck
+            new_by_kapino[ck] = item
+            new_by_kapino.move_to_end(ck)
+
+        with _mem_lock:
+            if _mutation_gen != gen_before:
+                if attempt < 2:
+                    continue
+                # Exhausted retries under active live mutations: keep newer live mirrors intact.
+                return len(_mem_by_kapino)
+            _mem_by_kapino.clear()
+            _mem_by_kapino.update(new_by_kapino)
+            _mem_by_plate.clear()
+            _mem_by_plate.update(new_by_plate)
+            _mem_preloaded = True
+            return len(_mem_by_kapino)
+    return 0  # pragma: no cover
 
 
 def get_vehicle_in_memory(query: str) -> dict[str, Any] | None:

@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 
 from app.config import settings
 from app.deps import (
+    drain_pending_stop_persistence,
     get_session,
     get_trusted_client_ip,
     limiter,
@@ -1431,6 +1432,7 @@ async def invalidate_and_refresh_route(hat_kodu: str) -> dict[str, Any]:
         ) from last_exc
 
     assert fresh_info is not None
+    await drain_pending_stop_persistence()
     record_stops_batch(fresh_stops, persist=False, force_update=True)
     stops_to_persist = [s for s in fresh_stops if s.get("stop_name")]
     if stops_to_persist:
@@ -1503,7 +1505,7 @@ async def refresh_route_cache(
     entity_key = f"route:{hat_kodu}"
     client_ip = get_trusted_client_ip(request)
     async with refresh_guard.get_entity_lock(entity_key):
-        allowed, retry_after, detail_msg = refresh_guard.check_force_refresh_allowed(
+        allowed, retry_after, detail_msg, res_token = refresh_guard.reserve_force_refresh(
             entity_key, client_ip
         )
         if not allowed:
@@ -1513,11 +1515,14 @@ async def refresh_route_cache(
                 headers={"Retry-After": str(retry_after)},
             )
 
-        _raise_governor_cooldown_503()
+        try:
+            _raise_governor_cooldown_503()
+            await invalidate_and_refresh_route(hat_kodu)
+        except BaseException:
+            refresh_guard.release_force_refresh_reservation(client_ip, res_token)
+            raise
 
-        await invalidate_and_refresh_route(hat_kodu)
-
-        refresh_guard.record_force_refresh_success(entity_key, client_ip)
+        refresh_guard.commit_force_refresh_reservation(entity_key, client_ip, res_token)
         now = time.time()
         cache_info = _build_cache_info(ts=now, source="live", entity_key=entity_key)
         return CacheRefreshResponse(status="refreshed", cache_info=cache_info)

@@ -965,6 +965,7 @@ def clear_stop_store() -> None:
     _stop_by_code.clear()
     _stop_search_entries.clear()
     _stop_grid.clear()
+    _coalesced_stop_writes.clear()
     _stop_index_updated_at = None
     _full_stop_catalog_loaded = False
 
@@ -1103,25 +1104,98 @@ def record_stops_batch(
     if persist and cleaned_items:
         items_to_persist = [item for item in cleaned_items if item.get("stop_name")]
         if items_to_persist:
-            from app.services import stop_cache  # noqa: PLC0415
-
             try:
                 loop = asyncio.get_running_loop()
-                fut = loop.run_in_executor(None, stop_cache.upsert_stops_batch, items_to_persist)
-                _pending_stop_persist_futures.add(fut)
-                fut.add_done_callback(_pending_stop_persist_futures.discard)
             except RuntimeError:
+                from app.services import stop_cache  # noqa: PLC0415
+
                 stop_cache.upsert_stops_batch(items_to_persist)
+            else:
+                _enqueue_coalesced_stop_writes(loop, items_to_persist)
 
 
+_MAX_COALESCED_STOP_WRITES = 20_000
+_coalesced_stop_writes: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_inflight_stop_persist_future: asyncio.Future[Any] | None = None
+_inflight_stop_persist_loop_id: int | None = None
 _pending_stop_persist_futures: set[asyncio.Future[Any]] = set()
 
 
+def _schedule_next_stop_persist_batch(loop: asyncio.AbstractEventLoop) -> None:
+    global _inflight_stop_persist_future, _inflight_stop_persist_loop_id  # noqa: PLW0603
+    if not _coalesced_stop_writes:
+        return
+    loop_id = id(loop)
+    if (
+        _inflight_stop_persist_future is not None
+        and not _inflight_stop_persist_future.done()
+        and _inflight_stop_persist_loop_id == loop_id
+    ):
+        return
+
+    from app.services import stop_cache  # noqa: PLC0415
+
+    batch = list(_coalesced_stop_writes.values())
+    _coalesced_stop_writes.clear()
+    try:
+        fut = loop.run_in_executor(None, stop_cache.upsert_stops_batch, batch)
+    except RuntimeError:
+        # Loop closing: persist synchronously so queued writes are not lost.
+        stop_cache.upsert_stops_batch(batch)
+        return
+
+    _inflight_stop_persist_future = fut
+    _inflight_stop_persist_loop_id = loop_id
+    _pending_stop_persist_futures.add(fut)
+
+    def _on_done(done_fut: asyncio.Future[Any]) -> None:
+        global _inflight_stop_persist_future  # noqa: PLW0603
+        _pending_stop_persist_futures.discard(done_fut)
+        exc = None if done_fut.cancelled() else done_fut.exception()
+        if exc is not None:
+            logger.warning("Background stop_cache batch persistence failed: %s", exc)
+        if _inflight_stop_persist_future is done_fut:
+            _inflight_stop_persist_future = None
+        if _coalesced_stop_writes and not loop.is_closed():
+            _schedule_next_stop_persist_batch(loop)
+
+    fut.add_done_callback(_on_done)
+
+
+def _enqueue_coalesced_stop_writes(
+    loop: asyncio.AbstractEventLoop,
+    items: list[dict[str, Any]],
+) -> None:
+    cap = max(1, int(_MAX_COALESCED_STOP_WRITES))
+    for item in items:
+        code = str(item.get("stop_code") or item.get("dcode") or "").strip()
+        if not code:
+            continue
+        existing = _coalesced_stop_writes.get(code)
+        if existing is not None:
+            for k, v in item.items():
+                if v is not None:
+                    existing[k] = v
+            _coalesced_stop_writes.move_to_end(code)
+        else:
+            while len(_coalesced_stop_writes) >= cap:
+                _coalesced_stop_writes.popitem(last=False)
+            _coalesced_stop_writes[code] = dict(item)
+
+    _schedule_next_stop_persist_batch(loop)
+
+
 async def drain_pending_stop_persistence() -> None:
-    """Await any in-flight background stop_cache executor writes before closing SQLite."""
-    pending = [f for f in list(_pending_stop_persist_futures) if not f.done()]
-    if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
+    """Await in-flight and coalesced background stop_cache writes before closing or force-refreshing SQLite."""
+    loop = asyncio.get_running_loop()
+    while True:
+        if _coalesced_stop_writes:
+            _schedule_next_stop_persist_batch(loop)
+        pending = [f for f in list(_pending_stop_persist_futures) if not f.done()]
+        if not pending and not _coalesced_stop_writes:
+            break
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
     _pending_stop_persist_futures.clear()
 
 

@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 
 from app.config import settings
 from app.deps import (
+    drain_pending_stop_persistence,
     get_plate_by_kapino,
     get_route_name_in_memory,
     get_session,
@@ -1472,6 +1473,7 @@ async def invalidate_and_refresh_stop(dcode: str) -> dict[str, Any]:
         if existing_mem and existing_mem.get("stop_name"):
             merged["stop_name"] = existing_mem["stop_name"]
 
+    await drain_pending_stop_persistence()
     await asyncio.to_thread(stop_cache.upsert_stops_batch, [merged])
     record_stops_batch([merged], persist=False, force_update=True)
 
@@ -1510,7 +1512,7 @@ async def refresh_stop_cache(
     entity_key = f"stop:{dcode}"
     client_ip = get_trusted_client_ip(request)
     async with refresh_guard.get_entity_lock(entity_key):
-        allowed, retry_after, detail_msg = refresh_guard.check_force_refresh_allowed(
+        allowed, retry_after, detail_msg, res_token = refresh_guard.reserve_force_refresh(
             entity_key, client_ip
         )
         if not allowed:
@@ -1520,11 +1522,14 @@ async def refresh_stop_cache(
                 headers={"Retry-After": str(retry_after)},
             )
 
-        _raise_stop_governor_cooldown_503()
+        try:
+            _raise_stop_governor_cooldown_503()
+            await invalidate_and_refresh_stop(dcode)
+        except BaseException:
+            refresh_guard.release_force_refresh_reservation(client_ip, res_token)
+            raise
 
-        await invalidate_and_refresh_stop(dcode)
-
-        refresh_guard.record_force_refresh_success(entity_key, client_ip)
+        refresh_guard.commit_force_refresh_reservation(entity_key, client_ip, res_token)
         now = time.time()
         cache_meta = _build_stop_cache_info(ts=now, source="live", dcode=dcode)
         return CacheRefreshResponse(status="refreshed", cache_info=cache_meta)

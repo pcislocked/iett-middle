@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import sqlite3
 from pathlib import Path
@@ -1609,3 +1610,311 @@ class TestAstraRound3ReviewEdgeCases:
                 mock_rs.assert_not_awaited()
         finally:
             await stops_router.cancel_plate_enrichment_tasks()
+
+
+class TestAstraRound4FinalAuditEdgeCases:
+    """Astra 6.3 final release audit edge cases: atomic IP quota reservation, vehicle mirror bounds/gen, coalesced stop writes."""
+
+    @pytest.mark.asyncio
+    async def test_concurrent_ip_force_refresh_reservation_and_failure_rollback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from unittest.mock import patch
+
+        from fastapi import HTTPException
+        from starlette.requests import Request
+
+        from app import deps
+        from app.config import settings
+        from app.models.stop import StopDetail
+        from app.routers import routes as routes_router
+        from app.routers import stops as stops_router
+        from app.services import refresh_guard
+
+        refresh_guard.reset_force_refresh_state()
+        monkeypatch.setattr(settings, "cache_force_refresh_ip_hourly_max", 2)
+        monkeypatch.setattr(settings, "cache_force_refresh_cooldown_seconds", 3600)
+        monkeypatch.setattr(deps.limiter, "enabled", False)
+
+        gate = asyncio.Event()
+        entered = 0
+        two_in_flight = asyncio.Event()
+
+        async def _slow_route_refresh(hat_kodu: str) -> dict[str, object]:
+            nonlocal entered
+            entered += 1
+            if entered >= 2:
+                two_in_flight.set()
+            await gate.wait()
+            if hat_kodu == "FAIL1":
+                raise HTTPException(status_code=502, detail="upstream failed")
+            return {"meta": [{}], "stops": [{}], "info": {"hat_tipi": "İETT"}}
+
+        async def _slow_stop_refresh(dcode: str) -> dict[str, object]:
+            nonlocal entered
+            entered += 1
+            if entered >= 2:
+                two_in_flight.set()
+            await gate.wait()
+            return {
+                "info": {"ilce": "BEYKOZ"},
+                "detail": StopDetail(
+                    dcode=dcode, name="KAVACIK", latitude=41.09, longitude=29.09
+                ).model_dump(),
+                "routes": ["15KB"],
+            }
+
+        def _fake_req(path: str = "/v1/routes/15KB/cache/refresh") -> Request:
+            return Request(
+                {
+                    "type": "http",
+                    "method": "POST",
+                    "path": path,
+                    "headers": [],
+                    "client": ("198.51.100.42", 12345),
+                }
+            )
+
+        try:
+            with (
+                patch.object(
+                    routes_router, "invalidate_and_refresh_route", new=_slow_route_refresh
+                ),
+                patch.object(stops_router, "invalidate_and_refresh_stop", new=_slow_stop_refresh),
+                patch.object(
+                    routes_router.ntcapi_client,
+                    "get_governor_status",
+                    return_value={"cooldown_active": False},
+                ),
+            ):
+                # Start 2 concurrent refreshes from same IP (1 will fail upstream, 1 will succeed)
+                t1 = asyncio.create_task(
+                    routes_router.refresh_route_cache(
+                        _fake_req("/v1/routes/FAIL1/cache/refresh"), "FAIL1"
+                    )
+                )
+                t2 = asyncio.create_task(
+                    stops_router.refresh_stop_cache(
+                        _fake_req("/v1/stops/220611/cache/refresh"), "220611"
+                    )
+                )
+                await asyncio.wait_for(two_in_flight.wait(), timeout=2.0)
+
+                # While both reservations are in-flight, 3rd route & stop refreshes from same IP must get 429
+                r3 = await routes_router.refresh_route_cache(
+                    _fake_req("/v1/routes/15KB/cache/refresh"), "15KB"
+                )
+                r4 = await stops_router.refresh_stop_cache(
+                    _fake_req("/v1/stops/225653/cache/refresh"), "225653"
+                )
+                assert getattr(r3, "status_code", None) == 429
+                assert getattr(r4, "status_code", None) == 429
+
+                # Release in-flight tasks: FAIL1 raises 502 and rolls back its reservation; 220611 commits 1/2 quota
+                gate.set()
+                with pytest.raises(HTTPException) as exc_info:
+                    await t1
+                assert exc_info.value.status_code == 502
+                res2 = await t2
+                assert res2.status == "refreshed"
+
+                # FAIL1 did NOT consume entity cooldown or IP quota -> 1 slot remains for 15KB!
+                assert refresh_guard.get_entity_cooldown_remaining("route:FAIL1") == 0
+                res5 = await routes_router.refresh_route_cache(
+                    _fake_req("/v1/routes/15KB/cache/refresh"), "15KB"
+                )
+                assert getattr(res5, "status", None) == "refreshed"
+
+                # Now 2/2 committed slots are used -> next distinct entity gets 429
+                r6 = await stops_router.refresh_stop_cache(
+                    _fake_req("/v1/stops/301341/cache/refresh"), "301341"
+                )
+                assert getattr(r6, "status_code", None) == 429
+
+                # Exercise bounded LRU eviction in refresh_guard trackers
+                monkeypatch.setattr(refresh_guard, "_MAX_TRACKED_ENTITIES", 2)
+                monkeypatch.setattr(refresh_guard, "_MAX_TRACKED_IPS", 2)
+                refresh_guard.record_force_refresh_success("route:E1", "203.0.113.1", now_mono=10.0)
+                refresh_guard.record_force_refresh_success("route:E2", "203.0.113.2", now_mono=20.0)
+                refresh_guard.record_force_refresh_success(
+                    "route:E3", "203.0.113.3", now_mono=4000.0
+                )
+                assert len(refresh_guard._entity_cooldown_until) <= 2
+                assert len(refresh_guard._ip_hourly_hits) <= 2
+                ok_a, _, _, tok_a = refresh_guard.reserve_force_refresh(
+                    "route:R1", "192.0.2.1", now_mono=5000.0
+                )
+                ok_b, _, _, tok_b = refresh_guard.reserve_force_refresh(
+                    "route:R2", "192.0.2.2", now_mono=5001.0
+                )
+                ok_c, _, _, tok_c = refresh_guard.reserve_force_refresh(
+                    "route:R3", "192.0.2.3", now_mono=5002.0
+                )
+                assert ok_a and ok_b and ok_c
+                assert len(refresh_guard._ip_inflight_reservations) <= 2
+                refresh_guard.release_force_refresh_reservation("192.0.2.2", tok_b)
+                refresh_guard.commit_force_refresh_reservation(
+                    "route:R3", "192.0.2.3", tok_c, now_mono=5003.0
+                )
+                refresh_guard.release_force_refresh_reservation("192.0.2.1", tok_a)
+        finally:
+            refresh_guard.reset_force_refresh_state()
+
+    def test_vehicle_cache_preload_concurrent_upsert_generation_guard(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.config import settings
+        from app.services import vehicle_cache
+
+        db_file = tmp_path / "vehicles_gen.db"
+        monkeypatch.setattr(settings, "vehicle_cache_path", str(db_file))
+        vehicle_cache.close_all_connections()
+        try:
+            vehicle_cache.upsert_vehicle("M-1001", "34 AA 1001")
+            orig_exec = vehicle_cache._execute_with_reconnect
+            injected = False
+
+            def _once_mutating_exec(fn, *, write=False):  # type: ignore[no-untyped-def]
+                nonlocal injected
+                res = orig_exec(fn, write=write)
+                if not write and not injected:
+                    injected = True
+                    vehicle_cache.upsert_vehicle("C-2002", "34 BB 2002")
+                return res
+
+            monkeypatch.setattr(vehicle_cache, "_execute_with_reconnect", _once_mutating_exec)
+            count = vehicle_cache.preload_in_memory()
+            assert injected is True
+            assert count == 2
+            assert vehicle_cache.get_vehicle_in_memory("C-2002") is not None
+            assert vehicle_cache.get_vehicle_in_memory("34BB2002") is not None
+
+            # Retry exhaustion (mutations across all 3 attempts) preserves newer live mirror
+            exhaust_calls = 0
+
+            def _always_mutating_exec(fn, *, write=False):  # type: ignore[no-untyped-def]
+                nonlocal exhaust_calls
+                res = orig_exec(fn, write=write)
+                if not write and exhaust_calls < 3:
+                    exhaust_calls += 1
+                    vehicle_cache._index_vehicle_in_memory(
+                        clean_kapino=f"LIVE{exhaust_calls}",
+                        door_number=f"LIVE-{exhaust_calls}",
+                        plate=f"34 ZZ 000{exhaust_calls}",
+                        clean_plate=f"34ZZ000{exhaust_calls}",
+                        hash_value=None,
+                        hash_updated_at=None,
+                        updated_at=9999999999.0 + exhaust_calls,
+                    )
+                return res
+
+            monkeypatch.setattr(vehicle_cache, "_execute_with_reconnect", _always_mutating_exec)
+            vehicle_cache.preload_in_memory()
+            assert exhaust_calls == 3
+            assert vehicle_cache.get_vehicle_in_memory("LIVE-3") is not None
+            assert vehicle_cache.get_vehicle_in_memory("34ZZ0003") is not None
+        finally:
+            vehicle_cache.close_all_connections()
+
+    def test_vehicle_cache_bounded_eviction_and_plate_consistency(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.config import settings
+        from app.services import vehicle_cache
+
+        db_file = tmp_path / "vehicles_cap.db"
+        monkeypatch.setattr(settings, "vehicle_cache_path", str(db_file))
+        monkeypatch.setattr(vehicle_cache, "_MAX_MEM_VEHICLES", 3)
+        vehicle_cache.close_all_connections()
+        try:
+            vehicle_cache.upsert_vehicle("A-001", "34 AA 0001")
+            vehicle_cache.upsert_vehicle("A-002", "34 AA 0002")
+            vehicle_cache.upsert_vehicle("A-003", "34 AA 0003")
+            vehicle_cache.upsert_vehicle("A-004", "34 AA 0004")
+
+            # A-001 evicted from both kapino and plate mirrors
+            assert len(vehicle_cache._mem_by_kapino) == 3
+            assert vehicle_cache.get_vehicle_in_memory("A-001") is None
+            assert vehicle_cache.get_vehicle_in_memory("34AA0001") is None
+            assert vehicle_cache.get_vehicle_in_memory("34AA0004") is not None
+
+            # Plate 34 AA 0002 reassigned from A-002 to A-005; A-002 evicted cleanly without breaking A-005's plate
+            vehicle_cache.upsert_vehicle("A-005", "34 AA 0002")
+            assert len(vehicle_cache._mem_by_kapino) == 3
+            assert vehicle_cache.get_vehicle_in_memory("A-002") is None
+            owner = vehicle_cache.get_vehicle_in_memory("34AA0002")
+            assert owner is not None
+            assert owner["door_number"] == "A-005"
+        finally:
+            vehicle_cache.close_all_connections()
+
+    @pytest.mark.asyncio
+    async def test_stop_persistence_coalescing_bounded_writer_and_drain(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading
+
+        from app import deps
+        from app.services import stop_cache
+
+        deps.clear_stop_store()
+        monkeypatch.setattr(deps, "_MAX_COALESCED_STOP_WRITES", 4)
+
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        persisted_batches: list[list[dict[str, object]]] = []
+
+        def _fake_upsert(items: list[dict[str, object]]) -> None:
+            persisted_batches.append([dict(x) for x in items])
+            if len(persisted_batches) == 1:
+                first_entered.set()
+                release_first.wait(timeout=3.0)
+
+        monkeypatch.setattr(stop_cache, "upsert_stops_batch", _fake_upsert)
+        try:
+            # Kick off first write (will block inside worker thread)
+            deps.record_stops_batch(
+                [
+                    {
+                        "stop_code": "100001",
+                        "stop_name": "FIRST STOP",
+                        "latitude": 41.0,
+                        "longitude": 29.0,
+                    }
+                ]
+            )
+            await asyncio.to_thread(first_entered.wait, 2.0)
+
+            # While worker is busy, fire 25 updates across 5 stop codes (cap=4 -> oldest overflow evicted, in-cache duplicates merged)
+            for code in ("200000", "200001", "200002", "200003", "200004"):
+                for rev in range(5):
+                    deps.record_stops_batch(
+                        [
+                            {
+                                "stop_code": code,
+                                "stop_name": f"STOP {code} v{rev}",
+                                "district": "BEYKOZ" if rev == 0 else None,
+                                "latitude": 41.09,
+                                "longitude": 29.09,
+                            }
+                        ]
+                    )
+
+            assert len(deps._coalesced_stop_writes) == 4
+            assert "200000" not in deps._coalesced_stop_writes
+            assert len(deps._pending_stop_persist_futures) == 1
+
+            release_first.set()
+            await deps.drain_pending_stop_persistence()
+
+            # Strictly 2 SQLite batch calls total (initial batch + 1 coalesced batch)
+            assert len(persisted_batches) == 2
+            second_by_code = {str(x["stop_code"]): x for x in persisted_batches[1]}
+            assert len(second_by_code) == 4
+            # Non-None district from rev=0 merged onto latest rev=4 update
+            assert second_by_code["200004"]["stop_name"] == "STOP 200004 v4"
+            assert second_by_code["200004"]["district"] == "BEYKOZ"
+        finally:
+            release_first.set()
+            await deps.drain_pending_stop_persistence()
+            deps.clear_stop_store()

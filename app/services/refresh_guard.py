@@ -15,6 +15,8 @@ _MAX_TRACKED_IPS = 4_096
 
 _entity_cooldown_until: OrderedDict[str, float] = OrderedDict()
 _ip_hourly_hits: OrderedDict[str, deque[float]] = OrderedDict()
+_ip_inflight_reservations: OrderedDict[str, list[tuple[int, float]]] = OrderedDict()
+_next_reservation_id: int = 0
 _entity_locks: dict[tuple[int, str], asyncio.Lock] = {}
 
 
@@ -51,13 +53,38 @@ def get_entity_cooldown_remaining(entity_key: str, *, now_mono: float | None = N
     return max(1, math.ceil(remaining))
 
 
+def _prune_ip_window(
+    client_ip: str, now: float
+) -> tuple[deque[float] | None, list[tuple[int, float]] | None]:
+    cutoff = now - _HOURLY_WINDOW_SECONDS
+    hits = _ip_hourly_hits.get(client_ip)
+    if hits is not None:
+        while hits and hits[0] <= cutoff:
+            hits.popleft()
+        if not hits:
+            _ip_hourly_hits.pop(client_ip, None)
+            hits = None
+
+    inflight = _ip_inflight_reservations.get(client_ip)
+    if inflight is not None:
+        kept = [entry for entry in inflight if entry[1] > cutoff]
+        if kept:
+            _ip_inflight_reservations[client_ip] = kept
+            inflight = kept
+        else:
+            _ip_inflight_reservations.pop(client_ip, None)
+            inflight = None
+
+    return hits, inflight
+
+
 def check_force_refresh_allowed(
     entity_key: str,
     client_ip: str,
     *,
     now_mono: float | None = None,
 ) -> tuple[bool, int, str]:
-    """Verify entity global cooldown and shared per-IP hourly cap without mutating counters."""
+    """Verify entity global cooldown and shared per-IP hourly cap (including in-flight slots)."""
     now = time.monotonic() if now_mono is None else now_mono
 
     entity_rem = get_entity_cooldown_remaining(entity_key, now_mono=now)
@@ -69,22 +96,84 @@ def check_force_refresh_allowed(
         )
 
     max_hourly = max(1, int(settings.cache_force_refresh_ip_hourly_max))
-    hits = _ip_hourly_hits.get(client_ip)
-    if hits is not None:
-        cutoff = now - _HOURLY_WINDOW_SECONDS
-        while hits and hits[0] <= cutoff:
-            hits.popleft()
-        if not hits:
-            _ip_hourly_hits.pop(client_ip, None)
-        elif len(hits) >= max_hourly:
-            retry_after = max(1, math.ceil(_HOURLY_WINDOW_SECONDS - (now - hits[0])))
-            return (
-                False,
-                retry_after,
-                "Saatlik zorla yenileme limitine ulaştınız; lütfen daha sonra tekrar deneyin.",
-            )
+    hits, inflight = _prune_ip_window(client_ip, now)
+    committed_count = len(hits) if hits is not None else 0
+    inflight_count = len(inflight) if inflight is not None else 0
+    if committed_count + inflight_count >= max_hourly:
+        candidates: list[float] = []
+        if hits:
+            candidates.append(hits[0])
+        if inflight:
+            candidates.append(inflight[0][1])
+        earliest = min(candidates) if candidates else now
+        retry_after = max(1, math.ceil(_HOURLY_WINDOW_SECONDS - (now - earliest)))
+        return (
+            False,
+            retry_after,
+            "Saatlik zorla yenileme limitine ulaştınız; lütfen daha sonra tekrar deneyin.",
+        )
 
     return True, 0, ""
+
+
+def reserve_force_refresh(
+    entity_key: str,
+    client_ip: str,
+    *,
+    now_mono: float | None = None,
+) -> tuple[bool, int, str, int | None]:
+    """Atomically verify cooldown + IP quota and reserve an in-flight IP quota slot."""
+    global _next_reservation_id
+    now = time.monotonic() if now_mono is None else now_mono
+    allowed, retry_after, detail_msg = check_force_refresh_allowed(
+        entity_key, client_ip, now_mono=now
+    )
+    if not allowed:
+        return False, retry_after, detail_msg, None
+
+    _next_reservation_id += 1
+    token = _next_reservation_id
+    inflight = _ip_inflight_reservations.get(client_ip)
+    if inflight is None:
+        if len(_ip_inflight_reservations) >= _MAX_TRACKED_IPS:
+            for old_ip in list(_ip_inflight_reservations.keys()):
+                _, pruned = _prune_ip_window(old_ip, now)
+                if pruned is None and len(_ip_inflight_reservations) < _MAX_TRACKED_IPS:
+                    break
+            if len(_ip_inflight_reservations) >= _MAX_TRACKED_IPS:
+                _ip_inflight_reservations.popitem(last=False)
+        inflight = []
+        _ip_inflight_reservations[client_ip] = inflight
+    else:
+        _ip_inflight_reservations.move_to_end(client_ip)
+    inflight.append((token, now))
+    return True, 0, "", token
+
+
+def release_force_refresh_reservation(client_ip: str, token: int | None) -> None:
+    """Release an in-flight IP quota reservation without recording usage (on upstream error)."""
+    if token is None:
+        return
+    inflight = _ip_inflight_reservations.get(client_ip)
+    if not inflight:
+        return
+    kept = [entry for entry in inflight if entry[0] != token]
+    if kept:
+        _ip_inflight_reservations[client_ip] = kept
+    else:
+        _ip_inflight_reservations.pop(client_ip, None)
+
+
+def commit_force_refresh_reservation(
+    entity_key: str,
+    client_ip: str,
+    token: int | None,
+    *,
+    now_mono: float | None = None,
+) -> None:
+    """Convert an in-flight reservation into a committed entity cooldown + IP hourly hit."""
+    release_force_refresh_reservation(client_ip, token)
+    record_force_refresh_success(entity_key, client_ip, now_mono=now_mono)
 
 
 def record_force_refresh_success(
@@ -127,4 +216,5 @@ def reset_force_refresh_state() -> None:
     """Clear all force-refresh cooldown and IP hourly quota trackers (for tests)."""
     _entity_cooldown_until.clear()
     _ip_hourly_hits.clear()
+    _ip_inflight_reservations.clear()
     _entity_locks.clear()
