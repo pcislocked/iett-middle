@@ -49,6 +49,10 @@ _variant_stop_map: dict[tuple[str, int], tuple[str, str, float | None, float | N
 _variant_dir_stop_map: dict[tuple[str, str, int], tuple[str, str, float | None, float | None]] = {}
 _route_dir_stop_map: dict[tuple[str, str, int], tuple[str, str, float | None, float | None]] = {}
 _route_dir_canonical_keys: set[tuple[str, str, int]] = set()
+_durak_id_stop_map: dict[int, tuple[str, str, float | None, float | None]] = {}
+_variant_durak_seq_map: dict[tuple[str, int], int] = {}
+_route_dir_durak_seq_map: dict[tuple[str, str, int], int] = {}
+_route_dir_durak_canonical_keys: set[tuple[str, str, int]] = set()
 
 # Recent trickle attempts (hat_kodu -> monotonic ts) so empty/retired routes do not hot-loop
 _trickle_attempted: dict[str, float] = {}
@@ -130,12 +134,20 @@ def _init_route_schema(conn: sqlite3.Connection, *, is_memory: bool) -> None:
                 latitude REAL,
                 longitude REAL,
                 district TEXT,
+                durak_id INTEGER,
                 updated_at REAL NOT NULL,
                 PRIMARY KEY (variant_code, direction, sequence)
             );
             """
         )
+        stop_cols = {
+            str(r["name"]) for r in conn.execute("PRAGMA table_info(route_stops);").fetchall()
+        }
+        if "durak_id" not in stop_cols:
+            conn.execute("ALTER TABLE route_stops ADD COLUMN durak_id INTEGER;")
+            conn.execute("DELETE FROM route_stops;")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_rs_hat ON route_stops(hat_kodu);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_rs_durak_id ON route_stops(durak_id);")
 
 
 def _drop_local_connection() -> None:
@@ -254,6 +266,10 @@ def _clear_memory_mirrors() -> None:
         _variant_dir_stop_map.clear()
         _route_dir_stop_map.clear()
         _route_dir_canonical_keys.clear()
+        _durak_id_stop_map.clear()
+        _variant_durak_seq_map.clear()
+        _route_dir_durak_seq_map.clear()
+        _route_dir_durak_canonical_keys.clear()
         _trickle_attempted.clear()
 
 
@@ -405,6 +421,96 @@ def resolve_variant_stop(
     return (hit[0], hit[1])
 
 
+def resolve_bus_stop_context(
+    variant_code: str | None,
+    sequence: int | None,
+    *,
+    durak_id: int | None = None,
+    hat_kodu: str | None = None,
+    direction: str | None = None,
+) -> (
+    tuple[
+        str,
+        str,
+        float | None,
+        float | None,
+        int | None,
+        tuple[str, float | None, float | None] | None,
+    ]
+    | None
+):
+    """Resolve current stop and immediate next stop for a bus in O(1) RAM time.
+
+    Matches by exact IETT internal ``durak_id`` first (immune to variant/sequence
+    shifts), falling back to ``(variant_code, sequence)`` when ``durak_id`` is
+    unavailable or unknown. Returns
+    ``(stop_code, stop_name, lat, lon, resolved_seq, next_stop)`` where
+    ``next_stop`` is ``(next_stop_code, next_lat, next_lon)`` or ``None``.
+    """
+    v_norm = _norm_code(variant_code)
+    d_norm = _norm_dir(direction)
+    h_norm = _norm_code(hat_kodu)
+    seq_opt = _safe_int_opt(sequence)
+    did_opt = _safe_durak_id_opt(durak_id)
+
+    with _mem_lock:
+        curr: tuple[str, str, float | None, float | None] | None = None
+        resolved_seq: int | None = None
+
+        if did_opt is not None:
+            true_seq: int | None = None
+            if v_norm:
+                true_seq = _variant_durak_seq_map.get((v_norm, did_opt))
+            if (
+                true_seq is None
+                and h_norm
+                and d_norm
+                and (not v_norm or _is_canonical_variant(v_norm))
+            ):
+                true_seq = _route_dir_durak_seq_map.get((h_norm, d_norm, did_opt))
+
+            if true_seq is not None:
+                curr = resolve_variant_stop_full(
+                    variant_code,
+                    true_seq,
+                    hat_kodu=hat_kodu,
+                    direction=direction,
+                )
+                if curr is None:
+                    curr = _durak_id_stop_map.get(did_opt)
+                resolved_seq = true_seq
+            else:
+                curr = _durak_id_stop_map.get(did_opt)
+                if curr is not None:
+                    resolved_seq = seq_opt
+
+        if curr is None and seq_opt is not None:
+            curr = resolve_variant_stop_full(
+                variant_code,
+                seq_opt,
+                hat_kodu=hat_kodu,
+                direction=direction,
+            )
+            if curr is not None:
+                resolved_seq = seq_opt
+
+        if curr is None:
+            return None
+
+        next_stop: tuple[str, float | None, float | None] | None = None
+        if resolved_seq is not None:
+            next_hit = resolve_variant_stop_full(
+                variant_code,
+                resolved_seq + 1,
+                hat_kodu=hat_kodu,
+                direction=direction,
+            )
+            if next_hit is not None:
+                next_stop = (next_hit[0], next_hit[2], next_hit[3])
+
+        return (curr[0], curr[1], curr[2], curr[3], resolved_seq, next_stop)
+
+
 def _index_stop_in_memory(
     hat_norm: str,
     variant_norm: str,
@@ -414,6 +520,7 @@ def _index_stop_in_memory(
     stop_name: str,
     latitude: float | None = None,
     longitude: float | None = None,
+    durak_id: int | None = None,
 ) -> None:
     if not stop_code and not stop_name:
         return
@@ -441,6 +548,23 @@ def _index_stop_in_memory(
             _route_dir_stop_map[rd_key] = entry
             if is_canon:
                 _route_dir_canonical_keys.add(rd_key)
+    if durak_id is not None and durak_id > 0:
+        existing_did = _durak_id_stop_map.get(durak_id)
+        if existing_did is not None and existing_did[0] == stop_code:
+            did_lat = latitude if latitude is not None else existing_did[2]
+            did_lon = longitude if longitude is not None else existing_did[3]
+            _durak_id_stop_map[durak_id] = (stop_code, stop_name, did_lat, did_lon)
+        else:
+            _durak_id_stop_map[durak_id] = entry
+        if variant_norm:
+            _variant_durak_seq_map[(variant_norm, durak_id)] = seq
+        if hat_norm and dir_norm:
+            rdd_key = (hat_norm, dir_norm, durak_id)
+            is_canon = _is_canonical_variant(variant_norm)
+            if is_canon or rdd_key not in _route_dir_durak_canonical_keys:
+                _route_dir_durak_seq_map[rdd_key] = seq
+                if is_canon:
+                    _route_dir_durak_canonical_keys.add(rdd_key)
 
 
 def preload_in_memory() -> dict[str, int]:
@@ -454,7 +578,7 @@ def preload_in_memory() -> dict[str, int]:
             "SELECT variant_code, hat_kodu, direction_name, hat_id FROM route_variants;"
         ).fetchall()
         stop_rows = conn.execute(
-            "SELECT hat_kodu, variant_code, direction, sequence, stop_code, stop_name, latitude, longitude FROM route_stops;"
+            "SELECT hat_kodu, variant_code, direction, sequence, stop_code, stop_name, latitude, longitude, durak_id FROM route_stops;"
         ).fetchall()
         return cat_rows, var_rows, stop_rows
 
@@ -468,6 +592,10 @@ def preload_in_memory() -> dict[str, int]:
     new_vd_stops: dict[tuple[str, str, int], tuple[str, str, float | None, float | None]] = {}
     new_rd_stops: dict[tuple[str, str, int], tuple[str, str, float | None, float | None]] = {}
     new_rd_canon: set[tuple[str, str, int]] = set()
+    new_durak_id_stops: dict[int, tuple[str, str, float | None, float | None]] = {}
+    new_v_durak_seq: dict[tuple[str, int], int] = {}
+    new_rd_durak_seq: dict[tuple[str, str, int], int] = {}
+    new_rd_durak_canon: set[tuple[str, str, int]] = set()
 
     for row in cat_rows:
         hk = _norm_code(row["hat_kodu"])
@@ -514,6 +642,7 @@ def preload_in_memory() -> dict[str, int]:
             continue
         lat = _safe_float_opt(row["latitude"])
         lon = _safe_float_opt(row["longitude"])
+        did = _safe_durak_id_opt(row["durak_id"])
         entry = (scode, sname, lat, lon)
         if hk:
             new_routes_with_stops.add(hk)
@@ -528,6 +657,23 @@ def preload_in_memory() -> dict[str, int]:
                 new_rd_stops[rd_key] = entry
                 if is_canon:
                     new_rd_canon.add(rd_key)
+        if did is not None:
+            existing_did = new_durak_id_stops.get(did)
+            if existing_did is not None and existing_did[0] == scode:
+                did_lat = lat if lat is not None else existing_did[2]
+                did_lon = lon if lon is not None else existing_did[3]
+                new_durak_id_stops[did] = (scode, sname, did_lat, did_lon)
+            else:
+                new_durak_id_stops[did] = entry
+            if vc:
+                new_v_durak_seq[(vc, did)] = seq
+            if hk and dn:
+                rdd_key = (hk, dn, did)
+                is_canon = _is_canonical_variant(vc)
+                if is_canon or rdd_key not in new_rd_durak_canon:
+                    new_rd_durak_seq[rdd_key] = seq
+                    if is_canon:
+                        new_rd_durak_canon.add(rdd_key)
 
     with _mem_lock:
         _hat_id_by_route.clear()
@@ -546,6 +692,14 @@ def preload_in_memory() -> dict[str, int]:
         _route_dir_stop_map.update(new_rd_stops)
         _route_dir_canonical_keys.clear()
         _route_dir_canonical_keys.update(new_rd_canon)
+        _durak_id_stop_map.clear()
+        _durak_id_stop_map.update(new_durak_id_stops)
+        _variant_durak_seq_map.clear()
+        _variant_durak_seq_map.update(new_v_durak_seq)
+        _route_dir_durak_seq_map.clear()
+        _route_dir_durak_seq_map.update(new_rd_durak_seq)
+        _route_dir_durak_canonical_keys.clear()
+        _route_dir_durak_canonical_keys.update(new_rd_durak_canon)
 
     return {
         "catalog": len(cat_rows),
@@ -629,9 +783,9 @@ _UPSERT_VARIANT_SQL = """
 _UPSERT_STOP_SQL = """
     INSERT INTO route_stops (
         hat_kodu, variant_code, direction, sequence, stop_code, stop_name,
-        latitude, longitude, district, updated_at
+        latitude, longitude, district, durak_id, updated_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(variant_code, direction, sequence) DO UPDATE SET
         hat_kodu = CASE WHEN excluded.hat_kodu != '' THEN excluded.hat_kodu ELSE route_stops.hat_kodu END,
         stop_code = CASE WHEN excluded.stop_code != '' THEN excluded.stop_code ELSE route_stops.stop_code END,
@@ -639,6 +793,7 @@ _UPSERT_STOP_SQL = """
         latitude = COALESCE(excluded.latitude, route_stops.latitude),
         longitude = COALESCE(excluded.longitude, route_stops.longitude),
         district = COALESCE(NULLIF(excluded.district, ''), route_stops.district),
+        durak_id = COALESCE(excluded.durak_id, route_stops.durak_id),
         updated_at = excluded.updated_at;
 """
 
@@ -650,6 +805,13 @@ def _safe_int_opt(val: Any) -> int | None:
         return int(val)
     except (TypeError, ValueError):
         return None
+
+
+def _safe_durak_id_opt(val: Any) -> int | None:
+    parsed = _safe_int_opt(val)
+    if parsed is not None and parsed > 0:
+        return parsed
+    return None
 
 
 def _safe_float_opt(val: Any) -> float | None:
@@ -829,9 +991,23 @@ def upsert_route_stops(
         return 0
     now = time.time() if updated_at is None else float(updated_at)
     rows: list[
-        tuple[str, str, str, int, str, str, float | None, float | None, str | None, float]
+        tuple[
+            str,
+            str,
+            str,
+            int,
+            str,
+            str,
+            float | None,
+            float | None,
+            str | None,
+            int | None,
+            float,
+        ]
     ] = []
-    mem_entries: list[tuple[str, str, str, int, str, str, float | None, float | None]] = []
+    mem_entries: list[
+        tuple[str, str, str, int, str, str, float | None, float | None, int | None]
+    ] = []
 
     for item in stops:
         variant_raw = str(item.get("variant_code") or item.get("route_code") or hk).strip()
@@ -852,9 +1028,24 @@ def upsert_route_stops(
             item.get("longitude") if item.get("longitude") is not None else item.get("lon")
         )
         district = str(item.get("district") or "").strip() or None
-        rows.append((hk, variant_raw, dir_norm, seq, stop_code, stop_name, lat, lon, district, now))
+        durak_id = _safe_durak_id_opt(item.get("durak_id"))
+        rows.append(
+            (
+                hk,
+                variant_raw,
+                dir_norm,
+                seq,
+                stop_code,
+                stop_name,
+                lat,
+                lon,
+                district,
+                durak_id,
+                now,
+            )
+        )
         mem_entries.append(
-            (hk, _norm_code(variant_raw), dir_norm, seq, stop_code, stop_name, lat, lon)
+            (hk, _norm_code(variant_raw), dir_norm, seq, stop_code, stop_name, lat, lon, durak_id)
         )
 
     if not rows:
@@ -867,8 +1058,8 @@ def upsert_route_stops(
     _execute_with_reconnect(_op, write=True)
 
     with _mem_lock:
-        for h_n, v_n, d_n, seq, scode, sname, lat, lon in mem_entries:
-            _index_stop_in_memory(h_n, v_n, d_n, seq, scode, sname, lat, lon)
+        for h_n, v_n, d_n, seq, scode, sname, lat, lon, durak_id in mem_entries:
+            _index_stop_in_memory(h_n, v_n, d_n, seq, scode, sname, lat, lon, durak_id)
     return len(rows)
 
 
@@ -913,9 +1104,23 @@ def replace_route_data(
             var_rows.append((vcode, hk, direction, dir_name, full_name, depar_no, hat_id, now))
 
     stop_rows: list[
-        tuple[str, str, str, int, str, str, float | None, float | None, str | None, float]
+        tuple[
+            str,
+            str,
+            str,
+            int,
+            str,
+            str,
+            float | None,
+            float | None,
+            str | None,
+            int | None,
+            float,
+        ]
     ] = []
-    mem_entries: list[tuple[str, str, str, int, str, str, float | None, float | None]] = []
+    mem_entries: list[
+        tuple[str, str, str, int, str, str, float | None, float | None, int | None]
+    ] = []
     if stops:
         has_null_coords = False
         for item in stops:
@@ -941,11 +1146,34 @@ def replace_route_data(
             if lat is None or lon is None:
                 has_null_coords = True
             district = str(item.get("district") or "").strip() or None
+            durak_id = _safe_durak_id_opt(item.get("durak_id"))
             stop_rows.append(
-                (hk, variant_raw, dir_norm, seq, stop_code, stop_name, lat, lon, district, now)
+                (
+                    hk,
+                    variant_raw,
+                    dir_norm,
+                    seq,
+                    stop_code,
+                    stop_name,
+                    lat,
+                    lon,
+                    district,
+                    durak_id,
+                    now,
+                )
             )
             mem_entries.append(
-                (hk, _norm_code(variant_raw), dir_norm, seq, stop_code, stop_name, lat, lon)
+                (
+                    hk,
+                    _norm_code(variant_raw),
+                    dir_norm,
+                    seq,
+                    stop_code,
+                    stop_name,
+                    lat,
+                    lon,
+                    durak_id,
+                )
             )
         if has_null_coords:
             stop_rows = []
@@ -1001,18 +1229,24 @@ def replace_route_data(
                 if vc_norm and dir_name:
                     _variant_direction_name[vc_norm] = dir_name
         if stop_rows:
-            new_variants = {v_n for _, v_n, _, _, _, _, _, _ in mem_entries if v_n}
+            new_variants = {v_n for _, v_n, _, _, _, _, _, _, _ in mem_entries if v_n}
             purge_variants = old_stop_variants | old_meta_variants | new_variants
             for k in [k for k in _variant_stop_map if k[0] in purge_variants]:
                 _variant_stop_map.pop(k, None)
             for k in [k for k in _variant_dir_stop_map if k[0] in purge_variants]:
                 _variant_dir_stop_map.pop(k, None)
+            for k in [k for k in _variant_durak_seq_map if k[0] in purge_variants]:
+                _variant_durak_seq_map.pop(k, None)
             for k in [k for k in _route_dir_stop_map if k[0] == hk]:
                 _route_dir_stop_map.pop(k, None)
             for k in [k for k in _route_dir_canonical_keys if k[0] == hk]:
                 _route_dir_canonical_keys.discard(k)
-            for h_n, v_n, d_n, seq, scode, sname, lat, lon in mem_entries:
-                _index_stop_in_memory(h_n, v_n, d_n, seq, scode, sname, lat, lon)
+            for k in [k for k in _route_dir_durak_seq_map if k[0] == hk]:
+                _route_dir_durak_seq_map.pop(k, None)
+            for k in [k for k in _route_dir_durak_canonical_keys if k[0] == hk]:
+                _route_dir_durak_canonical_keys.discard(k)
+            for h_n, v_n, d_n, seq, scode, sname, lat, lon, durak_id in mem_entries:
+                _index_stop_in_memory(h_n, v_n, d_n, seq, scode, sname, lat, lon, durak_id)
 
     return (len(var_rows), len(stop_rows))
 
@@ -1027,7 +1261,7 @@ def get_route_stops(hat_kodu: str, *, max_age_seconds: float | None = None) -> l
         return conn.execute(
             """
             SELECT hat_kodu, variant_code, direction, sequence, stop_code, stop_name,
-                   latitude, longitude, district, updated_at
+                   latitude, longitude, district, durak_id, updated_at
             FROM route_stops
             WHERE hat_kodu = ?
             ORDER BY direction ASC, variant_code ASC, sequence ASC;
@@ -1054,6 +1288,7 @@ def get_route_stops(hat_kodu: str, *, max_age_seconds: float | None = None) -> l
                     str(r["stop_name"] or "").strip(),
                     _safe_float_opt(r["latitude"]),
                     _safe_float_opt(r["longitude"]),
+                    _safe_durak_id_opt(r["durak_id"]),
                 )
     return [
         {
@@ -1264,6 +1499,7 @@ async def route_trickle_loop(stop_event: asyncio.Event | None = None) -> None:
                     "latitude": c.get("lat"),
                     "longitude": c.get("lon"),
                     "district": c.get("district"),
+                    "durak_id": c.get("durak_id"),
                 }
                 for c in canonical
                 if c.get("stop_code")

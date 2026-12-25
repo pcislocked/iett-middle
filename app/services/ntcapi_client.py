@@ -614,7 +614,13 @@ def _parse_ybs_local_dt(raw: Any) -> datetime.datetime | None:
     try:
         return datetime.datetime.fromisoformat(stripped.replace(" ", "T"))
     except ValueError:
-        return None
+        pass
+    for fmt in ("%d.%m.%Y %H:%M:%S", "%d/%m/%Y %H:%M:%S"):
+        try:
+            return datetime.datetime.strptime(stripped, fmt)
+        except ValueError:
+            continue
+    return None
 
 
 async def get_bus_location(
@@ -688,12 +694,18 @@ async def get_route_stops(
     #   2. Variant with the most stops         (covers edge cases where _D0 is missing)
     from collections import defaultdict  # noqa: PLC0415
 
-    variants: dict[str, list[dict]] = defaultdict(list)
-    seen_keys: set[str] = set()
+    variants: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen_keys: set[tuple[str, str, int | None, int]] = set()
     for item in raw:
+        if not isinstance(item, dict):
+            continue
         rc = item.get("GUZERGAH_GUZERGAH_KODU") or f"{hat_kodu}_{direction}_D0"
         dcode = str(item.get("DURAK_DURAK_KODU") or "")
-        key = f"{rc}:{dcode}:{item.get('GUZERGAH_SEGMENT_SIRA')}"
+        raw_durak_id = _safe_int(item.get("DURAK_ID"))
+        durak_id = raw_durak_id if (raw_durak_id is not None and raw_durak_id > 0) else None
+        raw_seq = _safe_int(item.get("GUZERGAH_SEGMENT_SIRA"))
+        seq = raw_seq if raw_seq is not None else 0
+        key = (rc, dcode, durak_id, seq)
         if key in seen_keys:
             continue
         seen_keys.add(key)
@@ -703,7 +715,8 @@ async def get_route_stops(
                 "route_code": rc,
                 "stop_code": dcode,
                 "stop_name": item.get("DURAK_ADI") or "",
-                "sequence": item.get("GUZERGAH_SEGMENT_SIRA") or 0,
+                "durak_id": durak_id,
+                "sequence": seq,
                 "lat": geoloc.get("y"),
                 "lon": geoloc.get("x"),
                 "district": item.get("ILCELER_ILCEADI"),
@@ -714,9 +727,21 @@ async def get_route_stops(
     if not variants:
         return []
 
-    all_stops = []
+    all_stops: list[dict[str, Any]] = []
     for variant_stops in variants.values():
-        sorted_variant = sorted(variant_stops, key=lambda s: s["sequence"])
+        sorted_variant = [
+            s
+            for _, s in sorted(
+                enumerate(variant_stops),
+                key=lambda pair: (pair[1]["sequence"], pair[0]),
+            )
+        ]
+        if sorted_variant and (
+            len({s["sequence"] for s in sorted_variant}) < len(sorted_variant)
+            or sorted_variant[0]["sequence"] == 0
+        ):
+            for idx, stop in enumerate(sorted_variant, start=1):
+                stop["sequence"] = idx
         all_stops.extend(sorted_variant)
     return all_stops
 
@@ -845,6 +870,8 @@ async def get_route_buses_ybs(
             stop_seq: int | None = int(seq) if seq is not None and str(seq).strip() else None
         except (ValueError, TypeError):
             stop_seq = None
+        raw_durak_id = _safe_int(item.get("H_GOREV_DURAK_GECIS_DURAKID"))
+        durak_id = raw_durak_id if (raw_durak_id is not None and raw_durak_id > 0) else None
         pass_dt = _parse_ybs_local_dt(item.get("H_GOREV_D_G_GECISZAMANI"))
         sys_dt = _parse_ybs_local_dt(item.get("SISTEMSAATI"))
         last_stop_passed_at = pass_dt.strftime("%Y-%m-%d %H:%M:%S") if pass_dt is not None else None
@@ -863,6 +890,7 @@ async def get_route_buses_ybs(
                 stop_sequence=stop_seq,
                 last_stop_passed_at=last_stop_passed_at,
                 last_stop_passed_age_s=last_stop_passed_age_s,
+                last_stop_durak_id=durak_id,
             )
         )
     return positions
@@ -918,6 +946,8 @@ async def get_nearby_stops(
 
 
 def _safe_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
     try:
         return int(value)
     except (TypeError, ValueError):

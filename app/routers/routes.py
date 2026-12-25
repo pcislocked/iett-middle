@@ -453,9 +453,10 @@ async def fetch_route_buses_data(hat_kodu: str) -> list[Any]:
                         update_fleet,
                     )
 
-                    if any(b.stop_sequence is not None for b in buses) and not (
-                        route_cache.has_route_stops_in_memory(hat_kodu)
-                    ):
+                    if any(
+                        (b.stop_sequence is not None or b.last_stop_durak_id is not None)
+                        for b in buses
+                    ) and not route_cache.has_route_stops_in_memory(hat_kodu):
                         stops_budget = _rem(2.5)
                         if stops_budget > 0.3:
                             try:
@@ -478,19 +479,29 @@ async def fetch_route_buses_data(hat_kodu: str) -> list[Any]:
                             pl = get_plate_by_kapino(b.kapino)
                             if pl:
                                 updates["plate"] = pl
-                        if b.stop_sequence is not None:
-                            resolved_stop = route_cache.resolve_variant_stop_full(
+                        if b.stop_sequence is not None or b.last_stop_durak_id is not None:
+                            ctx = route_cache.resolve_bus_stop_context(
                                 b.route_variant,
                                 b.stop_sequence,
+                                durak_id=b.last_stop_durak_id,
                                 hat_kodu=hat_kodu,
                                 direction=b.direction_letter,
                             )
-                            if resolved_stop is not None:
-                                stop_code, stop_name, stop_lat, stop_lon = resolved_stop
+                            if ctx is not None:
+                                (
+                                    stop_code,
+                                    stop_name,
+                                    stop_lat,
+                                    stop_lon,
+                                    resolved_seq,
+                                    next_stop,
+                                ) = ctx
                                 if b.last_stop_code is None and stop_code:
                                     updates["last_stop_code"] = stop_code
                                 if b.last_stop_name is None and stop_name:
                                     updates["last_stop_name"] = stop_name
+                                if resolved_seq is not None and resolved_seq != b.stop_sequence:
+                                    updates["stop_sequence"] = resolved_seq
                                 if (stop_lat is None or stop_lon is None) and stop_code:
                                     stop_info = get_stop_info_by_code(stop_code)
                                     if stop_info:
@@ -513,6 +524,28 @@ async def fetch_route_buses_data(hat_kodu: str) -> list[Any]:
                                             )
                                         )
                                     )
+                                if b.next_stop_segment_m is None and next_stop is not None:
+                                    next_code, next_lat, next_lon = next_stop
+                                    if (next_lat is None or next_lon is None) and next_code:
+                                        next_info = get_stop_info_by_code(next_code)
+                                        if next_info:
+                                            if next_lat is None:
+                                                next_lat = next_info.get("latitude")
+                                            if next_lon is None:
+                                                next_lon = next_info.get("longitude")
+                                    if _is_valid_coord(stop_lat, stop_lon) and _is_valid_coord(
+                                        next_lat, next_lon
+                                    ):
+                                        updates["next_stop_segment_m"] = int(
+                                            round(
+                                                _haversine_m(
+                                                    float(stop_lat),  # type: ignore[arg-type]
+                                                    float(stop_lon),  # type: ignore[arg-type]
+                                                    float(next_lat),  # type: ignore[arg-type]
+                                                    float(next_lon),  # type: ignore[arg-type]
+                                                )
+                                            )
+                                        )
                         if updates:
                             buses[i] = b.model_copy(update=updates)
                     update_fleet(buses, is_full_snapshot=False)
@@ -636,6 +669,8 @@ async def get_route_stops(
 
         session = get_session()
         stops: list[RouteStop] = []
+        durak_id_by_key: dict[tuple[str, str, int], int] = {}
+        durak_id_by_code: dict[str, int] = {}
         try:
             raw_g, raw_d = await asyncio.gather(
                 ntcapi_client.get_route_stops(hat_kodu, "G", session),
@@ -644,6 +679,16 @@ async def get_route_stops(
             canonical = [
                 normalizers.route_stops.from_ntcapi_route_processed(r) for r in raw_g + raw_d
             ]
+            for c in canonical:
+                did = c.get("durak_id")
+                if did is not None and did > 0:
+                    rc_key = str(c.get("route_code") or hat_kodu)
+                    dir_key = str(c.get("direction") or "G")
+                    seq_key = int(c.get("sequence") or 0)
+                    durak_id_by_key[(rc_key, dir_key, seq_key)] = did
+                    scode = str(c.get("stop_code") or "")
+                    if scode:
+                        durak_id_by_code[scode] = did
             stops = [
                 RouteStop(
                     route_code=c.get("route_code") or hat_kodu,
@@ -726,6 +771,19 @@ async def get_route_stops(
                 stops = fallback_stops
 
         dumped = [s.model_dump() for s in stops]
+        if durak_id_by_key or durak_id_by_code:
+            for s in dumped:
+                did = durak_id_by_key.get(
+                    (
+                        str(s.get("route_code") or ""),
+                        str(s.get("direction") or ""),
+                        int(s.get("sequence") or 0),
+                    )
+                )
+                if did is None:
+                    did = durak_id_by_code.get(str(s.get("stop_code") or ""))
+                if did is not None:
+                    s["durak_id"] = did
         if not dumped:
             if allow_disk_fallback:
                 try:

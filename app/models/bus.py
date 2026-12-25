@@ -38,6 +38,8 @@ class BusPosition(BaseModel):
     last_stop_code: str | None = None
     last_stop_name: str | None = None
     last_stop_distance_m: int | None = None
+    last_stop_durak_id: int | None = None
+    next_stop_segment_m: int | None = None
     # Optional ARAC enrichments. Kept nullable for backward compatibility.
     operator_id: int | None = None
     operator_name: str | None = None

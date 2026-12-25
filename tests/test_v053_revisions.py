@@ -1,20 +1,24 @@
-"""Tests for v0.5.3 live-test backend revisions (Madde 3, 4, 6, 7, 8)."""
+"""Tests for v0.5.3 live-test backend revisions (Madde 3, 4, 6, 7, 8, 14, 16, 18)."""
 
 from __future__ import annotations
 
+import datetime
+import sqlite3
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
+from aioresponses import aioresponses
 from fastapi.testclient import TestClient
 
 from app.config import settings
 from app.models.bus import Arrival, BusPosition
 from app.routers import routes as routes_router
 from app.routers import stops as stops_router
-from app.services import route_cache
+from app.services import ntcapi_client, route_cache
 from app.services.normalizers import arrivals as arr_norm
-from app.services.ntcapi_client import NtcApiError
+from app.services.ntcapi_client import NtcApiError, _parse_ybs_local_dt
 
 
 class TestDeparVariantStopResolution:
@@ -450,3 +454,450 @@ class TestAracSuggestCompactPlateNormalization:
         body = resp.json()
         assert body == [{"doorNumber": "A-003", "plate": "34 HO 1002", "source": "cache"}]
         mock_cache_search.assert_called_once_with("34ho1002", 20)
+
+
+# ---------------------------------------------------------------------------
+# Round-2 Live-Test Fixes (Madde 14, 16, 18)
+# ---------------------------------------------------------------------------
+
+_NTC_TOKEN_URL = "https://ntcapi.iett.istanbul/oauth2/v2/auth"
+_NTC_SERVICE_URL = "https://ntcapi.iett.istanbul/service"
+
+
+def _build_121a_main_get_route_raw() -> list[dict[str, object]]:
+    """Realistic IETT mainGetRoute payload with duplicate leading GUZERGAH_SEGMENT_SIRA=1."""
+    return [
+        {
+            "GUZERGAH_GUZERGAH_KODU": "121A_G_D0",
+            "DURAK_DURAK_KODU": "302371",
+            "DURAK_ADI": "MECİDİYEKÖY MEZARLIK",
+            "DURAK_ID": 659257,
+            "GUZERGAH_SEGMENT_SIRA": 1,
+            "DURAK_GEOLOC": {"y": 41.0660, "x": 28.9940},
+            "ILCELER_ILCEADI": "Şişli",
+        },
+        {
+            "GUZERGAH_GUZERGAH_KODU": "121A_G_D0",
+            "DURAK_DURAK_KODU": "302361",
+            "DURAK_ADI": "MECİDİYEKÖY VİYADÜK",
+            "DURAK_ID": 659256,
+            "GUZERGAH_SEGMENT_SIRA": 1,
+            "DURAK_GEOLOC": {"y": 41.0675, "x": 28.9975},
+            "ILCELER_ILCEADI": "Şişli",
+        },
+        {
+            "GUZERGAH_GUZERGAH_KODU": "121A_G_D0",
+            "DURAK_DURAK_KODU": "302351",
+            "DURAK_ADI": "GAYRETTEPE",
+            "DURAK_ID": 659255,
+            "GUZERGAH_SEGMENT_SIRA": 2,
+            "DURAK_GEOLOC": {"y": 41.0695, "x": 29.0050},
+            "ILCELER_ILCEADI": "Beşiktaş",
+        },
+        {
+            "GUZERGAH_GUZERGAH_KODU": "121A_G_D0",
+            "DURAK_DURAK_KODU": "302341",
+            "DURAK_ADI": "ZİNCİRLİKUYU",
+            "DURAK_ID": 659254,
+            "GUZERGAH_SEGMENT_SIRA": 3,
+            "DURAK_GEOLOC": {"y": 41.0730, "x": 29.0110},
+            "ILCELER_ILCEADI": "Beşiktaş",
+        },
+        {
+            "GUZERGAH_GUZERGAH_KODU": "121A_G_D0",
+            "DURAK_DURAK_KODU": "302331",
+            "DURAK_ADI": "LEVENT",
+            "DURAK_ID": 659253,
+            "GUZERGAH_SEGMENT_SIRA": 4,
+            "DURAK_GEOLOC": {"y": 41.0780, "x": 29.0145},
+            "ILCELER_ILCEADI": "Beşiktaş",
+        },
+        {
+            "GUZERGAH_GUZERGAH_KODU": "121A_G_D0",
+            "DURAK_DURAK_KODU": "302321",
+            "DURAK_ADI": "4. LEVENT",
+            "DURAK_ID": 659252,
+            "GUZERGAH_SEGMENT_SIRA": 5,
+            "DURAK_GEOLOC": {"y": 41.0825, "x": 29.0190},
+            "ILCELER_ILCEADI": "Kağıthane",
+        },
+        {
+            "GUZERGAH_GUZERGAH_KODU": "121A_G_D0",
+            "DURAK_DURAK_KODU": "113333",
+            "DURAK_ADI": "FABRİKALAR",
+            "DURAK_ID": 680933,
+            "GUZERGAH_SEGMENT_SIRA": 6,
+            "DURAK_GEOLOC": {"y": 41.0845, "x": 29.0245},
+            "ILCELER_ILCEADI": "Beşiktaş",
+        },
+        {
+            "GUZERGAH_GUZERGAH_KODU": "121A_G_D0",
+            "DURAK_DURAK_KODU": "220642",
+            "DURAK_ADI": "KAVACIK KÖPRÜSÜ",
+            "DURAK_ID": 293140,
+            "GUZERGAH_SEGMENT_SIRA": 7,
+            "DURAK_GEOLOC": {"y": 41.0915, "x": 29.0930},
+            "ILCELER_ILCEADI": "Beykoz",
+        },
+    ]
+
+
+class TestMainGetRouteSegmentSiraOffByOneAndDurakId:
+    """Madde 14 & 16: duplicate GUZERGAH_SEGMENT_SIRA=1 renumbering & DURAK_ID extraction."""
+
+    @pytest.mark.asyncio
+    async def test_duplicate_leading_sira_renumbered_and_persisted_without_overwrite(self) -> None:
+        ntcapi_client._token = None
+        ntcapi_client._token_expiry = 0.0
+        raw_route = _build_121a_main_get_route_raw()
+
+        async with aiohttp.ClientSession() as session:
+            with aioresponses() as m:
+                m.post(_NTC_TOKEN_URL, payload={"access_token": "tok", "expires_in": 3600})
+                m.post(_NTC_SERVICE_URL, payload=raw_route)
+                stops = await ntcapi_client.get_route_stops("121A", "G", session)
+
+        assert len(stops) == 8
+        assert [s["sequence"] for s in stops] == [1, 2, 3, 4, 5, 6, 7, 8]
+        # Stop #1 MUST NOT be overwritten by Stop #2
+        assert stops[0]["stop_code"] == "302371"
+        assert stops[0]["stop_name"] == "MECİDİYEKÖY MEZARLIK"
+        assert stops[0]["durak_id"] == 659257
+        assert stops[1]["stop_code"] == "302361"
+        assert stops[1]["stop_name"] == "MECİDİYEKÖY VİYADÜK"
+        assert stops[1]["durak_id"] == 659256
+        # Stop #7 is FABRİKALAR and Stop #8 is KAVACIK KÖPRÜSÜ
+        assert stops[6]["stop_code"] == "113333"
+        assert stops[6]["stop_name"] == "FABRİKALAR"
+        assert stops[6]["durak_id"] == 680933
+        assert stops[7]["stop_code"] == "220642"
+        assert stops[7]["stop_name"] == "KAVACIK KÖPRÜSÜ"
+        assert stops[7]["durak_id"] == 293140
+
+        # Persist through route_cache and verify no PK overwrite of Stop #1
+        written = route_cache.upsert_route_stops("121A", stops)
+        assert written == 8
+        cached = route_cache.get_route_stops("121A")
+        assert len(cached) == 8
+        assert [c["sequence"] for c in cached] == [1, 2, 3, 4, 5, 6, 7, 8]
+        assert cached[0]["stop_code"] == "302371"
+        assert cached[1]["stop_code"] == "302361"
+        assert cached[6]["stop_code"] == "113333"
+        assert cached[6]["stop_name"] == "FABRİKALAR"
+        assert cached[7]["stop_code"] == "220642"
+        assert cached[7]["stop_name"] == "KAVACIK KÖPRÜSÜ"
+
+    @pytest.mark.asyncio
+    async def test_point_passing_resolves_fabrikalar_and_next_stop_segment_m(
+        self, client: TestClient
+    ) -> None:
+        ntcapi_client._token = None
+        ntcapi_client._token_expiry = 0.0
+        raw_route = _build_121a_main_get_route_raw()
+
+        # First parse mainGetRoute (as live ntcapi would)
+        async with aiohttp.ClientSession() as session:
+            with aioresponses() as m:
+                m.post(_NTC_TOKEN_URL, payload={"access_token": "tok", "expires_in": 3600})
+                m.post(_NTC_SERVICE_URL, payload=raw_route)
+                parsed_stops = await ntcapi_client.get_route_stops("121A", "G", session)
+
+        # Parse point-passing payload for 121A with SIRANO=7 and DURAKID=680933 (FABRİKALAR)
+        # plus a second bus at terminal stop #8 (KAVACIK KÖPRÜSÜ) -> next_stop_segment_m=None
+        ybs_raw = [
+            {
+                "K_ARAC_KAPINUMARASI": "M2268",
+                "ENLEM": "41.0880",
+                "BOYLAM": "29.0550",
+                "SISTEMSAATI": "2026-12-25T19:05:00+0000",
+                "K_GUZERGAH_GUZERGAHKODU": "121A_G_D0",
+                "H_GOREV_DURAK_GECIS_SIRANO": 7,
+                "H_GOREV_DURAK_GECIS_DURAKID": 680933,
+                "H_GOREV_D_G_GECISZAMANI": "2026-12-25T19:01:00+0000",
+            },
+            {
+                "K_ARAC_KAPINUMARASI": "M2269",
+                "ENLEM": "41.0916",
+                "BOYLAM": "29.0931",
+                "SISTEMSAATI": "2026-12-25T19:05:00+0000",
+                "K_GUZERGAH_GUZERGAHKODU": "121A_G_D0",
+                "H_GOREV_DURAK_GECIS_SIRANO": 8,
+                "H_GOREV_DURAK_GECIS_DURAKID": 293140,
+                "H_GOREV_D_G_GECISZAMANI": None,
+            },
+        ]
+        async with aiohttp.ClientSession() as session:
+            with aioresponses() as m:
+                m.post(_NTC_TOKEN_URL, payload={"access_token": "tok", "expires_in": 3600})
+                m.post(_NTC_SERVICE_URL, payload=ybs_raw)
+                parsed_buses = await ntcapi_client.get_route_buses_ybs(121, "121A", session)
+
+        assert parsed_buses[0].last_stop_durak_id == 680933
+        assert parsed_buses[0].last_stop_passed_age_s == 240
+        assert parsed_buses[1].last_stop_durak_id == 293140
+        assert parsed_buses[1].last_stop_passed_at is None
+        assert parsed_buses[1].last_stop_passed_age_s is None
+
+        # Seed only catalog hat_id; let /v1/routes/121A/buses auto-warm stops via get_route_stops
+        route_cache.upsert_catalog(
+            [{"hat_kodu": "121A", "name": "BEYKOZ - MECİDİYEKÖY", "hat_id": 121}]
+        )
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch(
+                "app.routers.routes.ntcapi_client.get_route_buses_ybs",
+                new=AsyncMock(return_value=parsed_buses),
+            ),
+            patch(
+                "app.routers.routes.ntcapi_client.get_route_stops",
+                new=AsyncMock(side_effect=[parsed_stops, []]),
+            ),
+        ):
+            resp = client.get("/v1/routes/121A/buses")
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert len(body) == 2
+
+        bus_bridge = body[0]
+        assert bus_bridge["stop_sequence"] == 7
+        assert bus_bridge["last_stop_durak_id"] == 680933
+        assert bus_bridge["last_stop_code"] == "113333"
+        assert bus_bridge["last_stop_name"] == "FABRİKALAR"
+        # FABRİKALAR (41.0845, 29.0245) -> KAVACIK KÖPRÜSÜ (41.0915, 29.0930) is ~5800 m
+        assert isinstance(bus_bridge["next_stop_segment_m"], int)
+        assert 5500 <= bus_bridge["next_stop_segment_m"] <= 6100
+
+        bus_terminal = body[1]
+        assert bus_terminal["stop_sequence"] == 8
+        assert bus_terminal["last_stop_code"] == "220642"
+        assert bus_terminal["last_stop_name"] == "KAVACIK KÖPRÜSÜ"
+        assert bus_terminal["next_stop_segment_m"] is None
+
+    def test_durak_id_primary_match_overrides_shifted_sequence_and_survives_preload(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        db_file = str(tmp_path / "routes_durak_id.db")
+        monkeypatch.setattr(settings, "route_cache_path", db_file)
+        route_cache.close_all_connections()
+        try:
+            route_cache.upsert_route_stops(
+                "121A",
+                [
+                    {
+                        "route_code": "121A_G_D0",
+                        "direction": "G",
+                        "sequence": 7,
+                        "stop_code": "113333",
+                        "stop_name": "FABRİKALAR",
+                        "durak_id": 680933,
+                        "latitude": 41.0845,
+                        "longitude": 29.0245,
+                    },
+                    {
+                        "route_code": "121A_G_D0",
+                        "direction": "G",
+                        "sequence": 8,
+                        "stop_code": "220642",
+                        "stop_name": "KAVACIK KÖPRÜSÜ",
+                        "durak_id": 293140,
+                        "latitude": 41.0915,
+                        "longitude": 29.0930,
+                    },
+                ],
+            )
+            # Restart & preload from SQLite
+            route_cache.close_all_connections()
+            route_cache.preload_in_memory()
+
+            # Even if upstream sends shifted sequence=6, durak_id=680933 resolves true_seq=7 + next=8
+            ctx = route_cache.resolve_bus_stop_context(
+                "121A_G_D0",
+                6,
+                durak_id=680933,
+                hat_kodu="121A",
+                direction="G",
+            )
+            assert ctx is not None
+            scode, sname, slat, slon, resolved_seq, next_stop = ctx
+            assert scode == "113333"
+            assert sname == "FABRİKALAR"
+            assert slat == pytest.approx(41.0845)
+            assert slon == pytest.approx(29.0245)
+            assert resolved_seq == 7
+            assert next_stop == ("220642", pytest.approx(41.0915), pytest.approx(29.0930))
+
+            # Unknown non-canonical variant still resolves stop via global _durak_id_stop_map
+            # without fabricating a canonical next_stop
+            ctx_depar = route_cache.resolve_bus_stop_context(
+                "121A_G_D9999",
+                7,
+                durak_id=680933,
+                hat_kodu="121A",
+                direction="G",
+            )
+            assert ctx_depar is not None
+            assert ctx_depar[0] == "113333"
+            assert ctx_depar[1] == "FABRİKALAR"
+            assert ctx_depar[4] == 7
+            assert ctx_depar[5] is None
+
+            # replace_route_data cleans obsolete variant from _variant_durak_seq_map
+            route_cache.replace_route_data(
+                "121A",
+                stops=[
+                    {
+                        "route_code": "121A_G_D100",
+                        "direction": "G",
+                        "sequence": 1,
+                        "stop_code": "113333",
+                        "stop_name": "FABRİKALAR",
+                        "durak_id": 680933,
+                        "latitude": 41.0845,
+                        "longitude": 29.0245,
+                    }
+                ],
+            )
+            assert ("121A_G_D0", 680933) not in route_cache._variant_durak_seq_map
+            assert route_cache._variant_durak_seq_map.get(("121A_G_D100", 680933)) == 1
+        finally:
+            route_cache.close_all_connections()
+
+
+class TestLegacyRouteStopsDurakIdMigration:
+    """Madde 14: one-time migration adds durak_id and purges legacy off-by-1 route_stops."""
+
+    def test_pre_migration_db_adds_durak_id_purges_stops_and_preserves_catalog(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        db_file = tmp_path / "legacy_routes.db"
+        # Create pre-migration schema WITHOUT durak_id column
+        raw_conn = sqlite3.connect(str(db_file))
+        with raw_conn:
+            raw_conn.execute(
+                """
+                CREATE TABLE route_catalog (
+                    hat_kodu TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    hat_id INTEGER,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            raw_conn.execute(
+                """
+                CREATE TABLE route_variants (
+                    variant_code TEXT PRIMARY KEY,
+                    hat_kodu TEXT NOT NULL,
+                    direction INTEGER NOT NULL,
+                    direction_name TEXT,
+                    full_name TEXT,
+                    depar_no INTEGER,
+                    hat_id INTEGER,
+                    updated_at REAL NOT NULL
+                );
+                """
+            )
+            raw_conn.execute(
+                """
+                CREATE TABLE route_stops (
+                    hat_kodu TEXT NOT NULL,
+                    variant_code TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    stop_code TEXT NOT NULL,
+                    stop_name TEXT NOT NULL,
+                    latitude REAL,
+                    longitude REAL,
+                    district TEXT,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (variant_code, direction, sequence)
+                );
+                """
+            )
+            raw_conn.execute(
+                "INSERT INTO route_catalog (hat_kodu, name, hat_id, updated_at) VALUES (?, ?, ?, ?);",
+                ("121A", "BEYKOZ - MECİDİYEKÖY", 121, 1700000000.0),
+            )
+            raw_conn.execute(
+                """
+                INSERT INTO route_stops (
+                    hat_kodu, variant_code, direction, sequence, stop_code, stop_name,
+                    latitude, longitude, district, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    "121A",
+                    "121A_G_D0",
+                    "G",
+                    1,
+                    "302361",
+                    "MECİDİYEKÖY VİYADÜK",
+                    41.06,
+                    28.99,
+                    "Şişli",
+                    1700000000.0,
+                ),
+            )
+        raw_conn.close()
+
+        monkeypatch.setattr(settings, "route_cache_path", str(db_file))
+        route_cache.close_all_connections()
+        try:
+            counts = route_cache.preload_in_memory()
+            # Catalog preserved; legacy off-by-1 route_stops purged once
+            assert counts["catalog"] == 1
+            assert counts["stops"] == 0
+            assert route_cache.get_cached_hat_id("121A") == 121
+            assert route_cache.get_cached_route_name("121A") == "BEYKOZ - MECİDİYEKÖY"
+            assert route_cache.get_route_stops("121A") == []
+
+            conn = route_cache.get_db_connection()
+            cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(route_stops);").fetchall()
+            }
+            assert "durak_id" in cols
+
+            # Subsequent writes and restarts MUST NOT purge route_stops again
+            route_cache.upsert_route_stops(
+                "121A",
+                [
+                    {
+                        "route_code": "121A_G_D0",
+                        "direction": "G",
+                        "sequence": 1,
+                        "stop_code": "302371",
+                        "stop_name": "MECİDİYEKÖY MEZARLIK",
+                        "durak_id": 659257,
+                        "latitude": 41.066,
+                        "longitude": 28.994,
+                    }
+                ],
+            )
+            route_cache.close_all_connections()
+            counts_after = route_cache.preload_in_memory()
+            assert counts_after["stops"] == 1
+            assert counts_after["catalog"] == 1
+        finally:
+            route_cache.close_all_connections()
+
+
+class TestParseYbsLocalDtFormats:
+    """Madde 16: _parse_ybs_local_dt handles ISO, dot/slash Turkish dates, and null values."""
+
+    def test_parses_iso_dot_slash_and_handles_null(self) -> None:
+        assert _parse_ybs_local_dt("2026-12-25T19:01:02+0000") == datetime.datetime(
+            2026, 12, 25, 19, 1, 2
+        )
+        assert _parse_ybs_local_dt("2026-12-25 19:01:02Z") == datetime.datetime(
+            2026, 12, 25, 19, 1, 2
+        )
+        assert _parse_ybs_local_dt("25.12.2026 19:01:02") == datetime.datetime(
+            2026, 12, 25, 19, 1, 2
+        )
+        assert _parse_ybs_local_dt("25/12/2026 19:01:02+03:00") == datetime.datetime(
+            2026, 12, 25, 19, 1, 2
+        )
+        assert _parse_ybs_local_dt(None) is None
+        assert _parse_ybs_local_dt("") is None
+        assert _parse_ybs_local_dt("not-a-timestamp") is None

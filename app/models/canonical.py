@@ -114,6 +114,7 @@ class CanonicalRouteStop(TypedDict, total=False):
     sequence: int | None  # 1-based position in the route
     stop_code: str  # "220731"
     stop_name: str | None  # "YENİ CAMİİ"
+    durak_id: int | None  # internal numeric IETT DURAK_ID (mainGetRoute / point-passing)
     lat: float | None
     lon: float | None
     district: str | None  # "Beykoz"

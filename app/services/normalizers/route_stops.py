@@ -39,6 +39,8 @@ def from_ntcapi_route(item: dict[str, Any]) -> CanonicalRouteStop:
     geoloc: dict[str, Any] = item.get("DURAK_GEOLOC") or {}
     lat = _safe_float(geoloc.get("y"))
     lon = _safe_float(geoloc.get("x"))
+    raw_durak_id = _safe_int(item.get("DURAK_ID"))
+    durak_id = raw_durak_id if (raw_durak_id is not None and raw_durak_id > 0) else None
 
     return CanonicalRouteStop(
         route_code=item.get("GUZERGAH_GUZERGAH_KODU") or None,
@@ -46,6 +48,7 @@ def from_ntcapi_route(item: dict[str, Any]) -> CanonicalRouteStop:
         sequence=_safe_int(item.get("GUZERGAH_SEGMENT_SIRA")),
         stop_code=str(item.get("DURAK_DURAK_KODU") or ""),
         stop_name=item.get("DURAK_ADI") or None,
+        durak_id=durak_id,
         lat=lat,
         lon=lon,
         district=item.get("ILCELER_ILCEADI") or None,
@@ -59,14 +62,17 @@ def from_ntcapi_route_processed(item: dict[str, Any]) -> CanonicalRouteStop:
     Expected keys (flat, already mapped)::
 
         route_code, stop_code, stop_name, sequence,
-        lat, lon, district, direction_letter ("G"/"D")
+        lat, lon, district, direction_letter ("G"/"D"), durak_id
     """
+    raw_durak_id = _safe_int(item.get("durak_id"))
+    durak_id = raw_durak_id if (raw_durak_id is not None and raw_durak_id > 0) else None
     return CanonicalRouteStop(
         route_code=item.get("route_code") or None,
         direction=item.get("direction_letter") or None,
         sequence=_safe_int(item.get("sequence")),
         stop_code=str(item.get("stop_code") or ""),
         stop_name=item.get("stop_name") or None,
+        durak_id=durak_id,
         lat=_safe_float(item.get("lat")),
         lon=_safe_float(item.get("lon")),
         district=item.get("district") or None,
