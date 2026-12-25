@@ -1716,7 +1716,7 @@ class TestAstraRound4FinalAuditEdgeCases:
                     await t1
                 assert exc_info.value.status_code == 502
                 res2 = await t2
-                assert res2.status == "refreshed"
+                assert getattr(res2, "status", None) == "refreshed"
 
                 # FAIL1 did NOT consume entity cooldown or IP quota -> 1 slot remains for 15KB!
                 assert refresh_guard.get_entity_cooldown_remaining("route:FAIL1") == 0

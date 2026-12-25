@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aioresponses import aioresponses
+from starlette.requests import Request
 
 from app import deps
 from app.config import settings
@@ -68,11 +69,16 @@ def test_mcp_helpers_cover_normalization_and_validation_edges(
     assert mcp_router._accepts_json("application/json;q=0") is False
     assert mcp_router._accepts_json("application/json;q=bad") is False
     assert mcp_router._accepts_json("text/plain") is False
-    assert mcp_router._validate_origin(SimpleNamespace(headers={})) == (None, None)
+
+    def _mcp_req(origin: str | None = None) -> Request:
+        headers = [(b"origin", origin.encode("utf-8"))] if origin is not None else []
+        return Request({"type": "http", "method": "POST", "path": "/mcp", "headers": headers})
+
+    assert mcp_router._validate_origin(_mcp_req()) == (None, None)
     monkeypatch.setattr(settings, "mcp_allowed_origins", "https://example.test")
-    req = SimpleNamespace(headers={"origin": "https://example.test/"})
+    req = _mcp_req("https://example.test/")
     assert mcp_router._validate_origin(req) == ("https://example.test", None)
-    denied = mcp_router._validate_origin(SimpleNamespace(headers={"origin": "https://evil.test"}))
+    denied = mcp_router._validate_origin(_mcp_req("https://evil.test"))
     assert denied[1] is not None and denied[1].status_code == 403
 
     assert mcp_router._parse_int_arg({}, "limit", default=2, minimum=1, maximum=3) == 2
