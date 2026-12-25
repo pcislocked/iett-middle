@@ -37,6 +37,7 @@ class BusPosition(BaseModel):
     last_stop_passed_age_s: int | None = None
     last_stop_code: str | None = None
     last_stop_name: str | None = None
+    last_stop_distance_m: int | None = None
     # Optional ARAC enrichments. Kept nullable for backward compatibility.
     operator_id: int | None = None
     operator_name: str | None = None
@@ -95,5 +96,7 @@ class Arrival(BaseModel):
     route_variant: str | None = None
     prediction_type: Literal["live", "scheduled"] | None = None
     stop_order: int | None = None
+    data_source: Literal["ntcapi_ybs", "iett_html"] | None = None
+    destination_is_directional: bool | None = None
     # Nested amenity flags — None means data unavailable for this source
     amenities: Amenities | None = None

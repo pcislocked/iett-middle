@@ -73,9 +73,20 @@ def from_ntcapi_ybs(item: dict[str, Any]) -> CanonicalArrival:
     """
     lat, lon = _parse_son_konum(item.get("son_konum"))
     route_variant = str(item.get("guzergah") or "").strip() or None
+    hattip_clean = clean_destination(item.get("hattip") or "")
+    hatadi_clean = clean_destination(item.get("hatadi") or "")
+    if hattip_clean and not is_destination_incomplete(hattip_clean):
+        destination = hattip_clean
+        destination_is_directional = True
+    elif hatadi_clean:
+        destination = hatadi_clean
+        destination_is_directional = False
+    else:
+        destination = hattip_clean
+        destination_is_directional = False
     return CanonicalArrival(
         route_code=str(item.get("hatkodu") or ""),
-        destination=clean_destination(item.get("hattip") or item.get("hatadi") or ""),
+        destination=destination,
         eta_minutes=_safe_int(item.get("dakika")),
         eta_raw=str(item.get("saat") or ""),
         kapino=_normalize_kapino(item.get("kapino")),
@@ -87,6 +98,8 @@ def from_ntcapi_ybs(item: dict[str, Any]) -> CanonicalArrival:
         route_variant=route_variant,
         prediction_type=_parse_prediction_type(item.get("tahmintipi")),
         stop_order=_safe_int(item.get("stopOrder")),
+        data_source="ntcapi_ybs",
+        destination_is_directional=destination_is_directional,
         amenities=Amenities(
             usb=_safe_bool(item.get("usb")),
             wifi=_safe_bool(item.get("wifi")),
@@ -119,6 +132,8 @@ def from_iett_html(item: dict[str, Any]) -> CanonicalArrival:
         route_variant=None,
         prediction_type=None,
         stop_order=None,
+        data_source="iett_html",
+        destination_is_directional=False,
         amenities=Amenities(usb=None, wifi=None, ac=None, accessible=None, bicycle=None),
         _source="iett_html",
     )

@@ -70,6 +70,28 @@ def _normalize_hat_kodu(hat_kodu: str) -> str:
     return turkish_upper(hat_kodu.strip())
 
 
+def _is_valid_coord(lat: Any, lon: Any) -> bool:
+    """Return True when both coordinates are finite non-zero floats."""
+    if lat is None or lon is None or isinstance(lat, bool) or isinstance(lon, bool):
+        return False
+    try:
+        f_lat = float(lat)
+        f_lon = float(lon)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(f_lat) and math.isfinite(f_lon) and f_lat != 0.0 and f_lon != 0.0
+
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Straight-line Haversine distance in metres."""
+    r = 6_371_000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = p2 - p1
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return r * 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - min(1.0, a))))
+
+
 def _get_indexed_catalog(
     catalog: list[dict[str, str]],
 ) -> list[tuple[dict[str, str], str, str, list[str]]]:
@@ -425,7 +447,30 @@ async def fetch_route_buses_data(hat_kodu: str) -> list[Any]:
                     timeout=ybs_budget,
                 )
                 if buses:
-                    from app.deps import get_plate_by_kapino, update_fleet
+                    from app.deps import (
+                        get_plate_by_kapino,
+                        get_stop_info_by_code,
+                        update_fleet,
+                    )
+
+                    if any(b.stop_sequence is not None for b in buses) and not (
+                        route_cache.has_route_stops_in_memory(hat_kodu)
+                    ):
+                        stops_budget = _rem(2.5)
+                        if stops_budget > 0.3:
+                            try:
+                                await asyncio.wait_for(
+                                    get_route_stops(hat_kodu),
+                                    timeout=stops_budget,
+                                )
+                            except ExternalNtcApiBudgetError:
+                                raise
+                            except Exception as exc:  # noqa: BLE001
+                                logger.debug(
+                                    "Cold-route stop warm skipped for %s: %s",
+                                    hat_kodu,
+                                    exc,
+                                )
 
                     for i, b in enumerate(buses):
                         updates: dict[str, Any] = {}
@@ -433,20 +478,41 @@ async def fetch_route_buses_data(hat_kodu: str) -> list[Any]:
                             pl = get_plate_by_kapino(b.kapino)
                             if pl:
                                 updates["plate"] = pl
-                        if b.stop_sequence is not None and (
-                            b.last_stop_code is None or b.last_stop_name is None
-                        ):
-                            resolved_stop = route_cache.resolve_variant_stop(
+                        if b.stop_sequence is not None:
+                            resolved_stop = route_cache.resolve_variant_stop_full(
                                 b.route_variant,
                                 b.stop_sequence,
                                 hat_kodu=hat_kodu,
                                 direction=b.direction_letter,
                             )
                             if resolved_stop is not None:
-                                if b.last_stop_code is None:
-                                    updates["last_stop_code"] = resolved_stop[0]
-                                if b.last_stop_name is None:
-                                    updates["last_stop_name"] = resolved_stop[1]
+                                stop_code, stop_name, stop_lat, stop_lon = resolved_stop
+                                if b.last_stop_code is None and stop_code:
+                                    updates["last_stop_code"] = stop_code
+                                if b.last_stop_name is None and stop_name:
+                                    updates["last_stop_name"] = stop_name
+                                if (stop_lat is None or stop_lon is None) and stop_code:
+                                    stop_info = get_stop_info_by_code(stop_code)
+                                    if stop_info:
+                                        if stop_lat is None:
+                                            stop_lat = stop_info.get("latitude")
+                                        if stop_lon is None:
+                                            stop_lon = stop_info.get("longitude")
+                                if (
+                                    b.last_stop_distance_m is None
+                                    and _is_valid_coord(b.latitude, b.longitude)
+                                    and _is_valid_coord(stop_lat, stop_lon)
+                                ):
+                                    updates["last_stop_distance_m"] = int(
+                                        round(
+                                            _haversine_m(
+                                                float(b.latitude),
+                                                float(b.longitude),
+                                                float(stop_lat),  # type: ignore[arg-type]
+                                                float(stop_lon),  # type: ignore[arg-type]
+                                            )
+                                        )
+                                    )
                         if updates:
                             buses[i] = b.model_copy(update=updates)
                     update_fleet(buses, is_full_snapshot=False)

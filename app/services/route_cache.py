@@ -43,9 +43,11 @@ _conn_gen = 0
 # Thread-safe O(1) in-memory mirrors (guarded by _mem_lock)
 _hat_id_by_route: dict[str, int] = {}
 _route_name_by_route: dict[str, str] = {}
-_variant_stop_map: dict[tuple[str, int], tuple[str, str]] = {}
-_variant_dir_stop_map: dict[tuple[str, str, int], tuple[str, str]] = {}
-_route_dir_stop_map: dict[tuple[str, str, int], tuple[str, str]] = {}
+_routes_with_stops: set[str] = set()
+_variant_direction_name: dict[str, str] = {}
+_variant_stop_map: dict[tuple[str, int], tuple[str, str, float | None, float | None]] = {}
+_variant_dir_stop_map: dict[tuple[str, str, int], tuple[str, str, float | None, float | None]] = {}
+_route_dir_stop_map: dict[tuple[str, str, int], tuple[str, str, float | None, float | None]] = {}
 _route_dir_canonical_keys: set[tuple[str, str, int]] = set()
 
 # Recent trickle attempts (hat_kodu -> monotonic ts) so empty/retired routes do not hot-loop
@@ -246,6 +248,8 @@ def _clear_memory_mirrors() -> None:
     with _mem_lock:
         _hat_id_by_route.clear()
         _route_name_by_route.clear()
+        _routes_with_stops.clear()
+        _variant_direction_name.clear()
         _variant_stop_map.clear()
         _variant_dir_stop_map.clear()
         _route_dir_stop_map.clear()
@@ -327,13 +331,35 @@ def get_cached_route_name(hat_kodu: str) -> str | None:
         return _route_name_by_route.get(key)
 
 
-def resolve_variant_stop(
+def has_route_stops_in_memory(hat_kodu: str) -> bool:
+    """Return True if at least one stop row for *hat_kodu* is indexed in RAM."""
+    key = _norm_code(hat_kodu)
+    if not key:
+        return False
+    with _mem_lock:
+        return key in _routes_with_stops
+
+
+def get_cached_variant_direction_name(variant_code: str | None) -> str | None:
+    """Return cached directional ``direction_name`` for *variant_code* in O(1), or None."""
+    key = _norm_code(variant_code)
+    if not key:
+        return None
+    with _mem_lock:
+        return _variant_direction_name.get(key)
+
+
+def resolve_variant_stop_full(
     variant_code: str | None,
     sequence: int | None,
     hat_kodu: str | None = None,
     direction: str | None = None,
-) -> tuple[str, str] | None:
-    """Resolve ``(stop_code, stop_name)`` for a bus stop-sequence in O(1) RAM time."""
+) -> tuple[str, str, float | None, float | None] | None:
+    """Resolve ``(stop_code, stop_name, latitude, longitude)`` in O(1) RAM time.
+
+    Non-canonical depar variants (not ending with ``_D0`` / ``_G0``) match strictly
+    against their own variant key and never fall back to the canonical route stop map.
+    """
     if sequence is None:
         return None
     try:
@@ -354,11 +380,29 @@ def resolve_variant_stop(
             hit = _variant_stop_map.get((v_norm, seq))
             if hit is not None:
                 return hit
-        if h_norm and d_norm:
+        if h_norm and d_norm and (not v_norm or _is_canonical_variant(v_norm)):
             hit = _route_dir_stop_map.get((h_norm, d_norm, seq))
             if hit is not None:
                 return hit
     return None
+
+
+def resolve_variant_stop(
+    variant_code: str | None,
+    sequence: int | None,
+    hat_kodu: str | None = None,
+    direction: str | None = None,
+) -> tuple[str, str] | None:
+    """Resolve ``(stop_code, stop_name)`` for a bus stop-sequence in O(1) RAM time."""
+    hit = resolve_variant_stop_full(
+        variant_code,
+        sequence,
+        hat_kodu=hat_kodu,
+        direction=direction,
+    )
+    if hit is None:
+        return None
+    return (hit[0], hit[1])
 
 
 def _index_stop_in_memory(
@@ -368,19 +412,33 @@ def _index_stop_in_memory(
     seq: int,
     stop_code: str,
     stop_name: str,
+    latitude: float | None = None,
+    longitude: float | None = None,
 ) -> None:
     if not stop_code and not stop_name:
         return
-    pair = (stop_code, stop_name)
+    if hat_norm:
+        _routes_with_stops.add(hat_norm)
+    existing: tuple[str, str, float | None, float | None] | None = None
+    if variant_norm and dir_norm:
+        existing = _variant_dir_stop_map.get((variant_norm, dir_norm, seq))
+    if existing is None and variant_norm:
+        existing = _variant_stop_map.get((variant_norm, seq))
+    if existing is not None and existing[0] == stop_code:
+        if latitude is None:
+            latitude = existing[2]
+        if longitude is None:
+            longitude = existing[3]
+    entry = (stop_code, stop_name, latitude, longitude)
     if variant_norm:
-        _variant_stop_map[(variant_norm, seq)] = pair
+        _variant_stop_map[(variant_norm, seq)] = entry
         if dir_norm:
-            _variant_dir_stop_map[(variant_norm, dir_norm, seq)] = pair
+            _variant_dir_stop_map[(variant_norm, dir_norm, seq)] = entry
     if hat_norm and dir_norm:
         rd_key = (hat_norm, dir_norm, seq)
         is_canon = _is_canonical_variant(variant_norm)
         if is_canon or rd_key not in _route_dir_canonical_keys:
-            _route_dir_stop_map[rd_key] = pair
+            _route_dir_stop_map[rd_key] = entry
             if is_canon:
                 _route_dir_canonical_keys.add(rd_key)
 
@@ -393,10 +451,10 @@ def preload_in_memory() -> dict[str, int]:
     ) -> tuple[list[sqlite3.Row], list[sqlite3.Row], list[sqlite3.Row]]:
         cat_rows = conn.execute("SELECT hat_kodu, name, hat_id FROM route_catalog;").fetchall()
         var_rows = conn.execute(
-            "SELECT hat_kodu, direction_name, hat_id FROM route_variants;"
+            "SELECT variant_code, hat_kodu, direction_name, hat_id FROM route_variants;"
         ).fetchall()
         stop_rows = conn.execute(
-            "SELECT hat_kodu, variant_code, direction, sequence, stop_code, stop_name FROM route_stops;"
+            "SELECT hat_kodu, variant_code, direction, sequence, stop_code, stop_name, latitude, longitude FROM route_stops;"
         ).fetchall()
         return cat_rows, var_rows, stop_rows
 
@@ -404,9 +462,11 @@ def preload_in_memory() -> dict[str, int]:
 
     new_hat_ids: dict[str, int] = {}
     new_names: dict[str, str] = {}
-    new_v_stops: dict[tuple[str, int], tuple[str, str]] = {}
-    new_vd_stops: dict[tuple[str, str, int], tuple[str, str]] = {}
-    new_rd_stops: dict[tuple[str, str, int], tuple[str, str]] = {}
+    new_routes_with_stops: set[str] = set()
+    new_var_dir_names: dict[str, str] = {}
+    new_v_stops: dict[tuple[str, int], tuple[str, str, float | None, float | None]] = {}
+    new_vd_stops: dict[tuple[str, str, int], tuple[str, str, float | None, float | None]] = {}
+    new_rd_stops: dict[tuple[str, str, int], tuple[str, str, float | None, float | None]] = {}
     new_rd_canon: set[tuple[str, str, int]] = set()
 
     for row in cat_rows:
@@ -425,6 +485,10 @@ def preload_in_memory() -> dict[str, int]:
 
     for row in var_rows:
         hk = _norm_code(row["hat_kodu"])
+        vc = _norm_code(row["variant_code"])
+        dname = str(row["direction_name"] or "").strip()
+        if vc and dname:
+            new_var_dir_names[vc] = dname
         if not hk:
             continue
         hid = row["hat_id"]
@@ -433,7 +497,6 @@ def preload_in_memory() -> dict[str, int]:
                 new_hat_ids[hk] = int(hid)
             except (TypeError, ValueError):
                 pass
-        dname = str(row["direction_name"] or "").strip()
         if dname and hk not in new_names:
             new_names[hk] = dname
 
@@ -449,16 +512,20 @@ def preload_in_memory() -> dict[str, int]:
         sname = str(row["stop_name"] or "").strip()
         if not scode and not sname:
             continue
-        pair = (scode, sname)
+        lat = _safe_float_opt(row["latitude"])
+        lon = _safe_float_opt(row["longitude"])
+        entry = (scode, sname, lat, lon)
+        if hk:
+            new_routes_with_stops.add(hk)
         if vc:
-            new_v_stops[(vc, seq)] = pair
+            new_v_stops[(vc, seq)] = entry
             if dn:
-                new_vd_stops[(vc, dn, seq)] = pair
+                new_vd_stops[(vc, dn, seq)] = entry
         if hk and dn:
             rd_key = (hk, dn, seq)
             is_canon = _is_canonical_variant(vc)
             if is_canon or rd_key not in new_rd_canon:
-                new_rd_stops[rd_key] = pair
+                new_rd_stops[rd_key] = entry
                 if is_canon:
                     new_rd_canon.add(rd_key)
 
@@ -467,6 +534,10 @@ def preload_in_memory() -> dict[str, int]:
         _hat_id_by_route.update(new_hat_ids)
         _route_name_by_route.clear()
         _route_name_by_route.update(new_names)
+        _routes_with_stops.clear()
+        _routes_with_stops.update(new_routes_with_stops)
+        _variant_direction_name.clear()
+        _variant_direction_name.update(new_var_dir_names)
         _variant_stop_map.clear()
         _variant_stop_map.update(new_v_stops)
         _variant_dir_stop_map.clear()
@@ -699,6 +770,10 @@ def upsert_route_variants(
             _hat_id_by_route[hk] = first_hat_id
         if first_dir_name and hk not in _route_name_by_route:
             _route_name_by_route[hk] = first_dir_name
+        for vcode, _, _, dir_name, _, _, _, _ in rows:
+            vc_norm = _norm_code(vcode)
+            if vc_norm and dir_name:
+                _variant_direction_name[vc_norm] = dir_name
     return len(rows)
 
 
@@ -756,7 +831,7 @@ def upsert_route_stops(
     rows: list[
         tuple[str, str, str, int, str, str, float | None, float | None, str | None, float]
     ] = []
-    mem_entries: list[tuple[str, str, str, int, str, str]] = []
+    mem_entries: list[tuple[str, str, str, int, str, str, float | None, float | None]] = []
 
     for item in stops:
         variant_raw = str(item.get("variant_code") or item.get("route_code") or hk).strip()
@@ -778,7 +853,9 @@ def upsert_route_stops(
         )
         district = str(item.get("district") or "").strip() or None
         rows.append((hk, variant_raw, dir_norm, seq, stop_code, stop_name, lat, lon, district, now))
-        mem_entries.append((hk, _norm_code(variant_raw), dir_norm, seq, stop_code, stop_name))
+        mem_entries.append(
+            (hk, _norm_code(variant_raw), dir_norm, seq, stop_code, stop_name, lat, lon)
+        )
 
     if not rows:
         return 0
@@ -790,8 +867,8 @@ def upsert_route_stops(
     _execute_with_reconnect(_op, write=True)
 
     with _mem_lock:
-        for h_n, v_n, d_n, seq, scode, sname in mem_entries:
-            _index_stop_in_memory(h_n, v_n, d_n, seq, scode, sname)
+        for h_n, v_n, d_n, seq, scode, sname, lat, lon in mem_entries:
+            _index_stop_in_memory(h_n, v_n, d_n, seq, scode, sname, lat, lon)
     return len(rows)
 
 
@@ -838,7 +915,7 @@ def replace_route_data(
     stop_rows: list[
         tuple[str, str, str, int, str, str, float | None, float | None, str | None, float]
     ] = []
-    mem_entries: list[tuple[str, str, str, int, str, str]] = []
+    mem_entries: list[tuple[str, str, str, int, str, str, float | None, float | None]] = []
     if stops:
         has_null_coords = False
         for item in stops:
@@ -867,7 +944,9 @@ def replace_route_data(
             stop_rows.append(
                 (hk, variant_raw, dir_norm, seq, stop_code, stop_name, lat, lon, district, now)
             )
-            mem_entries.append((hk, _norm_code(variant_raw), dir_norm, seq, stop_code, stop_name))
+            mem_entries.append(
+                (hk, _norm_code(variant_raw), dir_norm, seq, stop_code, stop_name, lat, lon)
+            )
         if has_null_coords:
             stop_rows = []
             mem_entries = []
@@ -875,22 +954,23 @@ def replace_route_data(
     if not var_rows and not stop_rows:
         return (0, 0)
 
-    def _op(conn: sqlite3.Connection) -> set[str]:
-        old_variants: set[str] = set()
+    def _op(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
+        old_stop_variants: set[str] = set()
+        old_meta_variants: set[str] = set()
         if stop_rows:
             for r in conn.execute(
                 "SELECT DISTINCT variant_code FROM route_stops WHERE hat_kodu = ?;", (hk,)
             ).fetchall():
                 vc = _norm_code(r["variant_code"])
                 if vc:
-                    old_variants.add(vc)
+                    old_stop_variants.add(vc)
         if var_rows:
             for r in conn.execute(
                 "SELECT variant_code FROM route_variants WHERE hat_kodu = ?;", (hk,)
             ).fetchall():
                 vc = _norm_code(r["variant_code"])
                 if vc:
-                    old_variants.add(vc)
+                    old_meta_variants.add(vc)
 
         with conn:
             if var_rows:
@@ -904,9 +984,9 @@ def replace_route_data(
             if stop_rows:
                 conn.execute("DELETE FROM route_stops WHERE hat_kodu = ?;", (hk,))
                 conn.executemany(_UPSERT_STOP_SQL, stop_rows)
-        return old_variants
+        return old_stop_variants, old_meta_variants
 
-    old_variants = _execute_with_reconnect(_op, write=True)
+    old_stop_variants, old_meta_variants = _execute_with_reconnect(_op, write=True)
 
     with _mem_lock:
         if var_rows:
@@ -914,9 +994,15 @@ def replace_route_data(
                 _hat_id_by_route[hk] = first_hat_id
             if first_dir_name:
                 _route_name_by_route[hk] = first_dir_name
+            for old_vc in old_meta_variants:
+                _variant_direction_name.pop(old_vc, None)
+            for vcode, _, _, dir_name, _, _, _, _ in var_rows:
+                vc_norm = _norm_code(vcode)
+                if vc_norm and dir_name:
+                    _variant_direction_name[vc_norm] = dir_name
         if stop_rows:
-            new_variants = {v_n for _, v_n, _, _, _, _ in mem_entries if v_n}
-            purge_variants = old_variants | new_variants
+            new_variants = {v_n for _, v_n, _, _, _, _, _, _ in mem_entries if v_n}
+            purge_variants = old_stop_variants | old_meta_variants | new_variants
             for k in [k for k in _variant_stop_map if k[0] in purge_variants]:
                 _variant_stop_map.pop(k, None)
             for k in [k for k in _variant_dir_stop_map if k[0] in purge_variants]:
@@ -925,8 +1011,8 @@ def replace_route_data(
                 _route_dir_stop_map.pop(k, None)
             for k in [k for k in _route_dir_canonical_keys if k[0] == hk]:
                 _route_dir_canonical_keys.discard(k)
-            for h_n, v_n, d_n, seq, scode, sname in mem_entries:
-                _index_stop_in_memory(h_n, v_n, d_n, seq, scode, sname)
+            for h_n, v_n, d_n, seq, scode, sname, lat, lon in mem_entries:
+                _index_stop_in_memory(h_n, v_n, d_n, seq, scode, sname, lat, lon)
 
     return (len(var_rows), len(stop_rows))
 
@@ -956,6 +1042,19 @@ def get_route_stops(hat_kodu: str, *, max_age_seconds: float | None = None) -> l
         latest = max(float(r["updated_at"]) for r in rows)
         if (time.time() - latest) > float(max_age_seconds):
             return []
+    with _mem_lock:
+        if hk not in _routes_with_stops:
+            for r in rows:
+                _index_stop_in_memory(
+                    hk,
+                    _norm_code(r["variant_code"]),
+                    _norm_dir(r["direction"]),
+                    int(r["sequence"]),
+                    str(r["stop_code"] or "").strip(),
+                    str(r["stop_name"] or "").strip(),
+                    _safe_float_opt(r["latitude"]),
+                    _safe_float_opt(r["longitude"]),
+                )
     return [
         {
             "route_code": str(r["variant_code"]),

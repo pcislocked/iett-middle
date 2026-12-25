@@ -594,6 +594,21 @@ async def fetch_stop_arrivals_data(
             # Zero-waste harvesting: feed valid live bus positions from ybs into the fleet store
             _harvest_ybs_buses_to_fleet(canonical)
 
+            # Prefer cached directional variant direction_name before falling back to static route_names.
+            for a in canonical:
+                dest = a.get("destination")
+                if not dest or normalizers.arrivals.is_destination_incomplete(dest):
+                    var_dir_name = route_cache.get_cached_variant_direction_name(
+                        a.get("route_variant")
+                    )
+                    if var_dir_name:
+                        cleaned_var = normalizers.arrivals.clean_destination(var_dir_name)
+                        if cleaned_var and not normalizers.arrivals.is_destination_incomplete(
+                            cleaned_var
+                        ):
+                            a["destination"] = cleaned_var
+                            a["destination_is_directional"] = True
+
             missing_routes = list(
                 {
                     rc
@@ -657,6 +672,7 @@ async def fetch_stop_arrivals_data(
                         enriched = route_names[rc]
                         if enriched:
                             a["destination"] = enriched
+                            a["destination_is_directional"] = False
 
             missing_plates = [
                 k
@@ -780,14 +796,33 @@ async def fetch_stop_arrivals_data(
         kapino = a.get("kapino")
         plate = a.get("plate") or (get_plate_by_kapino(kapino) if kapino else None)
         dest = a.get("destination")
+        dest_is_dir = a.get("destination_is_directional")
         rc = a.get("route_code")
-        if rc and (not dest or normalizers.arrivals.is_destination_incomplete(dest)):
-            warm_dest = _lookup_warm_route_name(str(rc))
-            if warm_dest:
-                dest = warm_dest
+        if not dest or normalizers.arrivals.is_destination_incomplete(dest):
+            var_dir_name = route_cache.get_cached_variant_direction_name(a.get("route_variant"))
+            if var_dir_name:
+                cleaned_var = normalizers.arrivals.clean_destination(var_dir_name)
+                if cleaned_var and not normalizers.arrivals.is_destination_incomplete(cleaned_var):
+                    dest = cleaned_var
+                    dest_is_dir = True
+            if rc and (not dest or normalizers.arrivals.is_destination_incomplete(dest)):
+                warm_dest = _lookup_warm_route_name(str(rc))
+                if warm_dest:
+                    dest = warm_dest
+                    dest_is_dir = False
         if dest and normalizers.arrivals.is_destination_incomplete(dest):
             dest = re.sub(r"^[\s-]+|[\s-]+$", "", str(dest)).strip()
-        result.append(Arrival.model_validate({**a, "plate": plate, "destination": dest or ""}))
+            dest_is_dir = False
+        result.append(
+            Arrival.model_validate(
+                {
+                    **a,
+                    "plate": plate,
+                    "destination": dest or "",
+                    "destination_is_directional": dest_is_dir,
+                }
+            )
+        )
     return result
 
 

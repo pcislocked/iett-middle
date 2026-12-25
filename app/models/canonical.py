@@ -58,6 +58,10 @@ class CanonicalArrival(TypedDict, total=False):
     route_variant: str | None  # "15TY_D_D2886" or "15KB_G_D0"
     prediction_type: Literal["live", "scheduled"] | None  # ybs tahmintipi: 1="live", 0="scheduled"
     stop_order: int | None  # 1-based stop sequence in route variant
+    data_source: Literal["ntcapi_ybs", "iett_html"] | None  # upstream arrival feed source
+    destination_is_directional: (
+        bool | None
+    )  # True when destination string is variant-directional (Origin - Dest)
     amenities: Amenities  # all None when source doesn't provide
     _source: str  # e.g. "ntcapi_ybs" | "iett_html"
 
