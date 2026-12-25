@@ -22,11 +22,12 @@ from app import deps
 from app.config import settings
 from app.routers import mcp as mcp_router
 from app.routers import stops as stops_router
-from app.services import external_policy, ntcapi_client, vehicle_cache
+from app.services import external_policy, ntcapi_client, refresh_guard, route_cache, vehicle_cache
 from app.services.cache import _inflight, _store
 from app.services.soap_router import soap_router
 
 settings.vehicle_cache_path = ":memory:"
+settings.route_cache_path = ":memory:"
 settings.require_pwa_client_header = False
 settings.health_restrict_ips = False
 settings.enable_docs = True
@@ -49,6 +50,8 @@ def clear_cache():
     soap_router._throttled_until = 0.0
     soap_router._endpoints.clear()
     stops_router._reset_arrivals_force_cooldown()
+    refresh_guard.reset_force_refresh_state()
+    route_cache.clear_cache()
     vehicle_cache.clear_cache()
     deps.clear_fleet_store()
     deps.clear_stop_store()

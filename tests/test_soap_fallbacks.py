@@ -302,12 +302,13 @@ class TestRouterFallbacks:
         ):
             resp = client.get("/v1/routes/500T/info")
         assert resp.status_code == 200
-        assert resp.json() == {
-            "hat_kodu": "500T",
-            "trip_duration_min": 136,
-            "hat_tipi": None,
-            "tarife": "2 BİLETLİ",
-        }
+        body = resp.json()
+        assert body["hat_kodu"] == "500T"
+        assert body["trip_duration_min"] == 136
+        assert body["hat_tipi"] is None
+        assert body["tarife"] == "2 BİLETLİ"
+        assert body["cache_info"]["source"] == "live"
+        assert body["cache_info"]["refresh_cooldown_remaining_s"] == 0
 
     def test_stop_info_3_tier_fallback(self) -> None:
         client = TestClient(app)
@@ -361,12 +362,12 @@ class TestRouterFallbacks:
         ):
             resp2 = client.get("/v1/stops/260212/info")
         assert resp2.status_code == 200
-        assert resp2.json() == {
-            "dcode": "260212",
-            "ilce": "Beykoz",
-            "fiziki_durum": "ACIK",
-            "akilli_durak": True,
-        }
+        body2 = resp2.json()
+        assert body2["dcode"] == "260212"
+        assert body2["ilce"] == "Beykoz"
+        assert body2["fiziki_durum"] == "ACIK"
+        assert body2["akilli_durak"] is True
+        assert body2["cache_info"]["source"] == "disk"
 
         # All 3 tiers empty -> 502
         _store.clear()
@@ -461,12 +462,12 @@ class TestRouterFallbacks:
         ):
             resp = client.get("/v1/routes/500T/info")
         assert resp.status_code == 200
-        assert resp.json() == {
-            "hat_kodu": "500T",
-            "trip_duration_min": 136,
-            "hat_tipi": "2.BOĞAZGEÇ",
-            "tarife": "2 BİLETLİ",
-        }
+        body = resp.json()
+        assert body["hat_kodu"] == "500T"
+        assert body["trip_duration_min"] == 136
+        assert body["hat_tipi"] == "2.BOĞAZGEÇ"
+        assert body["tarife"] == "2 BİLETLİ"
+        assert body["cache_info"]["source"] == "live"
 
     def test_stop_info_partial_tier3_skips_24h_cache(self) -> None:
         from app.services.cache import _store
@@ -486,12 +487,12 @@ class TestRouterFallbacks:
         ):
             resp = client.get("/v1/stops/260213/info")
         assert resp.status_code == 200
-        assert resp.json() == {
-            "dcode": "260213",
-            "ilce": "Beykoz",
-            "fiziki_durum": None,
-            "akilli_durak": None,
-        }
+        body = resp.json()
+        assert body["dcode"] == "260213"
+        assert body["ilce"] == "Beykoz"
+        assert body["fiziki_durum"] is None
+        assert body["akilli_durak"] is None
+        assert body["cache_info"]["source"] == "disk"
         assert "stop:info:260213" not in _store
 
     def test_parse_route_info_soap_json_mismatched_route_and_invalid_duration(self) -> None:

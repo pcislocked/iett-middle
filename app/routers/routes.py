@@ -9,20 +9,29 @@ import time
 from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 from app.config import settings
-from app.deps import get_session, limiter, record_stops_batch
+from app.deps import get_session, get_trusted_client_ip, limiter, record_stops_batch
 from app.models.bus import BusPosition
 from app.models.route import (
     Announcement,
+    CacheInfo,
+    CacheRefreshResponse,
     RouteInfo,
     RouteMetadata,
     RouteSearchResult,
     ScheduledDeparture,
 )
 from app.models.stop import RouteStop
-from app.services import normalizers, ntcapi_client
-from app.services.cache import SkipCache, cache_get_or_fetch, cache_set
+from app.services import normalizers, ntcapi_client, refresh_guard, route_cache
+from app.services.cache import (
+    SkipCache,
+    cache_delete,
+    cache_get_or_fetch,
+    cache_peek_created_at,
+    cache_set,
+)
 from app.services.iett_client import IettApiError, IettClient
 from app.services.mobiett_client import MobiettClient
 from app.services.ntcapi_client import ExternalNtcApiBudgetError, NtcApiError
@@ -78,10 +87,48 @@ async def _get_route_catalog(client: IettClient) -> list[dict[str, str]]:
         return []
 
     async def _fetch_catalog() -> list[dict[str, str]]:
-        items = await get_all()
+        try:
+            disk_fresh = await asyncio.to_thread(
+                route_cache.get_catalog,
+                max_age_seconds=float(settings.route_cache_ttl_seconds),
+            )
+            if disk_fresh:
+                return disk_fresh
+        except Exception as exc:
+            logger.debug("route_cache catalog read failed: %s", exc)
+
+        try:
+            items = await get_all()
+        except ExternalNtcApiBudgetError:
+            raise
+        except Exception:
+            try:
+                disk_stale = await asyncio.to_thread(route_cache.get_catalog, max_age_seconds=None)
+                if disk_stale:
+                    raise SkipCache(disk_stale)
+            except SkipCache:
+                raise
+            except Exception as disk_exc:
+                logger.debug("route_cache stale catalog fallback failed: %s", disk_exc)
+            raise
+
         if not isinstance(items, list) or not items:
+            try:
+                disk_stale = await asyncio.to_thread(route_cache.get_catalog, max_age_seconds=None)
+                if disk_stale:
+                    raise SkipCache(disk_stale)
+            except SkipCache:
+                raise
+            except Exception as disk_exc:
+                logger.debug("route_cache stale catalog fallback failed: %s", disk_exc)
             raise SkipCache([])
-        return [r.model_dump() for r in items]
+
+        dumped = [r.model_dump() for r in items]
+        try:
+            await asyncio.to_thread(route_cache.upsert_catalog, dumped)
+        except Exception as exc:
+            logger.debug("route_cache catalog persist failed: %s", exc)
+        return dumped
 
     try:
         catalog = await cache_get_or_fetch(
@@ -96,6 +143,8 @@ async def _get_route_catalog(client: IettClient) -> list[dict[str, str]]:
             return catalog
         _catalog_fail_until = time.monotonic() + _CATALOG_FAIL_COOLDOWN_S
         return []
+    except ExternalNtcApiBudgetError:
+        raise
     except Exception as exc:
         _catalog_fail_until = time.monotonic() + _CATALOG_FAIL_COOLDOWN_S
         logger.warning("Failed to fetch route catalog for normalized search: %s", exc)
@@ -218,18 +267,35 @@ async def search_routes(
     return await search_routes_data(q)
 
 
-async def get_route_metadata(hat_kodu: str) -> list[dict]:
+async def get_route_metadata(
+    hat_kodu: str,
+    *,
+    bypass_disk: bool = False,
+    allow_disk_fallback: bool = True,
+) -> list[dict]:
     """Get metadata for a specific route.
 
     Returns the variants and directions (Gidiş/Dönüş) for the route, including their endpoints.
 
-    - Primary source: NTCAPI `mainGetLine`.
-    - Fallback: IETT SOAP `GetAllRoute`.
+    - Primary source: Persistent ``routes.db`` fresh cache (30d) / NTCAPI ``mainGetLine_basic``.
+    - Fallback: IETT SOAP ``GetAllRoute`` -> stale ``routes.db`` fallback.
     """
     hat_kodu = _normalize_hat_kodu(hat_kodu)
     key = f"routes:meta:{hat_kodu}"
 
     async def _fetch():
+        if not bypass_disk:
+            try:
+                disk_fresh = await asyncio.to_thread(
+                    route_cache.get_route_variants,
+                    hat_kodu,
+                    max_age_seconds=float(settings.route_cache_ttl_seconds),
+                )
+                if disk_fresh:
+                    return disk_fresh
+            except Exception as exc:
+                logger.debug("route_cache metadata read failed for %s: %s", hat_kodu, exc)
+
         session = get_session()
         data: list[dict] = []
         try:
@@ -249,9 +315,37 @@ async def get_route_metadata(hat_kodu: str) -> list[dict]:
             try:
                 meta = await asyncio.wait_for(client.get_route_metadata(hat_kodu), timeout=3.0)
             except (IettApiError, asyncio.TimeoutError) as exc:
+                if allow_disk_fallback:
+                    try:
+                        disk_stale = await asyncio.to_thread(
+                            route_cache.get_route_variants,
+                            hat_kodu,
+                            max_age_seconds=None,
+                        )
+                        if disk_stale:
+                            logger.warning(
+                                "get_route_metadata upstream failed for %s (%s); serving stale routes.db",
+                                hat_kodu,
+                                exc,
+                            )
+                            raise SkipCache(disk_stale) from exc
+                    except SkipCache:
+                        raise
+                    except Exception as disk_exc:
+                        logger.debug(
+                            "route_cache stale metadata fallback failed for %s: %s",
+                            hat_kodu,
+                            disk_exc,
+                        )
                 logger.warning("get_route_metadata failed for %s: %s", hat_kodu, exc)
                 raise HTTPException(502, detail="Hat üst veri servisine ulaşılamadı.") from exc
             data = [m.model_dump() for m in meta]
+
+        if data:
+            try:
+                await asyncio.to_thread(route_cache.upsert_route_variants, hat_kodu, data)
+            except Exception as exc:
+                logger.debug("route_cache metadata persist failed for %s: %s", hat_kodu, exc)
         return data
 
     return await cache_get_or_fetch(
@@ -293,27 +387,28 @@ async def fetch_route_buses_data(hat_kodu: str) -> list[Any]:
 
         # ── primary: ntcapi ybs point-passing ──────────────────────────────────
         try:
-            hat_id = None
-            meta_budget = _rem(3.0)
-            if meta_budget > 0.2:
-                try:
-                    raw_meta = await asyncio.wait_for(
-                        get_route_metadata(hat_kodu), timeout=meta_budget
-                    )
-                    hat_id = next(
-                        (m.get("hat_id") for m in (raw_meta or []) if m.get("hat_id")),
-                        None,
-                    )
-                except ExternalNtcApiBudgetError:
-                    raise
-                except HTTPException as exc:
-                    logger.warning(
-                        "Upstream metadata API failed (HTTP %s): %s",
-                        exc.status_code,
-                        exc.detail,
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to get route metadata for hat_id: %s", exc)
+            hat_id = route_cache.get_cached_hat_id(hat_kodu)
+            if hat_id is None:
+                meta_budget = _rem(3.0)
+                if meta_budget > 0.2:
+                    try:
+                        raw_meta = await asyncio.wait_for(
+                            get_route_metadata(hat_kodu), timeout=meta_budget
+                        )
+                        hat_id = next(
+                            (m.get("hat_id") for m in (raw_meta or []) if m.get("hat_id")),
+                            None,
+                        )
+                    except ExternalNtcApiBudgetError:
+                        raise
+                    except HTTPException as exc:
+                        logger.warning(
+                            "Upstream metadata API failed (HTTP %s): %s",
+                            exc.status_code,
+                            exc.detail,
+                        )
+                    except Exception as exc:
+                        logger.warning("Failed to get route metadata for hat_id: %s", exc)
             ybs_budget = _rem(4.5)
             if hat_id is not None and ybs_budget > 0.2:
                 buses = await asyncio.wait_for(
@@ -324,10 +419,27 @@ async def fetch_route_buses_data(hat_kodu: str) -> list[Any]:
                     from app.deps import get_plate_by_kapino, update_fleet
 
                     for i, b in enumerate(buses):
+                        updates: dict[str, Any] = {}
                         if not b.plate and b.kapino:
                             pl = get_plate_by_kapino(b.kapino)
                             if pl:
-                                buses[i] = b.model_copy(update={"plate": pl})
+                                updates["plate"] = pl
+                        if b.stop_sequence is not None and (
+                            b.last_stop_code is None or b.last_stop_name is None
+                        ):
+                            resolved_stop = route_cache.resolve_variant_stop(
+                                b.route_variant,
+                                b.stop_sequence,
+                                hat_kodu=hat_kodu,
+                                direction=b.direction_letter,
+                            )
+                            if resolved_stop is not None:
+                                if b.last_stop_code is None:
+                                    updates["last_stop_code"] = resolved_stop[0]
+                                if b.last_stop_name is None:
+                                    updates["last_stop_name"] = resolved_stop[1]
+                        if updates:
+                            buses[i] = b.model_copy(update=updates)
                     update_fleet(buses, is_full_snapshot=False)
                     return buses
         except ExternalNtcApiBudgetError:
@@ -417,18 +529,35 @@ async def get_route_buses(
     return await fetch_route_buses_data(hat_kodu)
 
 
-async def get_route_stops(hat_kodu: str) -> list[dict[str, Any]]:
+async def get_route_stops(
+    hat_kodu: str,
+    *,
+    bypass_disk: bool = False,
+    allow_disk_fallback: bool = True,
+) -> list[dict[str, Any]]:
     """Get the ordered sequence of stops for a route.
 
     Returns the complete list of stops for both directions (Gidiş/Dönüş) in their correct order.
 
-    - Primary source: NTCAPI `mainGetRoute`.
-    - Fallback: IETT SOAP `GetHatDuraklari`.
+    - Primary source: Persistent ``routes.db`` fresh cache (30d) / NTCAPI ``mainGetRoute``.
+    - Fallback: IETT SOAP ``DurakDetay_GYY`` -> HTML ``GetStationForRoute`` -> stale ``routes.db``.
     """
     hat_kodu = _normalize_hat_kodu(hat_kodu)
     key = f"routes:stops:{hat_kodu}"
 
     async def _fetch():
+        if not bypass_disk:
+            try:
+                disk_fresh = await asyncio.to_thread(
+                    route_cache.get_route_stops,
+                    hat_kodu,
+                    max_age_seconds=float(settings.route_cache_ttl_seconds),
+                )
+                if disk_fresh:
+                    return disk_fresh
+            except Exception as exc:
+                logger.debug("route_cache stops read failed for %s: %s", hat_kodu, exc)
+
         session = get_session()
         stops: list[RouteStop] = []
         try:
@@ -485,6 +614,28 @@ async def get_route_stops(hat_kodu: str) -> list[dict[str, Any]]:
                         fallback_stops = html_stops
                 except (IettApiError, asyncio.TimeoutError) as exc:
                     if not stops:
+                        if allow_disk_fallback:
+                            try:
+                                disk_stale = await asyncio.to_thread(
+                                    route_cache.get_route_stops,
+                                    hat_kodu,
+                                    max_age_seconds=None,
+                                )
+                                if disk_stale:
+                                    logger.warning(
+                                        "get_route_stops upstream failed for %s (%s); serving stale routes.db",
+                                        hat_kodu,
+                                        exc,
+                                    )
+                                    raise SkipCache(disk_stale) from exc
+                            except SkipCache:
+                                raise
+                            except Exception as disk_exc:
+                                logger.debug(
+                                    "route_cache stale stops fallback failed for %s: %s",
+                                    hat_kodu,
+                                    disk_exc,
+                                )
                         logger.warning("get_route_stops failed for %s: %s", hat_kodu, exc)
                         raise HTTPException(
                             502, detail="Hat durakları servisine ulaşılamadı."
@@ -500,6 +651,23 @@ async def get_route_stops(hat_kodu: str) -> list[dict[str, Any]]:
 
         dumped = [s.model_dump() for s in stops]
         if not dumped:
+            if allow_disk_fallback:
+                try:
+                    disk_stale = await asyncio.to_thread(
+                        route_cache.get_route_stops,
+                        hat_kodu,
+                        max_age_seconds=None,
+                    )
+                    if disk_stale:
+                        raise SkipCache(disk_stale)
+                except SkipCache:
+                    raise
+                except Exception as disk_exc:
+                    logger.debug(
+                        "route_cache stale stops fallback failed for %s: %s",
+                        hat_kodu,
+                        disk_exc,
+                    )
             raise SkipCache(dumped)
         record_stops_batch(dumped)
         if any(s.get("latitude") is None or s.get("longitude") is None for s in dumped):
@@ -507,6 +675,10 @@ async def get_route_stops(hat_kodu: str) -> list[dict[str, Any]]:
             # endpoint without poisoning the 24-hour route stops cache.
             await cache_set(key, dumped, ttl=60, stale_ttl=60)
             raise SkipCache(dumped)
+        try:
+            await asyncio.to_thread(route_cache.upsert_route_stops, hat_kodu, dumped)
+        except Exception as exc:
+            logger.debug("route_cache stops persist failed for %s: %s", hat_kodu, exc)
         return dumped
 
     return await cache_get_or_fetch(
@@ -902,6 +1074,67 @@ async def get_route_announcements(
     return await fetch_route_announcements_data(hat_kodu, response=response)
 
 
+async def _fetch_route_info_upstream(hat_kodu: str) -> dict[str, Any]:
+    """Fetch route info directly from RouteDetail HTML with GetHat_json SOAP fallback."""
+    client = IettClient(get_session())
+    info: dict[str, Any] | None = None
+    scrape_exc: IettApiError | None = None
+    try:
+        info = await client.scrape_route_info(hat_kodu)
+    except IettApiError as exc:
+        scrape_exc = exc
+        logger.warning(
+            "scrape_route_info failed for %s, trying GetHat_json fallback: %s", hat_kodu, exc
+        )
+
+    needs_fallback = not info or (
+        info.get("tarife") is None and info.get("trip_duration_min") is None
+    )
+    if needs_fallback:
+        try:
+            soap_info = await call_optional_async(
+                client, "get_route_info_soap", hat_kodu, timeout=5.0
+            )
+            if isinstance(soap_info, dict) and (
+                soap_info.get("tarife") is not None
+                or soap_info.get("trip_duration_min") is not None
+            ):
+                if info:
+                    return {
+                        **soap_info,
+                        **{k: v for k, v in info.items() if v is not None and v != []},
+                    }
+                return soap_info
+        except (IettApiError, asyncio.TimeoutError) as soap_exc:
+            logger.warning("get_route_info_soap fallback failed for %s: %s", hat_kodu, soap_exc)
+
+    if info is not None:
+        return info
+    raise HTTPException(502, detail="Hat bilgi servisine ulaşılamadı.") from scrape_exc
+
+
+def _build_cache_info(
+    *,
+    ts: float | None,
+    source: str,
+    entity_key: str,
+) -> CacheInfo:
+    now = time.time()
+    cached_at = (
+        datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
+        if ts is not None
+        else None
+    )
+    age_seconds = max(0, int(now - ts)) if ts is not None else None
+    cooldown_rem = refresh_guard.get_entity_cooldown_remaining(entity_key)
+    return CacheInfo(
+        cached_at=cached_at,
+        age_seconds=age_seconds,
+        source=cast(Any, source),
+        refresh_cooldown_remaining_s=cooldown_rem,
+    )
+
+
 @router.get("/{hat_kodu}/info", response_model=RouteInfo)
 @limiter.limit("60/minute")
 async def get_route_info(
@@ -911,47 +1144,118 @@ async def get_route_info(
     """Scrape route metadata from iett.istanbul/RouteDetail."""
     hat_kodu = _normalize_hat_kodu(hat_kodu)
     key = f"route:info:{hat_kodu}"
+    fetch_state: dict[str, Any] = {"ran": False, "ts": None}
 
     async def _fetch():
-        client = IettClient(get_session())
-        info: dict[str, Any] | None = None
-        scrape_exc: IettApiError | None = None
-        try:
-            info = await client.scrape_route_info(hat_kodu)
-        except IettApiError as exc:
-            scrape_exc = exc
-            logger.warning(
-                "scrape_route_info failed for %s, trying GetHat_json fallback: %s", hat_kodu, exc
-            )
+        fetch_state["ran"] = True
+        data = await _fetch_route_info_upstream(hat_kodu)
+        fetch_state["ts"] = time.time()
+        return data
 
-        needs_fallback = not info or (
-            info.get("tarife") is None and info.get("trip_duration_min") is None
-        )
-        if needs_fallback:
-            try:
-                soap_info = await call_optional_async(
-                    client, "get_route_info_soap", hat_kodu, timeout=5.0
-                )
-                if isinstance(soap_info, dict) and (
-                    soap_info.get("tarife") is not None
-                    or soap_info.get("trip_duration_min") is not None
-                ):
-                    if info:
-                        return {
-                            **soap_info,
-                            **{k: v for k, v in info.items() if v is not None and v != []},
-                        }
-                    return soap_info
-            except (IettApiError, asyncio.TimeoutError) as soap_exc:
-                logger.warning("get_route_info_soap fallback failed for %s: %s", hat_kodu, soap_exc)
-
-        if info is not None:
-            return info
-        raise HTTPException(502, detail="Hat bilgi servisine ulaşılamadı.") from scrape_exc
-
-    return await cache_get_or_fetch(
+    info = await cache_get_or_fetch(
         key,
         86400,  # 24 hours
         _fetch,
         stale_ttl=86400 * 2,
     )
+    if fetch_state["ran"]:
+        source = "live"
+        ts = fetch_state["ts"]
+    else:
+        source = "memory"
+        ts = cache_peek_created_at(key)
+        if ts is None:
+            try:
+                ts = await asyncio.to_thread(route_cache.get_route_updated_at, hat_kodu)
+                if ts is not None:
+                    source = "disk"
+            except Exception:
+                ts = None
+
+    cache_info = _build_cache_info(ts=ts, source=source, entity_key=f"route:{hat_kodu}")
+    return {**info, "cache_info": cache_info}
+
+
+@router.post("/{hat_kodu}/cache/refresh", response_model=CacheRefreshResponse)
+@limiter.limit("1/minute")
+async def refresh_route_cache(
+    request: Request,
+    hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
+):
+    """PWA-only strict force-refresh for a route's cached metadata, stops, and info."""
+    hat_kodu = _normalize_hat_kodu(hat_kodu)
+    if ntcapi_client.get_governor_status().get("cooldown_active"):
+        raise HTTPException(
+            status_code=503,
+            detail="Upstream servis geçici soğuma modunda; lütfen daha sonra tekrar deneyin.",
+        )
+
+    entity_key = f"route:{hat_kodu}"
+    client_ip = get_trusted_client_ip(request)
+    async with refresh_guard.get_entity_lock(entity_key):
+        allowed, retry_after, detail_msg = refresh_guard.check_force_refresh_allowed(
+            entity_key, client_ip
+        )
+        if not allowed:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": detail_msg, "retry_after_seconds": retry_after},
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        if ntcapi_client.get_governor_status().get("cooldown_active"):
+            raise HTTPException(
+                status_code=503,
+                detail="Upstream servis geçici soğuma modunda; lütfen daha sonra tekrar deneyin.",
+            )
+
+        for ram_key in (
+            f"routes:meta:{hat_kodu}",
+            f"routes:stops:{hat_kodu}",
+            f"routes:schedule:{hat_kodu}",
+            f"route:info:{hat_kodu}",
+            f"routes:name:{hat_kodu}",
+        ):
+            await cache_delete(ram_key)
+
+        refreshed_any = False
+        last_exc: Exception | None = None
+
+        try:
+            meta = await get_route_metadata(hat_kodu, bypass_disk=True, allow_disk_fallback=False)
+            if meta:
+                refreshed_any = True
+        except ExternalNtcApiBudgetError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Route force-refresh metadata failed for %s: %s", hat_kodu, exc)
+
+        try:
+            stops = await get_route_stops(hat_kodu, bypass_disk=True, allow_disk_fallback=False)
+            if stops:
+                refreshed_any = True
+        except ExternalNtcApiBudgetError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Route force-refresh stops failed for %s: %s", hat_kodu, exc)
+
+        try:
+            info = await _fetch_route_info_upstream(hat_kodu)
+            await cache_set(f"route:info:{hat_kodu}", info, 86400, stale_ttl=86400 * 2)
+            refreshed_any = True
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Route force-refresh info failed for %s: %s", hat_kodu, exc)
+
+        if not refreshed_any:
+            raise HTTPException(
+                status_code=502,
+                detail="Hat önbelleği upstream servislerden yenilenemedi.",
+            ) from last_exc
+
+        refresh_guard.record_force_refresh_success(entity_key, client_ip)
+        now = time.time()
+        cache_info = _build_cache_info(ts=now, source="live", entity_key=entity_key)
+        return CacheRefreshResponse(status="refreshed", cache_info=cache_info)

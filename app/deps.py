@@ -71,6 +71,9 @@ def get_real_ip(request: Request) -> str:
     return peer_host or "unknown"
 
 
+get_trusted_client_ip = get_real_ip
+
+
 def get_client_country(request: Request) -> str:
     if _is_trusted_proxy_peer(request.client.host if request.client else None):
         country = request.headers.get("CF-IPCountry", "").strip()

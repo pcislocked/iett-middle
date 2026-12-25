@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import itertools
 import logging
 import math as _math
 import re
 import time
-from typing import Any
+from typing import Any, Literal, cast
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
+from fastapi.responses import JSONResponse
 
 from app.config import settings
 from app.deps import (
@@ -18,6 +20,7 @@ from app.deps import (
     get_route_name_in_memory,
     get_session,
     get_stop_info_by_code,
+    get_trusted_client_ip,
     has_stop_search_index,
     limiter,
     record_plate_mapping,
@@ -28,9 +31,25 @@ from app.deps import (
 from app.models.bus import Arrival, BusPosition
 from app.models.canonical import CanonicalArrival
 from app.models.route import Announcement
-from app.models.stop import NearbyStop, StopDetail, StopInfo, StopSearchResult
-from app.services import normalizers, ntcapi_client, stop_cache
-from app.services.cache import SkipCache, cache_force_refresh, cache_get_or_fetch, cache_peek_fresh
+from app.models.stop import (
+    CacheInfo,
+    CacheRefreshResponse,
+    NearbyStop,
+    StopAnnouncementsEnvelope,
+    StopDetail,
+    StopInfo,
+    StopSearchResult,
+)
+from app.services import normalizers, ntcapi_client, refresh_guard, route_cache, stop_cache
+from app.services.cache import (
+    SkipCache,
+    cache_delete,
+    cache_force_refresh,
+    cache_get_or_fetch,
+    cache_peek_created_at,
+    cache_peek_fresh,
+    cache_set,
+)
 from app.services.iett_client import IettApiError, IettClient
 from app.services.ntcapi_client import ExternalNtcApiBudgetError, NtcApiError, request_surface
 from app.utils.http import call_optional_async
@@ -218,6 +237,7 @@ def _harvest_ybs_buses_to_fleet(canonical: list[CanonicalArrival]) -> int:
                 accessible=amenities.get("accessible") if isinstance(amenities, dict) else None,
                 has_usb=amenities.get("usb") if isinstance(amenities, dict) else None,
                 has_wifi=amenities.get("wifi") if isinstance(amenities, dict) else None,
+                has_bicycle_rack=amenities.get("bicycle") if isinstance(amenities, dict) else None,
                 is_air_conditioned=amenities.get("ac") if isinstance(amenities, dict) else None,
             )
         )
@@ -248,6 +268,11 @@ def _lookup_warm_route_name(rc: str) -> str | None:
     mem_route_name = get_route_name_in_memory(rc_norm)
     if mem_route_name:
         cleaned = normalizers.arrivals.clean_destination(mem_route_name)
+        if cleaned:
+            return cleaned
+    cached_disk_name = route_cache.get_cached_route_name(rc_norm)
+    if cached_disk_name:
+        cleaned = normalizers.arrivals.clean_destination(cached_disk_name)
         if cleaned:
             return cleaned
     return None
@@ -915,11 +940,11 @@ async def get_stop_detail(
     return StopDetail.model_validate(detail_data)
 
 
-async def fetch_stop_announcements_data(
+async def fetch_stop_announcements_envelope(
     dcode: str,
     response: Response | None = None,
-) -> list[Announcement]:
-    """Fetch merged route disruptions and stop-level traffic notices for *dcode*."""
+) -> StopAnnouncementsEnvelope:
+    """Fetch merged route disruptions and stop-level traffic notices with degradation envelope."""
     dcode = dcode.strip()
     key = f"stops:announcements:{dcode}"
 
@@ -1014,8 +1039,20 @@ async def fetch_stop_announcements_data(
                 )
                 seen.add(key_tuple)
 
-        if not global_ok or not stop_ok:
-            raise SkipCache({"_degraded": True, "items": combined})
+        failed_sources: list[Literal["global", "stop"]] = []
+        if not global_ok:
+            failed_sources.append("global")
+        if not stop_ok:
+            failed_sources.append("stop")
+
+        if failed_sources:
+            raise SkipCache(
+                {
+                    "_degraded": True,
+                    "failed_sources": failed_sources,
+                    "items": combined,
+                }
+            )
 
         return combined
 
@@ -1026,18 +1063,41 @@ async def fetch_stop_announcements_data(
         if response is not None:
             response.headers["X-IETT-Announcements-Degraded"] = "true"
         announcements_data = announcements_result["items"]
-    else:
-        announcements_data = announcements_result
-    return [Announcement.model_validate(a) for a in announcements_data]
+        failed_sources_out: list[Literal["global", "stop"]] = list(
+            announcements_result.get("failed_sources") or []
+        )
+        return StopAnnouncementsEnvelope(
+            items=[Announcement.model_validate(a) for a in announcements_data],
+            degraded=True,
+            failed_sources=failed_sources_out,
+        )
+    return StopAnnouncementsEnvelope(
+        items=[Announcement.model_validate(a) for a in announcements_result],
+        degraded=False,
+        failed_sources=[],
+    )
 
 
-@router.get("/{dcode}/announcements", response_model=list[Announcement])
+async def fetch_stop_announcements_data(
+    dcode: str,
+    response: Response | None = None,
+) -> list[Announcement]:
+    """Fetch merged route disruptions and stop-level traffic notices for *dcode*."""
+    env = await fetch_stop_announcements_envelope(dcode, response=response)
+    return env.items
+
+
+@router.get("/{dcode}/announcements", response_model=list[Announcement] | StopAnnouncementsEnvelope)
 @limiter.limit("600/minute")
 async def get_stop_announcements(
     request: Request,
     response: Response,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
-) -> list[Announcement]:
+    envelope: bool = Query(
+        False,
+        description="When true, wrap announcements in {items, degraded, failed_sources} JSON envelope.",
+    ),
+) -> list[Announcement] | StopAnnouncementsEnvelope:
     """Live traffic and route announcements for a specific stop.
 
     This endpoint gives you all alerts that might affect a passenger waiting at this stop.
@@ -1046,7 +1106,10 @@ async def get_stop_announcements(
       1) **Route Disruptions:** Global route disruptions for **all routes** passing through this stop.
       2) **Stop Traffic:** Stop-specific real-time traffic/congestion notices (e.g., "TRAFİK YOĞUNLUĞU").
     """
-    return await fetch_stop_announcements_data(dcode, response=response)
+    env = await fetch_stop_announcements_envelope(dcode, response=response)
+    if envelope:
+        return env
+    return env.items
 
 
 def _has_stop_info_fields(info: dict[str, Any] | None) -> bool:
@@ -1060,6 +1123,66 @@ def _has_stop_info_fields(info: dict[str, Any] | None) -> bool:
     )
 
 
+def _build_stop_cache_info(
+    *,
+    ts: float | None,
+    source: str,
+    dcode: str,
+) -> CacheInfo:
+    now = time.time()
+    cached_at = (
+        datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
+        if ts is not None
+        else None
+    )
+    age_seconds = max(0, int(now - ts)) if ts is not None else None
+    cooldown_rem = refresh_guard.get_entity_cooldown_remaining(f"stop:{dcode}")
+    return CacheInfo(
+        cached_at=cached_at,
+        age_seconds=age_seconds,
+        source=cast(Any, source),
+        refresh_cooldown_remaining_s=cooldown_rem,
+    )
+
+
+async def _fetch_stop_info_upstream(
+    dcode: str,
+) -> tuple[dict[str, Any] | None, IettApiError | None]:
+    """Fetch stop info from Tier 1 (HTML) -> Tier 2 (SOAP) without falling back to disk."""
+    client = IettClient(get_session())
+    info: dict[str, Any] | None = None
+    scrape_exc: IettApiError | None = None
+
+    # Tier 1: StationDetail HTML scrape (primary, zero extra SOAP unless needed)
+    try:
+        scraped = await client.scrape_stop_info(dcode)
+        if isinstance(scraped, dict):
+            info = scraped
+    except IettApiError as exc:
+        scrape_exc = exc
+        logger.warning(
+            "scrape_stop_info failed for %s, trying GetDurak_json fallback: %s", dcode, exc
+        )
+
+    # Tier 2: GetDurak_json SOAP fallback
+    if not _has_stop_info_fields(info):
+        try:
+            soap_info = await call_optional_async(client, "get_stop_info_soap", dcode, timeout=5.0)
+            if isinstance(soap_info, dict) and _has_stop_info_fields(soap_info):
+                info = (
+                    {
+                        **soap_info,
+                        **{k: v for k, v in info.items() if v is not None},
+                    }
+                    if info
+                    else soap_info
+                )
+        except (IettApiError, asyncio.TimeoutError) as soap_exc:
+            logger.warning("get_stop_info_soap fallback failed for %s: %s", dcode, soap_exc)
+
+    return info, scrape_exc
+
+
 @router.get("/{dcode}/info", response_model=StopInfo)
 @limiter.limit("600/minute")
 async def get_stop_info(
@@ -1067,45 +1190,19 @@ async def get_stop_info(
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
 ):
     """Fetch stop metadata with 3-tier fallback (StationDetail HTML -> GetDurak_json SOAP -> stop_cache)."""
+    dcode = dcode.strip()
     key = f"stop:info:{dcode}"
+    fetch_state: dict[str, Any] = {"ran": False, "source": "live", "ts": None}
 
     async def _fetch():
-        client = IettClient(get_session())
-        info: dict[str, Any] | None = None
-        scrape_exc: IettApiError | None = None
-
-        # Tier 1: StationDetail HTML scrape (primary, zero extra SOAP unless needed)
-        try:
-            scraped = await client.scrape_stop_info(dcode)
-            if isinstance(scraped, dict):
-                info = scraped
-        except IettApiError as exc:
-            scrape_exc = exc
-            logger.warning(
-                "scrape_stop_info failed for %s, trying GetDurak_json fallback: %s", dcode, exc
-            )
-
-        # Tier 2: GetDurak_json SOAP fallback
-        if not _has_stop_info_fields(info):
-            try:
-                soap_info = await call_optional_async(
-                    client, "get_stop_info_soap", dcode, timeout=5.0
-                )
-                if isinstance(soap_info, dict) and _has_stop_info_fields(soap_info):
-                    info = (
-                        {
-                            **soap_info,
-                            **{k: v for k, v in info.items() if v is not None},
-                        }
-                        if info
-                        else soap_info
-                    )
-            except (IettApiError, asyncio.TimeoutError) as soap_exc:
-                logger.warning("get_stop_info_soap fallback failed for %s: %s", dcode, soap_exc)
+        fetch_state["ran"] = True
+        info, scrape_exc = await _fetch_stop_info_upstream(dcode)
 
         if _has_stop_info_fields(info):
             assert info is not None
             record_stops_batch([info])
+            fetch_state["source"] = "live"
+            fetch_state["ts"] = time.time()
             return info
 
         # Tier 3: Local SQLite / memory stop_cache fallback
@@ -1114,7 +1211,7 @@ async def get_stop_info(
         if cached or mem:
             src_mem = mem or {}
             src_db = cached or {}
-            cache_info = {
+            cache_info_payload = {
                 "dcode": dcode,
                 "ilce": src_db.get("district") or src_mem.get("district"),
                 "fiziki_durum": src_db.get("fiziki_durum") or src_mem.get("fiziki_durum"),
@@ -1124,19 +1221,135 @@ async def get_stop_info(
                     else src_mem.get("akilli_durak")
                 ),
             }
-            if _has_stop_info_fields(cache_info):
+            if _has_stop_info_fields(cache_info_payload):
+                fetch_state["source"] = "disk" if cached else "memory"
+                raw_ts = src_db.get("updated_at")
+                fetch_state["ts"] = float(raw_ts) if raw_ts is not None else time.time()
                 # Avoid locking partial/degraded fallback rows into the 24 h cache.
-                if cache_info["fiziki_durum"] is None or cache_info["akilli_durak"] is None:
-                    raise SkipCache(cache_info)
-                return cache_info
+                if (
+                    cache_info_payload["fiziki_durum"] is None
+                    or cache_info_payload["akilli_durak"] is None
+                ):
+                    raise SkipCache(cache_info_payload)
+                return cache_info_payload
 
         if info is not None:
+            fetch_state["source"] = "live"
+            fetch_state["ts"] = time.time()
             return info
         raise HTTPException(502, detail="Durak bilgi servisine ulaşılamadı.") from scrape_exc
 
-    return await cache_get_or_fetch(
+    data = await cache_get_or_fetch(
         key,
         86400,  # 24 hours
         _fetch,
         stale_ttl=86400 * 2,
     )
+    if fetch_state["ran"]:
+        source = fetch_state["source"]
+        ts = fetch_state["ts"]
+    else:
+        source = "memory"
+        ts = cache_peek_created_at(key)
+        if ts is None:
+            cached_row = await asyncio.to_thread(stop_cache.get_stop, dcode)
+            if cached_row and cached_row.get("updated_at") is not None:
+                ts = float(cached_row["updated_at"])
+                source = "disk"
+
+    cache_meta = _build_stop_cache_info(ts=ts, source=source, dcode=dcode)
+    return {**data, "cache_info": cache_meta}
+
+
+@router.post("/{dcode}/cache/refresh", response_model=CacheRefreshResponse)
+@limiter.limit("1/minute")
+async def refresh_stop_cache(
+    request: Request,
+    dcode: str = Path(..., pattern=r"^\d{4,10}$"),
+):
+    """PWA-only strict force-refresh for a stop's cached info, detail, and routes."""
+    dcode = dcode.strip()
+    if ntcapi_client.get_governor_status().get("cooldown_active"):
+        raise HTTPException(
+            status_code=503,
+            detail="Upstream servis geçici soğuma modunda; lütfen daha sonra tekrar deneyin.",
+        )
+
+    entity_key = f"stop:{dcode}"
+    client_ip = get_trusted_client_ip(request)
+    async with refresh_guard.get_entity_lock(entity_key):
+        allowed, retry_after, detail_msg = refresh_guard.check_force_refresh_allowed(
+            entity_key, client_ip
+        )
+        if not allowed:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": detail_msg, "retry_after_seconds": retry_after},
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        if ntcapi_client.get_governor_status().get("cooldown_active"):
+            raise HTTPException(
+                status_code=503,
+                detail="Upstream servis geçici soğuma modunda; lütfen daha sonra tekrar deneyin.",
+            )
+
+        for ram_key in (
+            f"stop:info:{dcode}",
+            f"stops:detail:{dcode}",
+            f"stops:routes:{dcode}",
+        ):
+            await cache_delete(ram_key)
+
+        refreshed_any = False
+        last_exc: Exception | None = None
+
+        info, scrape_exc = await _fetch_stop_info_upstream(dcode)
+        if scrape_exc is not None:
+            last_exc = scrape_exc
+        if _has_stop_info_fields(info):
+            assert info is not None
+            await cache_set(f"stop:info:{dcode}", info, 86400, stale_ttl=86400 * 2)
+            record_stops_batch([info])
+            refreshed_any = True
+
+        client = IettClient(get_session())
+        try:
+            detail = await client.get_stop_detail(dcode)
+            if detail is not None:
+                detail_dict = detail.model_dump()
+                await cache_set(
+                    f"stops:detail:{dcode}",
+                    detail_dict,
+                    settings.cache_ttl_stops,
+                    stale_ttl=settings.cache_stale_ttl,
+                )
+                record_stops_batch([detail_dict])
+                await asyncio.to_thread(stop_cache.upsert_stops_batch, [detail_dict])
+                refreshed_any = True
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Stop force-refresh detail failed for %s: %s", dcode, exc)
+
+        try:
+            route_codes = await client.get_routes_at_stop(dcode)
+            if isinstance(route_codes, list):
+                await cache_set(
+                    f"stops:routes:{dcode}",
+                    sorted(route_codes),
+                    settings.cache_ttl_search,
+                    stale_ttl=settings.cache_stale_ttl,
+                )
+        except Exception as exc:
+            logger.debug("Stop force-refresh routes skipped for %s: %s", dcode, exc)
+
+        if not refreshed_any:
+            raise HTTPException(
+                status_code=502,
+                detail="Durak önbelleği upstream servislerden yenilenemedi.",
+            ) from last_exc
+
+        refresh_guard.record_force_refresh_success(entity_key, client_ip)
+        now = time.time()
+        cache_meta = _build_stop_cache_info(ts=now, source="live", dcode=dcode)
+        return CacheRefreshResponse(status="refreshed", cache_info=cache_meta)

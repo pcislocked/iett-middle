@@ -125,6 +125,14 @@ def cache_peek_fresh(key: str) -> Any | None:
     return None
 
 
+def cache_peek_created_at(key: str) -> float | None:
+    """Read-only synchronous lookup of a cached entry's creation epoch (time.time())."""
+    entry = _store.get(key)
+    if entry is None:
+        return None
+    return entry[3]
+
+
 async def cache_set(
     key: str, value: Any, ttl: int, stale_ttl: int = 0, jitter: bool = False
 ) -> None:

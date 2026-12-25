@@ -219,7 +219,7 @@ class TestGetBusLocation:
     async def test_empty_response_returns_none(self, session: aiohttp.ClientSession) -> None:
         with aioresponses() as m:
             _mock_token(m)
-            m.post(_SERVICE_URL, payload=[])
+            m.post(_SERVICE_URL, payload=[], repeat=True)
             result = await get_bus_location("X-999", session)
         assert result is None
 

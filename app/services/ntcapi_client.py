@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import datetime
 import json
 import logging
 import math
@@ -407,7 +408,9 @@ async def _ensure_token(session: aiohttp.ClientSession) -> str:
                     if resp.status in (403, 429):
                         _record_upstream_block(resp.status, resp.headers.get("Retry-After"))
                         text = await read_bounded_text(resp, max_bytes=_MAX_TOKEN_BODY_BYTES)
-                        raise NtcApiError(f"Token fetch blocked {resp.status}: {text[:200]}")
+                        raise NtcApiRateLimitError(
+                            f"Token fetch blocked {resp.status}: {text[:200]}"
+                        )
                     if resp.status != 200:
                         text = await read_bounded_text(resp, max_bytes=_MAX_TOKEN_BODY_BYTES)
                         _record_upstream_success()
@@ -497,7 +500,9 @@ async def _call_service(
                 elif resp.status in (403, 429):
                     _record_upstream_block(resp.status, resp.headers.get("Retry-After"))
                     text = await read_bounded_text(resp, max_bytes=64 * 1024)
-                    raise NtcApiError(f"Service call '{alias}' blocked {resp.status}: {text[:200]}")
+                    raise NtcApiRateLimitError(
+                        f"Service call '{alias}' blocked {resp.status}: {text[:200]}"
+                    )
                 elif resp.status != 200:
                     text = await read_bounded_text(resp, max_bytes=64 * 1024)
                     _record_upstream_success()
@@ -533,6 +538,10 @@ async def _call_service(
 
 class NtcApiError(Exception):
     """Raised when an ntcapi call fails."""
+
+
+class NtcApiRateLimitError(NtcApiError):
+    """Raised when ntcapi blocks a request with HTTP 429 or 403."""
 
 
 class ExternalNtcApiBudgetError(NtcApiError):
@@ -571,22 +580,75 @@ async def get_stop_arrivals(
     return valid
 
 
+def _toggle_kapino_hyphen(kapino: str) -> str | None:
+    """Return hyphen-toggled kapino variant ('M-4742' <-> 'M4742'), or None if unchanged."""
+    cleaned = kapino.strip()
+    if not cleaned:
+        return None
+    if "-" in cleaned:
+        alt = cleaned.replace("-", "")
+    else:
+        alt = _normalize_kapino(cleaned)
+    return alt if alt and alt != cleaned else None
+
+
+_YBS_TZ_SUFFIX_RE = re.compile(r"(?:[Zz]|[+-]\d{2}:?\d{2})$")
+
+
+def _parse_ybs_local_dt(raw: Any) -> datetime.datetime | None:
+    """Parse an IETT YBS timestamp in naive Istanbul local clock domain.
+
+    IETT writes Istanbul local time with a bogus ``+0000`` / ``Z`` suffix on both
+    ``SISTEMSAATI`` and ``H_GOREV_D_G_GECISZAMANI``. Stripping the trailing offset
+    equally from both keeps both timestamps in the same clock domain for exact
+    age subtraction.
+    """
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    stripped = _YBS_TZ_SUFFIX_RE.sub("", text).strip()
+    if not stripped:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(stripped.replace(" ", "T"))
+    except ValueError:
+        return None
+
+
 async def get_bus_location(
     kapino: str,
     session: aiohttp.ClientSession,
 ) -> dict[str, Any] | None:
     """Fetch live position + plate for a single bus by kapino.
 
+    If the initial query returns an empty list, retries once with the hyphen
+    toggled (``"M-4742"`` <-> ``"M4742"``) and normalises the returned ``kapino``.
     Returns a dict with keys: kapino, plate, lat, lon, speed, ts
     or None if the bus is not found.
     """
-    payload = {"AKYOLBILYENI.K_ARAC.KAPINUMARASI": kapino}
-    raw: list[dict] = await _call_service(session, "mainGetBusLocation_basic", payload)
+    query = kapino.strip()
+    if not query:
+        return None
+    payload = {"AKYOLBILYENI.K_ARAC.KAPINUMARASI": query}
+    raw: Any = await _call_service(session, "mainGetBusLocation_basic", payload)
+    if not isinstance(raw, list) or not raw:
+        alt = _toggle_kapino_hyphen(query)
+        if alt:
+            raw = await _call_service(
+                session,
+                "mainGetBusLocation_basic",
+                {"AKYOLBILYENI.K_ARAC.KAPINUMARASI": alt},
+            )
     if not isinstance(raw, list) or not raw:
         return None
     item = raw[0]
+    if not isinstance(item, dict):
+        return None
+    raw_kapino = item.get("K_ARAC_KAPINUMARASI")
     return {
-        "kapino": item.get("K_ARAC_KAPINUMARASI"),
+        "kapino": _normalize_kapino(raw_kapino if raw_kapino else query),
         "plate": normalize_plate(item.get("K_ARAC_PLAKA")),
         "lat": item.get("H_OTOBUSKONUM_ENLEM"),
         "lon": item.get("H_OTOBUSKONUM_BOYLAM"),
@@ -783,6 +845,12 @@ async def get_route_buses_ybs(
             stop_seq: int | None = int(seq) if seq is not None and str(seq).strip() else None
         except (ValueError, TypeError):
             stop_seq = None
+        pass_dt = _parse_ybs_local_dt(item.get("H_GOREV_D_G_GECISZAMANI"))
+        sys_dt = _parse_ybs_local_dt(item.get("SISTEMSAATI"))
+        last_stop_passed_at = pass_dt.strftime("%Y-%m-%d %H:%M:%S") if pass_dt is not None else None
+        last_stop_passed_age_s: int | None = None
+        if pass_dt is not None and sys_dt is not None:
+            last_stop_passed_age_s = max(0, int((sys_dt - pass_dt).total_seconds()))
         positions.append(
             BusPosition(
                 kapino=_normalize_kapino(item.get("K_ARAC_KAPINUMARASI")),
@@ -793,6 +861,8 @@ async def get_route_buses_ybs(
                 route_variant=guzergah or None,
                 direction_letter=direction_letter,
                 stop_sequence=stop_seq,
+                last_stop_passed_at=last_stop_passed_at,
+                last_stop_passed_age_s=last_stop_passed_age_s,
             )
         )
     return positions
