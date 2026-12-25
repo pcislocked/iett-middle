@@ -69,6 +69,19 @@ _plate_bg_sem_loop: asyncio.AbstractEventLoop | None = None
 _plate_bg_sem_limit: int = 0
 _route_name_bg_inflight: set[str] = set()
 _route_name_bg_tasks: set[asyncio.Task[None]] = set()
+_route_stops_bg_inflight: set[str] = set()
+_route_stops_bg_tasks: set[asyncio.Task[None]] = set()
+_route_stops_bg_sem: asyncio.Semaphore | None = None
+_route_stops_bg_sem_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_route_stops_bg_sem() -> asyncio.Semaphore:
+    global _route_stops_bg_sem, _route_stops_bg_sem_loop  # noqa: PLW0603
+    loop = asyncio.get_running_loop()
+    if _route_stops_bg_sem is None or _route_stops_bg_sem_loop is not loop:
+        _route_stops_bg_sem = asyncio.Semaphore(1)
+        _route_stops_bg_sem_loop = loop
+    return _route_stops_bg_sem
 
 
 def _get_plate_bg_sem() -> asyncio.Semaphore:
@@ -195,9 +208,60 @@ def _enqueue_route_name_enrichment(route_codes: list[str]) -> int:
     return scheduled
 
 
+def _enqueue_route_stops_enrichment(route_codes: list[str]) -> int:
+    """Schedule bounded background route-stop warms so depar variants classify in O(1)."""
+    if not route_codes:
+        return 0
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return 0
+    if ntcapi_client.get_governor_status().get("cooldown_active"):
+        return 0
+
+    max_per_call = 2
+    max_queue = 16
+    scheduled = 0
+    for rc in route_codes:
+        if scheduled >= max_per_call:
+            break
+        clean_rc = turkish_upper(rc.strip())
+        if not clean_rc or clean_rc in _route_stops_bg_inflight:
+            continue
+        if len(_route_stops_bg_inflight) >= max_queue or len(_route_stops_bg_tasks) >= max_queue:
+            break
+        if route_cache.has_route_stops_in_memory(clean_rc):
+            continue
+
+        _route_stops_bg_inflight.add(clean_rc)
+
+        async def _worker(code: str = clean_rc) -> None:
+            try:
+                async with _get_route_stops_bg_sem():
+                    if route_cache.has_route_stops_in_memory(code):
+                        return
+                    if ntcapi_client.get_governor_status().get("cooldown_active"):
+                        return
+                    from app.routers.routes import get_route_stops  # noqa: PLC0415
+
+                    await asyncio.wait_for(get_route_stops(code), timeout=4.0)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Background route stops enrichment skipped for %s: %s", code, exc)
+            finally:
+                _route_stops_bg_inflight.discard(code)
+
+        task = asyncio.create_task(_worker())
+        _route_stops_bg_tasks.add(task)
+        task.add_done_callback(_route_stops_bg_tasks.discard)
+        scheduled += 1
+    return scheduled
+
+
 async def cancel_plate_enrichment_tasks() -> None:
-    """Cancel and drain any pending background plate & route-name warmer tasks (lifespan / tests)."""
-    tasks = list(_plate_bg_tasks) + list(_route_name_bg_tasks)
+    """Cancel and drain any pending background plate, route-name & route-stops warmer tasks."""
+    tasks = list(_plate_bg_tasks) + list(_route_name_bg_tasks) + list(_route_stops_bg_tasks)
     for task in tasks:
         task.cancel()
     if tasks:
@@ -206,6 +270,8 @@ async def cancel_plate_enrichment_tasks() -> None:
     _plate_bg_inflight.clear()
     _route_name_bg_tasks.clear()
     _route_name_bg_inflight.clear()
+    _route_stops_bg_tasks.clear()
+    _route_stops_bg_inflight.clear()
 
 
 def _harvest_ybs_buses_to_fleet(canonical: list[CanonicalArrival]) -> int:
@@ -279,8 +345,13 @@ def _lookup_warm_route_name(rc: str) -> str | None:
 
 
 def _reset_arrivals_force_cooldown() -> None:
-    """Clear per-stop force-refresh cooldown map (for tests)."""
+    """Clear per-stop force-refresh cooldown map and bg stops inflight state (for tests)."""
     _arrivals_force_last.clear()
+    for task in list(_route_stops_bg_tasks):
+        if not task.done():
+            task.cancel()
+    _route_stops_bg_tasks.clear()
+    _route_stops_bg_inflight.clear()
 
 
 def _haversine_m(user_lat: float, user_lon: float, stop_lat: float, stop_lon: float) -> float:
@@ -792,14 +863,18 @@ async def fetch_stop_arrivals_data(
     # full StopPage reads (using warm RAM routes:name / routes:meta / fleet cache with 0 network I/O),
     # and strip any still-residual leading/trailing hyphens only at final output construction.
     result = []
+    cold_depar_routes: list[str] = []
+    seen_cold_depar: set[str] = set()
+    can_bg_warm = not bundle_fast and request_surface.get() == "pwa"
     for a in arrivals_data:
         kapino = a.get("kapino")
         plate = a.get("plate") or (get_plate_by_kapino(kapino) if kapino else None)
         dest = a.get("destination")
         dest_is_dir = a.get("destination_is_directional")
         rc = a.get("route_code")
+        route_variant = a.get("route_variant")
         if not dest or normalizers.arrivals.is_destination_incomplete(dest):
-            var_dir_name = route_cache.get_cached_variant_direction_name(a.get("route_variant"))
+            var_dir_name = route_cache.get_cached_variant_direction_name(route_variant)
             if var_dir_name:
                 cleaned_var = normalizers.arrivals.clean_destination(var_dir_name)
                 if cleaned_var and not normalizers.arrivals.is_destination_incomplete(cleaned_var):
@@ -813,6 +888,23 @@ async def fetch_stop_arrivals_data(
         if dest and normalizers.arrivals.is_destination_incomplete(dest):
             dest = re.sub(r"^[\s-]+|[\s-]+$", "", str(dest)).strip()
             dest_is_dir = False
+        is_true_depar = route_cache.classify_true_depar(
+            route_variant,
+            hat_kodu=str(rc) if rc else None,
+        )
+        if can_bg_warm and rc and route_variant:
+            v_str = str(route_variant).strip()
+            rc_str = str(rc).strip()
+            rc_norm = turkish_upper(rc_str)
+            if (
+                v_str
+                and rc_norm
+                and rc_norm not in seen_cold_depar
+                and not route_cache._is_canonical_variant(v_str.upper())
+                and not route_cache.has_route_stops_in_memory(rc_norm)
+            ):
+                seen_cold_depar.add(rc_norm)
+                cold_depar_routes.append(rc_norm)
         result.append(
             Arrival.model_validate(
                 {
@@ -820,9 +912,12 @@ async def fetch_stop_arrivals_data(
                     "plate": plate,
                     "destination": dest or "",
                     "destination_is_directional": dest_is_dir,
+                    "is_true_depar": is_true_depar,
                 }
             )
         )
+    if cold_depar_routes:
+        _enqueue_route_stops_enrichment(cold_depar_routes)
     return result
 
 

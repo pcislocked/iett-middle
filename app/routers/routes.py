@@ -454,7 +454,14 @@ async def fetch_route_buses_data(hat_kodu: str) -> list[Any]:
                     )
 
                     if any(
-                        (b.stop_sequence is not None or b.last_stop_durak_id is not None)
+                        (
+                            b.stop_sequence is not None
+                            or b.last_stop_durak_id is not None
+                            or (
+                                b.route_variant
+                                and not route_cache._is_canonical_variant(b.route_variant.upper())
+                            )
+                        )
                         for b in buses
                     ) and not route_cache.has_route_stops_in_memory(hat_kodu):
                         stops_budget = _rem(2.5)
@@ -479,6 +486,14 @@ async def fetch_route_buses_data(hat_kodu: str) -> list[Any]:
                             pl = get_plate_by_kapino(b.kapino)
                             if pl:
                                 updates["plate"] = pl
+                        if b.route_variant:
+                            is_true_depar = route_cache.classify_true_depar(
+                                b.route_variant,
+                                hat_kodu=hat_kodu,
+                                direction=b.direction_letter,
+                            )
+                            if is_true_depar is not None:
+                                updates["is_true_depar"] = is_true_depar
                         if b.stop_sequence is not None or b.last_stop_durak_id is not None:
                             ctx = route_cache.resolve_bus_stop_context(
                                 b.route_variant,

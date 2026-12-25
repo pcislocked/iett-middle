@@ -1080,3 +1080,233 @@ class TestAstraRound2ReviewEdgeCases:
             assert called_sqlite is False
         finally:
             monkeypatch.setattr(vehicle_cache, "_mem_preloaded", orig_preloaded)
+
+
+def _make_variant_stops(
+    variant_code: str,
+    direction: str,
+    stop_codes: list[str],
+) -> list[dict[str, object]]:
+    return [
+        {
+            "route_code": variant_code,
+            "direction": direction,
+            "sequence": idx,
+            "stop_code": scode,
+            "stop_name": f"STOP_{scode}",
+            "latitude": 41.05 + idx * 0.002,
+            "longitude": 29.05 + idx * 0.002,
+        }
+        for idx, scode in enumerate(stop_codes, start=1)
+    ]
+
+
+class TestTrueDeparClassification:
+    """Round-3 (Madde 24): passenger-focused true depar classification via stop-sequence mirrors."""
+
+    def test_classify_true_depar_identical_short_turn_divergent_and_cold(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(settings, "route_cache_path", str(tmp_path / "true_depar.db"))
+        route_cache.close_all_connections()
+        try:
+            kb_stops_8 = ["101", "102", "103", "104", "105", "106", "107", "108"]
+            kb_stops_5 = ["101", "102", "103", "104", "105"]  # skips last 3 stops
+            route_cache.upsert_route_stops(
+                "15KB",
+                _make_variant_stops("15KB_G_D0", "G", kb_stops_8)
+                + _make_variant_stops("15KB_G_D6642", "G", kb_stops_8)
+                + _make_variant_stops("15KB_G_D6233", "G", kb_stops_5),
+            )
+
+            ty_canon = ["201", "202", "203", "204"]
+            ty_alt = ["201", "202", "299", "204"]  # same count, different intermediate stop
+            route_cache.upsert_route_stops(
+                "15TY",
+                _make_variant_stops("15TY_D_D0", "D", ty_canon)
+                + _make_variant_stops("15TY_D_D2707", "D", ty_alt),
+            )
+
+            # Canonical -> False
+            assert route_cache.classify_true_depar("15KB_G_D0") is False
+            # Identical 8 stops to _D0 -> False (schedule-only depar)
+            assert route_cache.classify_true_depar("15KB_G_D6642") is False
+            # Skips 3 stops -> True (short-turn true depar)
+            assert route_cache.classify_true_depar("15KB_G_D6233") is True
+            # Same stop count but different intermediate stop -> True
+            assert route_cache.classify_true_depar("15TY_D_D2707") is True
+            # Cold uncached route -> None
+            assert route_cache.classify_true_depar("500T_G_D9999") is None
+            assert route_cache.classify_true_depar(None) is None
+
+            # Verify restart + preload_in_memory restores identical classification
+            route_cache.close_all_connections()
+            assert route_cache.classify_true_depar("15KB_G_D6642") is None
+            route_cache.preload_in_memory()
+            assert route_cache.classify_true_depar("15KB_G_D6642") is False
+            assert route_cache.classify_true_depar("15KB_G_D6233") is True
+            assert route_cache.classify_true_depar("15TY_D_D2707") is True
+        finally:
+            route_cache.close_all_connections()
+
+    def test_replace_route_data_rebuilds_and_evicts_stop_seq_tuples(self) -> None:
+        kb_stops_8 = ["101", "102", "103", "104", "105", "106", "107", "108"]
+        route_cache.upsert_route_stops(
+            "15KB",
+            _make_variant_stops("15KB_G_D0", "G", kb_stops_8)
+            + _make_variant_stops("15KB_G_D6642", "G", kb_stops_8)
+            + _make_variant_stops("15KB_G_D6233", "G", kb_stops_8[:5]),
+        )
+        assert route_cache.classify_true_depar("15KB_G_D6642") is False
+        assert route_cache.classify_true_depar("15KB_G_D6233") is True
+
+        # Refresh 15KB: D6642 now diverges from D0, and D6233 is removed upstream
+        route_cache.replace_route_data(
+            "15KB",
+            stops=_make_variant_stops("15KB_G_D0", "G", kb_stops_8)
+            + _make_variant_stops("15KB_G_D6642", "G", kb_stops_8[:6]),
+        )
+        assert route_cache.classify_true_depar("15KB_G_D6642") is True
+        assert route_cache.classify_true_depar("15KB_G_D6233") is None
+        assert "15KB_G_D6233" not in route_cache._variant_stop_seq_tuples
+
+    def test_arrivals_and_route_buses_populate_is_true_depar(self, client: TestClient) -> None:
+        kb_stops_8 = ["101", "102", "103", "104", "105", "106", "107", "108"]
+        route_cache.upsert_catalog([{"hat_kodu": "15KB", "name": "KAVACIK - BEYKOZ", "hat_id": 15}])
+        route_cache.upsert_route_stops(
+            "15KB",
+            _make_variant_stops("15KB_G_D0", "G", kb_stops_8)
+            + _make_variant_stops("15KB_G_D6642", "G", kb_stops_8)
+            + _make_variant_stops("15KB_G_D6233", "G", kb_stops_8[:5]),
+        )
+
+        # 1) /v1/stops/{dcode}/arrivals
+        raw_arrivals = [
+            {
+                "hatkodu": "15KB",
+                "hattip": "KAVACIK - BEYKOZ",
+                "dakika": "2",
+                "saat": "18:02",
+                "guzergah": "15KB_G_D6642",
+            },
+            {
+                "hatkodu": "15KB",
+                "hattip": "KAVACIK - ORTAÇEŞME",
+                "dakika": "5",
+                "saat": "18:05",
+                "guzergah": "15KB_G_D6233",
+            },
+            {
+                "hatkodu": "15KB",
+                "hattip": "KAVACIK - BEYKOZ",
+                "dakika": "8",
+                "saat": "18:08",
+                "guzergah": "15KB_G_D0",
+            },
+        ]
+        with (
+            patch("app.routers.stops.get_session", return_value=MagicMock()),
+            patch(
+                "app.routers.stops.ntcapi_client.get_stop_arrivals",
+                new=AsyncMock(return_value=raw_arrivals),
+            ),
+        ):
+            resp_arr = client.get("/v1/stops/220611/arrivals")
+
+        assert resp_arr.status_code == 200
+        arr_by_var = {a["route_variant"]: a for a in resp_arr.json()}
+        assert arr_by_var["15KB_G_D6642"]["is_true_depar"] is False
+        assert arr_by_var["15KB_G_D6233"]["is_true_depar"] is True
+        assert arr_by_var["15KB_G_D0"]["is_true_depar"] is False
+
+        # 2) /v1/routes/{hat_kodu}/buses
+        fake_buses = [
+            BusPosition(
+                kapino="C-1001",
+                latitude=41.052,
+                longitude=29.052,
+                last_seen="2026-12-25 18:00:00",
+                route_code="15KB",
+                route_variant="15KB_G_D6642",
+                direction_letter="G",
+                stop_sequence=2,
+            ),
+            BusPosition(
+                kapino="C-1002",
+                latitude=41.054,
+                longitude=29.054,
+                last_seen="2026-12-25 18:00:00",
+                route_code="15KB",
+                route_variant="15KB_G_D6233",
+                direction_letter="G",
+                stop_sequence=3,
+            ),
+        ]
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch(
+                "app.routers.routes.ntcapi_client.get_route_buses_ybs",
+                new=AsyncMock(return_value=fake_buses),
+            ),
+        ):
+            resp_buses = client.get("/v1/routes/15KB/buses")
+
+        assert resp_buses.status_code == 200
+        bus_by_var = {b["route_variant"]: b for b in resp_buses.json()}
+        assert bus_by_var["15KB_G_D6642"]["is_true_depar"] is False
+        assert bus_by_var["15KB_G_D6233"]["is_true_depar"] is True
+
+    @pytest.mark.asyncio
+    async def test_stops_arrivals_enqueues_bg_route_stops_warm_for_cold_depar(self) -> None:
+        raw_arrivals = [
+            {
+                "hatkodu": "15KB",
+                "hattip": "KAVACIK - BEYKOZ",
+                "dakika": "3",
+                "saat": "18:03",
+                "guzergah": "15KB_G_D6642",
+            },
+            {
+                "hatkodu": "15TY",
+                "hattip": "TOKATKÖY - ÜMRANİYE",
+                "dakika": "6",
+                "saat": "18:06",
+                "guzergah": "15TY_D_D2707",
+            },
+            {
+                "hatkodu": "15F",
+                "hattip": "BEYKOZ - KADIKÖY",
+                "dakika": "9",
+                "saat": "18:09",
+                "guzergah": "15F_G_D9999",
+            },
+        ]
+        # bundle_fast=True must NOT enqueue background stop warms
+        with (
+            patch("app.routers.stops.get_session", return_value=MagicMock()),
+            patch(
+                "app.routers.stops.ntcapi_client.get_stop_arrivals",
+                new=AsyncMock(return_value=raw_arrivals),
+            ),
+            patch("app.routers.stops._enqueue_route_stops_enrichment") as mock_enq_fast,
+        ):
+            await stops_router.fetch_stop_arrivals_data("220611", bundle_fast=True)
+        mock_enq_fast.assert_not_called()
+
+        # Full StopPage read enqueues cold non-canonical routes (capped at max 2 inside helper)
+        with (
+            patch("app.routers.stops.get_session", return_value=MagicMock()),
+            patch(
+                "app.routers.stops.ntcapi_client.get_stop_arrivals",
+                new=AsyncMock(return_value=raw_arrivals),
+            ),
+            patch("app.routers.routes.get_route_stops", new=AsyncMock(return_value=[])) as mock_rs,
+        ):
+            arrs = await stops_router.fetch_stop_arrivals_data("220611", force=True)
+            assert all(a.is_true_depar is None for a in arrs)
+            if stops_router._route_stops_bg_tasks:
+                await stops_router.asyncio.gather(*list(stops_router._route_stops_bg_tasks))
+
+        # Capped at max 2 routes per call
+        assert mock_rs.await_count == 2
+        await stops_router.cancel_plate_enrichment_tasks()

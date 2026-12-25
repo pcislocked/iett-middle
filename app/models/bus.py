@@ -27,6 +27,7 @@ class BusPosition(BaseModel):
     route_code: str | None = None
     # YBS distinguishes full loops from short turns with the same direction.
     route_variant: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    is_true_depar: bool | None = None
     route_name: str | None = None
     direction: str | None = None  # terminal name, e.g. "YENİ CAMİİ"
     direction_letter: str | None = None  # "G" or "D", derived from guzergahkodu
@@ -96,6 +97,7 @@ class Arrival(BaseModel):
     last_seen_ts: str | None = None
     # Additive ybs stop-arrivals telemetry (None when sourced from HTML fallback)
     route_variant: str | None = None
+    is_true_depar: bool | None = None
     prediction_type: Literal["live", "scheduled"] | None = None
     stop_order: int | None = None
     data_source: Literal["ntcapi_ybs", "iett_html"] | None = None

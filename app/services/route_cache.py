@@ -53,6 +53,9 @@ _durak_id_stop_map: dict[int, tuple[str, str, float | None, float | None]] = {}
 _variant_durak_seq_map: dict[tuple[str, int], int] = {}
 _route_dir_durak_seq_map: dict[tuple[str, str, int], int] = {}
 _route_dir_durak_canonical_keys: set[tuple[str, str, int]] = set()
+_variant_seq_codes: dict[str, dict[int, str]] = {}
+_variant_stop_seq_tuples: dict[str, tuple[str, ...]] = {}
+_canonical_dir_stop_seq_tuples: dict[tuple[str, str], tuple[str, ...]] = {}
 
 # Recent trickle attempts (hat_kodu -> monotonic ts) so empty/retired routes do not hot-loop
 _trickle_attempted: dict[str, float] = {}
@@ -270,6 +273,9 @@ def _clear_memory_mirrors() -> None:
         _variant_durak_seq_map.clear()
         _route_dir_durak_seq_map.clear()
         _route_dir_durak_canonical_keys.clear()
+        _variant_seq_codes.clear()
+        _variant_stop_seq_tuples.clear()
+        _canonical_dir_stop_seq_tuples.clear()
         _trickle_attempted.clear()
 
 
@@ -511,6 +517,60 @@ def resolve_bus_stop_context(
         return (curr[0], curr[1], curr[2], curr[3], resolved_seq, next_stop)
 
 
+def classify_true_depar(
+    variant_code: str | None,
+    *,
+    hat_kodu: str | None = None,
+    direction: str | None = None,
+) -> bool | None:
+    """Classify whether *variant_code* diverges from its canonical ``_D0``/``_G0`` stop list.
+
+    Returns ``False`` for canonical variants or non-canonical variants whose ordered
+    stop-code sequence matches the canonical baseline, ``True`` when the stop list
+    differs (short-turn, detour, or alternate stops), and ``None`` when cold/unknown.
+    """
+    v_norm = _norm_code(variant_code)
+    if not v_norm:
+        return None
+    if _is_canonical_variant(v_norm):
+        return False
+
+    h_norm = _norm_code(hat_kodu)
+    if not h_norm and "_" in v_norm:
+        h_norm = v_norm.split("_", 1)[0]
+
+    d_norm = _norm_dir(direction)
+    if not d_norm and "_" in v_norm:
+        for part in v_norm.split("_")[1:]:
+            if part in ("G", "D"):
+                d_norm = part
+                break
+
+    with _mem_lock:
+        var_tuple = _variant_stop_seq_tuples.get(v_norm)
+        canon_tuple = (
+            _canonical_dir_stop_seq_tuples.get((h_norm, d_norm)) if (h_norm and d_norm) else None
+        )
+        if not var_tuple or not canon_tuple:
+            return None
+        return var_tuple != canon_tuple
+
+
+def _refresh_variant_stop_seq_tuples(touched: dict[str, tuple[str, str]]) -> None:
+    """Rebuild O(1) stop-code sequence tuples for *touched* variants (caller holds ``_mem_lock``)."""
+    for v_norm, (h_norm, d_norm) in touched.items():
+        seq_map = _variant_seq_codes.get(v_norm)
+        if not seq_map:
+            _variant_stop_seq_tuples.pop(v_norm, None)
+            continue
+        ordered = tuple(
+            scode for _, scode in sorted(seq_map.items(), key=lambda pair: (pair[0], pair[1]))
+        )
+        _variant_stop_seq_tuples[v_norm] = ordered
+        if h_norm and d_norm and _is_canonical_variant(v_norm):
+            _canonical_dir_stop_seq_tuples[(h_norm, d_norm)] = ordered
+
+
 def _index_stop_in_memory(
     hat_norm: str,
     variant_norm: str,
@@ -541,6 +601,8 @@ def _index_stop_in_memory(
         _variant_stop_map[(variant_norm, seq)] = entry
         if dir_norm:
             _variant_dir_stop_map[(variant_norm, dir_norm, seq)] = entry
+        if stop_code:
+            _variant_seq_codes.setdefault(variant_norm, {})[seq] = stop_code
     if hat_norm and dir_norm:
         rd_key = (hat_norm, dir_norm, seq)
         is_canon = _is_canonical_variant(variant_norm)
@@ -596,6 +658,8 @@ def preload_in_memory() -> dict[str, int]:
     new_v_durak_seq: dict[tuple[str, int], int] = {}
     new_rd_durak_seq: dict[tuple[str, str, int], int] = {}
     new_rd_durak_canon: set[tuple[str, str, int]] = set()
+    new_v_seq_codes: dict[str, dict[int, str]] = {}
+    new_v_meta: dict[str, tuple[str, str]] = {}
 
     for row in cat_rows:
         hk = _norm_code(row["hat_kodu"])
@@ -650,6 +714,10 @@ def preload_in_memory() -> dict[str, int]:
             new_v_stops[(vc, seq)] = entry
             if dn:
                 new_vd_stops[(vc, dn, seq)] = entry
+            if scode:
+                new_v_seq_codes.setdefault(vc, {})[seq] = scode
+            if hk and dn:
+                new_v_meta[vc] = (hk, dn)
         if hk and dn:
             rd_key = (hk, dn, seq)
             is_canon = _is_canonical_variant(vc)
@@ -674,6 +742,19 @@ def preload_in_memory() -> dict[str, int]:
                     new_rd_durak_seq[rdd_key] = seq
                     if is_canon:
                         new_rd_durak_canon.add(rdd_key)
+
+    new_v_seq_tuples: dict[str, tuple[str, ...]] = {}
+    new_canon_seq_tuples: dict[tuple[str, str], tuple[str, ...]] = {}
+    for vc, seq_map in new_v_seq_codes.items():
+        if not seq_map:
+            continue
+        ordered = tuple(
+            scode for _, scode in sorted(seq_map.items(), key=lambda pair: (pair[0], pair[1]))
+        )
+        new_v_seq_tuples[vc] = ordered
+        meta = new_v_meta.get(vc)
+        if meta is not None and _is_canonical_variant(vc):
+            new_canon_seq_tuples[meta] = ordered
 
     with _mem_lock:
         _hat_id_by_route.clear()
@@ -700,6 +781,12 @@ def preload_in_memory() -> dict[str, int]:
         _route_dir_durak_seq_map.update(new_rd_durak_seq)
         _route_dir_durak_canonical_keys.clear()
         _route_dir_durak_canonical_keys.update(new_rd_durak_canon)
+        _variant_seq_codes.clear()
+        _variant_seq_codes.update(new_v_seq_codes)
+        _variant_stop_seq_tuples.clear()
+        _variant_stop_seq_tuples.update(new_v_seq_tuples)
+        _canonical_dir_stop_seq_tuples.clear()
+        _canonical_dir_stop_seq_tuples.update(new_canon_seq_tuples)
 
     return {
         "catalog": len(cat_rows),
@@ -1058,8 +1145,13 @@ def upsert_route_stops(
     _execute_with_reconnect(_op, write=True)
 
     with _mem_lock:
+        touched_variants: dict[str, tuple[str, str]] = {}
         for h_n, v_n, d_n, seq, scode, sname, lat, lon, durak_id in mem_entries:
             _index_stop_in_memory(h_n, v_n, d_n, seq, scode, sname, lat, lon, durak_id)
+            if v_n:
+                touched_variants[v_n] = (h_n, d_n)
+        if touched_variants:
+            _refresh_variant_stop_seq_tuples(touched_variants)
     return len(rows)
 
 
@@ -1268,8 +1360,18 @@ def replace_route_data(
                 _route_dir_durak_seq_map.pop(k, None)
             for k in [k for k in _route_dir_durak_canonical_keys if k[0] == hk]:
                 _route_dir_durak_canonical_keys.discard(k)
+            for v_p in purge_variants:
+                _variant_seq_codes.pop(v_p, None)
+                _variant_stop_seq_tuples.pop(v_p, None)
+            for k in [k for k in _canonical_dir_stop_seq_tuples if k[0] == hk]:
+                _canonical_dir_stop_seq_tuples.pop(k, None)
+            touched_variants: dict[str, tuple[str, str]] = {}
             for h_n, v_n, d_n, seq, scode, sname, lat, lon, durak_id in mem_entries:
                 _index_stop_in_memory(h_n, v_n, d_n, seq, scode, sname, lat, lon, durak_id)
+                if v_n:
+                    touched_variants[v_n] = (h_n, d_n)
+            if touched_variants:
+                _refresh_variant_stop_seq_tuples(touched_variants)
 
     return (len(var_rows), len(stop_rows))
 
@@ -1301,11 +1403,14 @@ def get_route_stops(hat_kodu: str, *, max_age_seconds: float | None = None) -> l
             return []
     with _mem_lock:
         if hk not in _routes_with_stops:
+            touched_variants: dict[str, tuple[str, str]] = {}
             for r in rows:
+                v_n = _norm_code(r["variant_code"])
+                d_n = _norm_dir(r["direction"])
                 _index_stop_in_memory(
                     hk,
-                    _norm_code(r["variant_code"]),
-                    _norm_dir(r["direction"]),
+                    v_n,
+                    d_n,
                     int(r["sequence"]),
                     str(r["stop_code"] or "").strip(),
                     str(r["stop_name"] or "").strip(),
@@ -1313,6 +1418,10 @@ def get_route_stops(hat_kodu: str, *, max_age_seconds: float | None = None) -> l
                     _safe_float_opt(r["longitude"]),
                     _safe_durak_id_opt(r["durak_id"]),
                 )
+                if v_n:
+                    touched_variants[v_n] = (hk, d_n)
+            if touched_variants:
+                _refresh_variant_stop_seq_tuples(touched_variants)
     return [
         {
             "route_code": str(r["variant_code"]),
