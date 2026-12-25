@@ -678,7 +678,8 @@ async def get_route_stops(
                         disk_exc,
                     )
             raise SkipCache(dumped)
-        record_stops_batch(dumped)
+        if persist_disk:
+            record_stops_batch(dumped)
         if any(s.get("latitude") is None or s.get("longitude") is None for s in dumped):
             # Cache incomplete coord-less fallback briefly (60s) to avoid hammering a down SOAP
             # endpoint without poisoning the 24-hour route stops cache.
@@ -1084,6 +1085,17 @@ async def get_route_announcements(
     return await fetch_route_announcements_data(hat_kodu, response=response)
 
 
+def _has_route_info_fields(info: dict[str, Any] | None) -> bool:
+    return bool(
+        info
+        and (
+            info.get("trip_duration_min") is not None
+            or info.get("hat_tipi") is not None
+            or info.get("tarife") is not None
+        )
+    )
+
+
 async def _fetch_route_info_upstream(hat_kodu: str) -> dict[str, Any]:
     """Fetch route info directly from RouteDetail HTML with GetHat_json SOAP fallback."""
     client = IettClient(get_session())
@@ -1263,13 +1275,17 @@ async def invalidate_and_refresh_route(hat_kodu: str) -> dict[str, Any]:
         or info_failed
         or not fresh_meta
         or not fresh_stops
-        or fresh_info is None
+        or not _has_route_info_fields(fresh_info)
     ):
+        await cache_delete(f"routes:meta:{hat_kodu}")
+        await cache_delete(f"routes:stops:{hat_kodu}")
         raise HTTPException(
             status_code=502,
             detail="Hat önbelleği upstream servislerden tam olarak yenilenemedi.",
         ) from last_exc
 
+    assert fresh_info is not None
+    record_stops_batch(fresh_stops)
     await cache_set(f"route:info:{hat_kodu}", fresh_info, 86400, stale_ttl=86400 * 2)
 
     stops_for_disk = (

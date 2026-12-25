@@ -591,6 +591,66 @@ class TestForceRefreshPartialFailureAndAuthGuardrails:
         # Cooldown was NOT burned
         assert refresh_guard.get_entity_cooldown_remaining("route:500T") == 0
 
+    def test_empty_route_info_dict_fails_502_without_mutating_stops_db(self, client) -> None:
+        from app.services import refresh_guard
+        from app.services.iett_client import IettApiError
+
+        empty_info_iett = MagicMock()
+        empty_info_iett.scrape_route_info = AsyncMock(
+            return_value={
+                "hat_kodu": "500T",
+                "trip_duration_min": None,
+                "hat_tipi": None,
+                "tarife": None,
+            }
+        )
+        empty_info_iett.get_route_info_soap = AsyncMock(side_effect=IettApiError("soap down"))
+
+        deps.limiter.reset()
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch("app.routers.routes.IettClient", return_value=empty_info_iett),
+            patch(
+                "app.routers.routes.ntcapi_client.get_route_metadata",
+                new=AsyncMock(
+                    return_value=[
+                        {
+                            "variant_code": "500T_G_D0",
+                            "direction": 0,
+                            "direction_name": "TUZLA - LEVENT",
+                            "full_name": "0 TUZLA - LEVENT",
+                            "depar_no": 0,
+                            "hat_id": 500,
+                        }
+                    ]
+                ),
+            ),
+            patch(
+                "app.routers.routes.ntcapi_client.get_route_stops",
+                new=AsyncMock(
+                    return_value=[
+                        {
+                            "route_code": "500T_G_D0",
+                            "stop_code": "777888",
+                            "stop_name": "UNCOMMITTED STOP",
+                            "sequence": 1,
+                            "lat": 41.084,
+                            "lon": 29.007,
+                            "district": "Şişli",
+                            "direction_letter": "G",
+                        }
+                    ]
+                ),
+            ),
+        ):
+            resp = client.post("/v1/routes/500T/cache/refresh")
+
+        assert resp.status_code == 502
+        # Neither stops.db nor routes.db nor cooldown was mutated by the rejected partial refresh
+        assert stop_cache.get_stop("777888") is None
+        assert route_cache.get_route_variants("500T") == []
+        assert refresh_guard.get_entity_cooldown_remaining("route:500T") == 0
+
     def test_replace_route_data_empty_section_preserves_existing_disk_fallback(self) -> None:
         route_cache.upsert_route_variants(
             "14M",
