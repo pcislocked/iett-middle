@@ -213,7 +213,7 @@ class Settings(BaseSettings):
     route_cache_trickle_max_seconds: int = 420
     route_cache_trickle_block_sleep_seconds: int = 21600
 
-    app_version: str = "0.5.2.3"
+    app_version: str = "0.5.3"
     proxy_notice_url: str = "https://github.com/pcislocked/iett-middle/blob/master/PROXY_NOTICE.md"
     usage_policy_url: str = (
         "https://github.com/pcislocked/iett-middle/blob/master/PUBLIC_USAGE_POLICY.md"
