@@ -901,3 +901,182 @@ class TestParseYbsLocalDtFormats:
         assert _parse_ybs_local_dt(None) is None
         assert _parse_ybs_local_dt("") is None
         assert _parse_ybs_local_dt("not-a-timestamp") is None
+
+
+class TestAstraRound2ReviewEdgeCases:
+    """Astra 6.3 review edge-case regressions: DURAK_ID eviction, root stream JSON, cold vehicle lookup."""
+
+    def test_replace_route_evicts_unreferenced_durak_id_from_global_mirror(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(settings, "route_cache_path", str(tmp_path / "evict_durak.db"))
+        route_cache.close_all_connections()
+        try:
+            route_cache.upsert_route_stops(
+                "121A",
+                [
+                    {
+                        "route_code": "121A_G_D0",
+                        "direction": "G",
+                        "sequence": 1,
+                        "stop_code": "113333",
+                        "stop_name": "FABRİKALAR",
+                        "durak_id": 680933,
+                        "latitude": 41.0845,
+                        "longitude": 29.0245,
+                    },
+                    {
+                        "route_code": "121A_G_D0",
+                        "direction": "G",
+                        "sequence": 2,
+                        "stop_code": "220642",
+                        "stop_name": "KAVACIK KÖPRÜSÜ",
+                        "durak_id": 293140,
+                        "latitude": 41.0910,
+                        "longitude": 29.0890,
+                    },
+                ],
+            )
+            assert (
+                route_cache.resolve_bus_stop_context(
+                    "121A_G_D999", None, durak_id=680933, hat_kodu="121A", direction="G"
+                )
+                is not None
+            )
+
+            # Replace 121A WITHOUT durak_id=680933
+            route_cache.replace_route_data(
+                "121A",
+                stops=[
+                    {
+                        "route_code": "121A_G_D0",
+                        "direction": "G",
+                        "sequence": 1,
+                        "stop_code": "220642",
+                        "stop_name": "KAVACIK KÖPRÜSÜ",
+                        "durak_id": 293140,
+                        "latitude": 41.0910,
+                        "longitude": 29.0890,
+                    }
+                ],
+            )
+            assert 680933 not in route_cache._durak_id_stop_map
+            assert (
+                route_cache.resolve_bus_stop_context(
+                    "121A_G_D999", None, durak_id=680933, hat_kodu="121A", direction="G"
+                )
+                is None
+            )
+        finally:
+            route_cache.close_all_connections()
+
+    def test_replace_route_preserves_durak_id_still_referenced_by_another_route(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.setattr(settings, "route_cache_path", str(tmp_path / "shared_durak.db"))
+        route_cache.close_all_connections()
+        try:
+            shared_stop = {
+                "direction": "G",
+                "sequence": 1,
+                "stop_code": "113333",
+                "stop_name": "FABRİKALAR",
+                "durak_id": 680933,
+                "latitude": 41.0845,
+                "longitude": 29.0245,
+            }
+            route_cache.upsert_route_stops("121A", [{**shared_stop, "route_code": "121A_G_D0"}])
+            route_cache.upsert_route_stops("622", [{**shared_stop, "route_code": "622_G_D0"}])
+
+            # Replace 121A without 680933; 622 still references 680933
+            route_cache.replace_route_data(
+                "121A",
+                stops=[
+                    {
+                        "route_code": "121A_G_D0",
+                        "direction": "G",
+                        "sequence": 1,
+                        "stop_code": "220642",
+                        "stop_name": "KAVACIK KÖPRÜSÜ",
+                        "durak_id": 293140,
+                        "latitude": 41.0910,
+                        "longitude": 29.0890,
+                    }
+                ],
+            )
+            assert 680933 in route_cache._durak_id_stop_map
+            ctx = route_cache.resolve_bus_stop_context(
+                "622_G_D0", 7, durak_id=680933, hat_kodu="622", direction="G"
+            )
+            assert ctx is not None
+            assert ctx[0] == "113333"
+            assert ctx[1] == "FABRİKALAR"
+        finally:
+            route_cache.close_all_connections()
+
+    def test_preexisting_root_stream_handler_emits_pure_json_watchdog_incident(self) -> None:
+        import io
+        import json
+        import logging
+        import sys
+
+        from app.main import _configure_app_stdout_logging
+        from app.services.watchdog import WatchdogMonitor
+
+        app_logger = logging.getLogger("app")
+        root_logger = logging.getLogger()
+        orig_app_handlers = list(app_logger.handlers)
+        orig_root_handlers = list(root_logger.handlers)
+        orig_app_level = app_logger.level
+        try:
+            app_logger.handlers.clear()
+            root_stream = logging.StreamHandler(sys.stdout)
+            root_stream.setFormatter(logging.Formatter("INFO_PREFIX:%(name)s:%(message)s"))
+            root_logger.handlers = [root_stream]
+
+            _configure_app_stdout_logging()
+
+            buf = io.StringIO()
+            root_stream.setStream(buf)
+            WatchdogMonitor._emit_incident_log(
+                state="opened",
+                inc_key="fleet_stale",
+                severity="critical",
+                detail="Fleet snapshot stale",
+                health_snapshot={"fleet_age_seconds": 300, "fleet_bus_count": 100},
+            )
+            logging.getLogger("app.startup").info("Plain text startup message")
+            lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+            assert len(lines) == 2
+            parsed = json.loads(lines[0])
+            assert parsed["event"] == "watchdog_incident"
+            assert parsed["state"] == "opened"
+            assert parsed["level"] == "error"
+            assert parsed["logger"] == "app.services.watchdog"
+            assert lines[1] == "INFO_PREFIX:app.startup:Plain text startup message"
+        finally:
+            app_logger.handlers = orig_app_handlers
+            root_logger.handlers = orig_root_handlers
+            app_logger.setLevel(orig_app_level)
+
+    @pytest.mark.asyncio
+    async def test_cold_vehicle_lookup_on_event_loop_never_touches_sqlite(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.services import vehicle_cache
+
+        orig_preloaded = vehicle_cache._mem_preloaded
+        called_sqlite = False
+
+        def _forbidden_get_vehicle(_q: str) -> dict[str, object] | None:
+            nonlocal called_sqlite
+            called_sqlite = True
+            raise AssertionError("Synchronous SQLite get_vehicle called on active event loop")
+
+        monkeypatch.setattr(vehicle_cache, "_mem_preloaded", False)
+        monkeypatch.setattr(vehicle_cache, "get_vehicle", _forbidden_get_vehicle)
+        try:
+            assert vehicle_cache.get_vehicle_fast("Z-9999") is None
+            assert called_sqlite is False
+        finally:
+            monkeypatch.setattr(vehicle_cache, "_mem_preloaded", orig_preloaded)

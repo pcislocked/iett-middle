@@ -131,7 +131,17 @@ class _AppStdoutHandler(logging.StreamHandler):  # type: ignore[type-arg]
 
 
 class _StructuredStdoutFormatter(logging.Formatter):
-    """Emit pure single-line JSON when the log message is a JSON object, else LEVEL:NAME:MSG."""
+    """Emit pure single-line JSON when the log message is a JSON object, else delegate/format."""
+
+    def __init__(
+        self,
+        fmt: str | None = None,
+        datefmt: str | None = None,
+        *,
+        base_formatter: logging.Formatter | None = None,
+    ) -> None:
+        super().__init__(fmt, datefmt)
+        self._base_formatter = base_formatter
 
     def format(self, record: logging.LogRecord) -> str:
         msg = record.getMessage()
@@ -145,6 +155,8 @@ class _StructuredStdoutFormatter(logging.Formatter):
                     return json.dumps(parsed, ensure_ascii=False)
             except Exception:
                 pass
+        if self._base_formatter is not None:
+            return self._base_formatter.format(record)
         return super().format(record)
 
 
@@ -157,19 +169,28 @@ def _is_console_stream_handler(handler: logging.Handler) -> bool:
 
 
 def _configure_app_stdout_logging() -> None:
-    """Ensure `app.*` INFO logs (e.g. home_bundle_complete, watchdog_incident) reach stdout."""
+    """Ensure `app.*` INFO logs (e.g. home_bundle_complete, watchdog_incident) reach stdout as JSON."""
     app_logger = logging.getLogger("app")
     if app_logger.level == logging.NOTSET or app_logger.level > logging.INFO:
         app_logger.setLevel(logging.INFO)
     root_logger = logging.getLogger()
-    has_stream = any(
-        _is_console_stream_handler(h) for h in (*app_logger.handlers, *root_logger.handlers)
-    )
-    if not has_stream:
+    console_handlers = [
+        h for h in (*app_logger.handlers, *root_logger.handlers) if _is_console_stream_handler(h)
+    ]
+    if not console_handlers:
         handler = _AppStdoutHandler(sys.stdout)
         handler.setLevel(logging.INFO)
         handler.setFormatter(_StructuredStdoutFormatter("%(levelname)s:%(name)s:%(message)s"))
         app_logger.addHandler(handler)
+    else:
+        for handler in console_handlers:
+            if not isinstance(handler.formatter, _StructuredStdoutFormatter):
+                handler.setFormatter(
+                    _StructuredStdoutFormatter(
+                        "%(levelname)s:%(name)s:%(message)s",
+                        base_formatter=handler.formatter,
+                    )
+                )
 
 
 def _configure_high_volume_log_suppression() -> None:

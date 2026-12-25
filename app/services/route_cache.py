@@ -1182,16 +1182,21 @@ def replace_route_data(
     if not var_rows and not stop_rows:
         return (0, 0)
 
-    def _op(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
+    def _op(conn: sqlite3.Connection) -> tuple[set[str], set[str], set[int]]:
         old_stop_variants: set[str] = set()
         old_meta_variants: set[str] = set()
+        old_durak_ids: set[int] = set()
         if stop_rows:
             for r in conn.execute(
-                "SELECT DISTINCT variant_code FROM route_stops WHERE hat_kodu = ?;", (hk,)
+                "SELECT DISTINCT variant_code, durak_id FROM route_stops WHERE hat_kodu = ?;",
+                (hk,),
             ).fetchall():
                 vc = _norm_code(r["variant_code"])
                 if vc:
                     old_stop_variants.add(vc)
+                did = _safe_durak_id_opt(r["durak_id"])
+                if did is not None:
+                    old_durak_ids.add(did)
         if var_rows:
             for r in conn.execute(
                 "SELECT variant_code FROM route_variants WHERE hat_kodu = ?;", (hk,)
@@ -1212,9 +1217,25 @@ def replace_route_data(
             if stop_rows:
                 conn.execute("DELETE FROM route_stops WHERE hat_kodu = ?;", (hk,))
                 conn.executemany(_UPSERT_STOP_SQL, stop_rows)
-        return old_stop_variants, old_meta_variants
 
-    old_stop_variants, old_meta_variants = _execute_with_reconnect(_op, write=True)
+        evict_durak_ids: set[int] = set()
+        if stop_rows and old_durak_ids:
+            new_durak_ids = {did for _, _, _, _, _, _, _, _, did in mem_entries if did is not None}
+            removed_candidates = old_durak_ids - new_durak_ids
+            if removed_candidates:
+                placeholders = ",".join("?" for _ in removed_candidates)
+                still_present = {
+                    int(r["durak_id"])
+                    for r in conn.execute(
+                        f"SELECT DISTINCT durak_id FROM route_stops WHERE durak_id IN ({placeholders});",
+                        tuple(removed_candidates),
+                    ).fetchall()
+                    if r["durak_id"] is not None
+                }
+                evict_durak_ids = removed_candidates - still_present
+        return old_stop_variants, old_meta_variants, evict_durak_ids
+
+    old_stop_variants, old_meta_variants, evict_durak_ids = _execute_with_reconnect(_op, write=True)
 
     with _mem_lock:
         if var_rows:
@@ -1229,6 +1250,8 @@ def replace_route_data(
                 if vc_norm and dir_name:
                     _variant_direction_name[vc_norm] = dir_name
         if stop_rows:
+            for did in evict_durak_ids:
+                _durak_id_stop_map.pop(did, None)
             new_variants = {v_n for _, v_n, _, _, _, _, _, _, _ in mem_entries if v_n}
             purge_variants = old_stop_variants | old_meta_variants | new_variants
             for k in [k for k in _variant_stop_map if k[0] in purge_variants]:

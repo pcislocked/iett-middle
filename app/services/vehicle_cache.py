@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sqlite3
@@ -313,7 +314,7 @@ def get_vehicle_in_memory(query: str) -> dict[str, Any] | None:
 
 
 def get_vehicle_fast(query: str) -> dict[str, Any] | None:
-    """Non-blocking O(1) RAM lookup when preloaded; falls back to SQLite only in cold tests."""
+    """Non-blocking O(1) RAM lookup; never touches SQLite on an active event loop."""
     hit = get_vehicle_in_memory(query)
     if hit is not None:
         return hit
@@ -321,7 +322,11 @@ def get_vehicle_fast(query: str) -> dict[str, Any] | None:
         preloaded = _mem_preloaded
     if preloaded:
         return None
-    return get_vehicle(query)
+    try:
+        asyncio.get_running_loop()
+        return None
+    except RuntimeError:
+        return get_vehicle(query)
 
 
 def get_cache_info() -> dict[str, Any]:
