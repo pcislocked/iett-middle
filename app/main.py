@@ -24,7 +24,13 @@ from slowapi.middleware import _find_route_handler, _should_exempt, async_check_
 from starlette.datastructures import MutableHeaders
 
 from app.config import settings
-from app.deps import cancel_fleet_refresh_task, close_session, limiter, set_session
+from app.deps import (
+    cancel_fleet_refresh_task,
+    close_session,
+    drain_pending_stop_persistence,
+    limiter,
+    set_session,
+)
 from app.routers import (
     announcements,
     arac,
@@ -301,6 +307,14 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     except Exception as exc:  # noqa: BLE001
         logger.warning("Failed to preload persistent route cache: %s", exc)
 
+    try:
+        from app.services import vehicle_cache as _vc_preload  # noqa: PLC0415
+
+        vehicle_preload = await asyncio.to_thread(_vc_preload.preload_in_memory)
+        logger.info("Preloaded persistent vehicle cache: %d mappings", vehicle_preload)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to preload persistent vehicle cache: %s", exc)
+
     watchdog_handler = RingBufferLogHandler(maxlen=settings.watchdog_log_buffer_lines)
     logging.getLogger().addHandler(watchdog_handler)
     watchdog_monitor = WatchdogMonitor(watchdog_handler)
@@ -387,6 +401,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     await cancel_home_stream_bg_tasks()
     await cancel_plate_enrichment_tasks()
     await cancel_background_tasks()
+    await drain_pending_stop_persistence()
     await close_session()
     from app.services import stop_cache, vehicle_cache  # noqa: PLC0415
 

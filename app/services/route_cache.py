@@ -2,7 +2,7 @@
 
 Provides:
 - Non-destructive COALESCE upserts into ``data/routes.db`` (WAL mode, busy_timeout=30000)
-- Automatic ``/tmp/routes.db`` -> shared in-memory SQLite fallback on read-only filesystems
+- Automatic shared in-memory SQLite fallback on read-only filesystems (never writes to ``/tmp``)
 - Thread-local connections with generation tracking and reconnect-on-error (zero per-call SELECT 1)
 - Thread-safe O(1) in-memory mirrors for ``hat_id``, route names, and ``(variant_code, sequence)`` stops
 - Ultra-conservative idle background trickle warmer (``route_trickle_loop``)
@@ -202,39 +202,22 @@ def get_db_connection() -> sqlite3.Connection:
                     except Exception:
                         pass
                     new_conn = None
-                logger.warning("Could not open %s (%s), trying /tmp/routes.db", db_target, exc)
-                try:
-                    p_tmp = Path("/tmp/routes.db")
-                    new_conn = _open_route_conn(str(p_tmp), uri=False)
-                    if not _initialized:
-                        _init_route_schema(new_conn, is_memory=False)
-                        _initialized = True
-                        _active_path = str(p_tmp)
-                        _fallback_reason = "tmp_fallback"
-                    else:
-                        new_conn.execute("PRAGMA synchronous = NORMAL;")
-                except Exception as exc2:
-                    if new_conn is not None:
-                        try:
-                            new_conn.close()
-                        except Exception:
-                            pass
-                        new_conn = None
-                    logger.warning(
-                        "Could not open /tmp/routes.db either (%s), using in-memory shared fallback",
-                        exc2,
-                    )
-                    _is_memory = True
-                    new_conn = _open_route_conn(
-                        "file:route_cache_fallback?mode=memory&cache=shared", uri=True
-                    )
-                    if not _initialized:
-                        _init_route_schema(new_conn, is_memory=True)
-                        _initialized = True
-                        _active_path = ":memory:"
-                        _fallback_reason = "memory_fallback"
-                    if _primary_conn is None:
-                        _primary_conn = new_conn
+                logger.warning(
+                    "Could not open %s (%s), using in-memory shared fallback",
+                    db_target,
+                    exc,
+                )
+                _is_memory = True
+                new_conn = _open_route_conn(
+                    "file:route_cache_fallback?mode=memory&cache=shared", uri=True
+                )
+                if not _initialized:
+                    _init_route_schema(new_conn, is_memory=True)
+                    _initialized = True
+                    _active_path = ":memory:"
+                    _fallback_reason = "memory_fallback"
+                if _primary_conn is None:
+                    _primary_conn = new_conn
 
         _all_conns.add(new_conn)
         _local.conn = new_conn

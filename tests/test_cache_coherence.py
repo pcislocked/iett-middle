@@ -720,3 +720,180 @@ class TestForceRefreshPartialFailureAndAuthGuardrails:
             # External bearer/API key attempt without PWA origin/header
             r_ext = raw_client.post(path, headers={"X-API-Key": "ext-test-key"})
             assert r_ext.status_code in (401, 403)
+
+    def test_stale_fallback_cache_info_reports_memory_source_and_true_age(self, client) -> None:
+        from app.services.iett_client import IettApiError
+
+        # Seed expired RAM entries (created 300s ago, expired 10s ago) for route:info and stop:info
+        now_mono = cache.time.monotonic()
+        stale_created = cache.time.time() - 300.0
+        cache._store["route:info:500T"] = (
+            {
+                "hat_kodu": "500T",
+                "trip_duration_min": 110,
+                "hat_tipi": "NORMAL",
+                "tarife": "ÇİFT BİLET",
+            },
+            now_mono - 20.0,
+            now_mono - 10.0,
+            stale_created,
+        )
+        cache._store["stop:info:260211"] = (
+            {
+                "dcode": "260211",
+                "ilce": "Beykoz",
+                "fiziki_durum": "KAPALI",
+                "akilli_durak": True,
+            },
+            now_mono - 20.0,
+            now_mono - 10.0,
+            stale_created,
+        )
+
+        failing_iett = MagicMock()
+        failing_iett.scrape_route_info = AsyncMock(side_effect=IettApiError("down"))
+        failing_iett.get_route_info_soap = AsyncMock(side_effect=IettApiError("down"))
+        failing_iett.scrape_stop_info = AsyncMock(side_effect=IettApiError("down"))
+        failing_iett.get_stop_info_soap = AsyncMock(side_effect=IettApiError("down"))
+
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch("app.routers.routes.IettClient", return_value=failing_iett),
+            patch("app.routers.stops.get_session", return_value=MagicMock()),
+            patch("app.routers.stops.IettClient", return_value=failing_iett),
+        ):
+            r_route = client.get("/v1/routes/500T/info")
+            r_stop = client.get("/v1/stops/260211/info")
+
+        assert r_route.status_code == 200
+        rc_info = r_route.json()["cache_info"]
+        assert rc_info["source"] == "memory"
+        assert rc_info["cached_at"] is not None
+        assert rc_info["age_seconds"] is not None and rc_info["age_seconds"] >= 295
+
+        assert r_stop.status_code == 200
+        sc_info = r_stop.json()["cache_info"]
+        assert sc_info["source"] == "memory"
+        assert sc_info["cached_at"] is not None
+        assert sc_info["age_seconds"] is not None and sc_info["age_seconds"] >= 295
+
+    def test_governor_cooldown_503_includes_retry_after_header(self, client) -> None:
+        deps.limiter.reset()
+        with patch(
+            "app.services.ntcapi_client.get_governor_status",
+            return_value={"cooldown_active": True, "cooldown_remaining_seconds": 42.3},
+        ):
+            r_route = client.post("/v1/routes/500T/cache/refresh")
+            r_stop = client.post("/v1/stops/260211/cache/refresh")
+
+        assert r_route.status_code == 503
+        assert r_route.headers.get("Retry-After") == "43"
+        assert r_stop.status_code == 503
+        assert r_stop.headers.get("Retry-After") == "43"
+
+    def test_readonly_fs_falls_back_directly_to_memory_without_touching_tmp(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Point all 3 caches to an uncreatable path under /proc (always read-only on Linux)
+        monkeypatch.setattr(settings, "route_cache_path", "/proc/readonly_no_write/routes.db")
+        monkeypatch.setattr(settings, "stop_cache_path", "/proc/readonly_no_write/stops.db")
+        monkeypatch.setattr(settings, "vehicle_cache_path", "/proc/readonly_no_write/vehicles.db")
+        route_cache.close_all_connections()
+        stop_cache.close_all_connections()
+        vehicle_cache.close_all_connections()
+
+        try:
+            r_stats = route_cache.get_cache_stats()
+            s_stats = stop_cache.get_cache_info()
+            v_stats = vehicle_cache.get_cache_info()
+
+            for info in (r_stats, s_stats, v_stats):
+                assert info["is_memory"] is True
+                assert info["active_path"] == ":memory:"
+                assert info["fallback_reason"] == "memory_fallback"
+                assert "/tmp" not in str(info["active_path"])
+        finally:
+            route_cache.close_all_connections()
+            stop_cache.close_all_connections()
+            vehicle_cache.close_all_connections()
+
+    def test_vehicle_cache_preload_makes_deps_lookups_pure_memory_zero_sqlite(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        vehicle_cache.upsert_vehicle("M-4742", "34 TP 4323")
+        assert vehicle_cache.preload_in_memory() == 1
+
+        # Once preloaded, neither hit nor miss in deps may touch vehicle_cache.get_vehicle (SQLite)
+        def _forbid_sqlite(*_a, **_kw):
+            raise AssertionError("Synchronous SQLite get_vehicle called on event loop!")
+
+        monkeypatch.setattr(vehicle_cache, "get_vehicle", _forbid_sqlite)
+        assert deps.get_plate_by_kapino("M-4742") == "34 TP 4323"
+        assert deps.get_plate_by_kapino("UNKNOWN-9999") is None
+        assert deps.find_bus_in_fleet("UNKNOWN-9999") == (None, None)
+
+    @pytest.mark.asyncio
+    async def test_route_force_refresh_awaits_stops_db_persistence_completion(self) -> None:
+        events: list[str] = []
+        orig_upsert = stop_cache.upsert_stops_batch
+
+        def _slow_upsert(items):
+            import time as _t
+
+            _t.sleep(0.03)
+            res = orig_upsert(items)
+            events.append("stops_persisted")
+            return res
+
+        mock_iett = MagicMock()
+        mock_iett.scrape_route_info = AsyncMock(
+            return_value={
+                "hat_kodu": "15F",
+                "trip_duration_min": 60,
+                "hat_tipi": "NORMAL",
+                "tarife": "STANDART",
+            }
+        )
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch("app.routers.routes.IettClient", return_value=mock_iett),
+            patch("app.services.stop_cache.upsert_stops_batch", side_effect=_slow_upsert),
+            patch(
+                "app.routers.routes.ntcapi_client.get_route_metadata",
+                new=AsyncMock(
+                    return_value=[
+                        {
+                            "variant_code": "15F_G_D0",
+                            "direction": 0,
+                            "direction_name": "BEYKOZ - KADIKÖY",
+                            "full_name": "0 BEYKOZ - KADIKÖY",
+                            "depar_no": 0,
+                            "hat_id": 15,
+                        }
+                    ]
+                ),
+            ),
+            patch(
+                "app.routers.routes.ntcapi_client.get_route_stops",
+                new=AsyncMock(
+                    return_value=[
+                        {
+                            "route_code": "15F_G_D0",
+                            "stop_code": "260211",
+                            "stop_name": "KAVACIK SAPAĞI",
+                            "sequence": 1,
+                            "lat": 41.089,
+                            "lon": 29.088,
+                            "district": "Beykoz",
+                            "direction_letter": "G",
+                        }
+                    ]
+                ),
+            ),
+        ):
+            await routes_router.invalidate_and_refresh_route("15F")
+            events.append("refresh_returned")
+
+        # stops.db write MUST complete BEFORE invalidate_and_refresh_route returns!
+        assert events == ["stops_persisted", "refresh_returned"]
+        assert stop_cache.get_stop("260211") is not None

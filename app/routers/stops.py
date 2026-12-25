@@ -1192,10 +1192,9 @@ async def get_stop_info(
     """Fetch stop metadata with 3-tier fallback (StationDetail HTML -> GetDurak_json SOAP -> stop_cache)."""
     dcode = dcode.strip()
     key = f"stop:info:{dcode}"
-    fetch_state: dict[str, Any] = {"ran": False, "source": "live", "ts": None}
+    fetch_state: dict[str, Any] = {"succeeded": False, "source": "live", "ts": None}
 
     async def _fetch():
-        fetch_state["ran"] = True
         info, scrape_exc = await _fetch_stop_info_upstream(dcode)
 
         if _has_stop_info_fields(info):
@@ -1203,6 +1202,7 @@ async def get_stop_info(
             record_stops_batch([info])
             fetch_state["source"] = "live"
             fetch_state["ts"] = time.time()
+            fetch_state["succeeded"] = True
             return info
 
         # Tier 3: Local SQLite / memory stop_cache fallback
@@ -1225,6 +1225,7 @@ async def get_stop_info(
                 fetch_state["source"] = "disk" if cached else "memory"
                 raw_ts = src_db.get("updated_at")
                 fetch_state["ts"] = float(raw_ts) if raw_ts is not None else time.time()
+                fetch_state["succeeded"] = True
                 # Avoid locking partial/degraded fallback rows into the 24 h cache.
                 if (
                     cache_info_payload["fiziki_durum"] is None
@@ -1236,6 +1237,7 @@ async def get_stop_info(
         if info is not None:
             fetch_state["source"] = "live"
             fetch_state["ts"] = time.time()
+            fetch_state["succeeded"] = True
             return info
         raise HTTPException(502, detail="Durak bilgi servisine ulaşılamadı.") from scrape_exc
 
@@ -1245,7 +1247,7 @@ async def get_stop_info(
         _fetch,
         stale_ttl=86400 * 2,
     )
-    if fetch_state["ran"]:
+    if fetch_state["succeeded"]:
         source = fetch_state["source"]
         ts = fetch_state["ts"]
     else:
@@ -1347,6 +1349,21 @@ async def invalidate_and_refresh_stop(dcode: str) -> dict[str, Any]:
     }
 
 
+def _raise_stop_governor_cooldown_503() -> None:
+    gov = ntcapi_client.get_governor_status()
+    if gov.get("cooldown_active"):
+        rem = gov.get("cooldown_remaining_seconds")
+        retry_s = max(
+            1,
+            _math.ceil(float(rem if rem is not None else settings.ntcapi_ban_cooldown_seconds)),
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Upstream servis geçici soğuma modunda; lütfen daha sonra tekrar deneyin.",
+            headers={"Retry-After": str(retry_s)},
+        )
+
+
 @router.post("/{dcode}/cache/refresh", response_model=CacheRefreshResponse)
 @limiter.limit("1/minute")
 async def refresh_stop_cache(
@@ -1355,11 +1372,7 @@ async def refresh_stop_cache(
 ):
     """PWA-only strict force-refresh for a stop's cached info, detail, and routes."""
     dcode = dcode.strip()
-    if ntcapi_client.get_governor_status().get("cooldown_active"):
-        raise HTTPException(
-            status_code=503,
-            detail="Upstream servis geçici soğuma modunda; lütfen daha sonra tekrar deneyin.",
-        )
+    _raise_stop_governor_cooldown_503()
 
     entity_key = f"stop:{dcode}"
     client_ip = get_trusted_client_ip(request)
@@ -1374,11 +1387,7 @@ async def refresh_stop_cache(
                 headers={"Retry-After": str(retry_after)},
             )
 
-        if ntcapi_client.get_governor_status().get("cooldown_active"):
-            raise HTTPException(
-                status_code=503,
-                detail="Upstream servis geçici soğuma modunda; lütfen daha sonra tekrar deneyin.",
-            )
+        _raise_stop_governor_cooldown_503()
 
         await invalidate_and_refresh_stop(dcode)
 

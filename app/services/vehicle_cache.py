@@ -30,6 +30,11 @@ _fallback_reason: str | None = None
 _all_conns: set[sqlite3.Connection] = set()
 _conn_gen = 0
 
+_mem_lock = threading.Lock()
+_mem_by_kapino: dict[str, dict[str, Any]] = {}
+_mem_by_plate: dict[str, str] = {}
+_mem_preloaded = False
+
 
 def _clean_str(val: str | None) -> str:
     if not val:
@@ -136,39 +141,22 @@ def get_db_connection() -> sqlite3.Connection:
                     except Exception:
                         pass
                     new_conn = None
-                logger.warning("Could not open %s (%s), trying /tmp/vehicles.db", db_target, exc)
-                try:
-                    p_tmp = Path("/tmp/vehicles.db")
-                    new_conn = _open_vehicle_conn(str(p_tmp), uri=False)
-                    if not _initialized:
-                        _init_vehicle_schema(new_conn, is_memory=False)
-                        _initialized = True
-                        _active_path = str(p_tmp)
-                        _fallback_reason = "tmp_fallback"
-                    else:
-                        new_conn.execute("PRAGMA synchronous = NORMAL;")
-                except Exception as exc2:
-                    if new_conn is not None:
-                        try:
-                            new_conn.close()
-                        except Exception:
-                            pass
-                        new_conn = None
-                    logger.warning(
-                        "Could not open /tmp fallback either (%s), using in-memory shared fallback",
-                        exc2,
-                    )
-                    _is_memory = True
-                    new_conn = _open_vehicle_conn(
-                        "file:vehicle_cache_fallback?mode=memory&cache=shared", uri=True
-                    )
-                    if not _initialized:
-                        _init_vehicle_schema(new_conn, is_memory=True)
-                        _initialized = True
-                        _active_path = ":memory:"
-                        _fallback_reason = "memory_fallback"
-                    if _primary_conn is None:
-                        _primary_conn = new_conn
+                logger.warning(
+                    "Could not open %s (%s), using in-memory shared fallback",
+                    db_target,
+                    exc,
+                )
+                _is_memory = True
+                new_conn = _open_vehicle_conn(
+                    "file:vehicle_cache_fallback?mode=memory&cache=shared", uri=True
+                )
+                if not _initialized:
+                    _init_vehicle_schema(new_conn, is_memory=True)
+                    _initialized = True
+                    _active_path = ":memory:"
+                    _fallback_reason = "memory_fallback"
+                if _primary_conn is None:
+                    _primary_conn = new_conn
 
         _all_conns.add(new_conn)
         _local.conn = new_conn
@@ -223,9 +211,117 @@ def close_connection() -> None:
         _is_memory = False
         _active_path = None
         _fallback_reason = None
+    _clear_memory_mirror()
 
 
 close_all_connections = close_connection
+
+
+def _clear_memory_mirror() -> None:
+    global _mem_preloaded
+    with _mem_lock:
+        _mem_by_kapino.clear()
+        _mem_by_plate.clear()
+        _mem_preloaded = False
+
+
+def _index_vehicle_in_memory(
+    *,
+    clean_kapino: str,
+    door_number: str,
+    plate: str | None,
+    clean_plate: str | None,
+    hash_value: str | None,
+    hash_updated_at: float | None,
+    updated_at: float,
+) -> None:
+    with _mem_lock:
+        prev = _mem_by_kapino.get(clean_kapino)
+        old_clean_plate = prev.get("clean_plate") if prev else None
+        merged = {
+            "clean_kapino": clean_kapino,
+            "door_number": door_number or (prev["door_number"] if prev else clean_kapino),
+            "plate": plate if plate is not None else (prev.get("plate") if prev else None),
+            "clean_plate": (
+                clean_plate
+                if clean_plate is not None
+                else (prev.get("clean_plate") if prev else None)
+            ),
+            "hash_value": (
+                hash_value if hash_value is not None else (prev.get("hash_value") if prev else None)
+            ),
+            "hash_updated_at": (
+                hash_updated_at
+                if hash_updated_at is not None
+                else (prev.get("hash_updated_at") if prev else None)
+            ),
+            "updated_at": updated_at,
+        }
+        _mem_by_kapino[clean_kapino] = merged
+        new_clean_plate = merged.get("clean_plate")
+        if old_clean_plate and old_clean_plate != new_clean_plate:
+            if _mem_by_plate.get(old_clean_plate) == clean_kapino:
+                _mem_by_plate.pop(old_clean_plate, None)
+        if new_clean_plate:
+            _mem_by_plate[new_clean_plate] = clean_kapino
+
+
+def preload_in_memory() -> int:
+    """Preload all persisted vehicle mappings into O(1) RAM mirrors off the event loop."""
+    global _mem_preloaded
+
+    def _op(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+        return conn.execute(
+            """
+            SELECT clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
+            FROM vehicle_cache;
+            """
+        ).fetchall()
+
+    rows = _execute_with_reconnect(_op, write=False)
+    with _mem_lock:
+        _mem_by_kapino.clear()
+        _mem_by_plate.clear()
+        for r in rows:
+            ck = str(r["clean_kapino"] or "")
+            if not ck:
+                continue
+            cp = r["clean_plate"]
+            item = dict(r)
+            _mem_by_kapino[ck] = item
+            if cp:
+                _mem_by_plate[str(cp)] = ck
+        _mem_preloaded = True
+        return len(_mem_by_kapino)
+
+
+def get_vehicle_in_memory(query: str) -> dict[str, Any] | None:
+    """Pure O(1) non-blocking RAM lookup (zero SQLite calls)."""
+    clean_q = _clean_str(query)
+    if not clean_q:
+        return None
+    with _mem_lock:
+        item = _mem_by_kapino.get(clean_q)
+        if item is not None:
+            return dict(item)
+        ck = _mem_by_plate.get(clean_q)
+        if ck is not None:
+            mapped = _mem_by_kapino.get(ck)
+            if mapped is not None:
+                return dict(mapped)
+    return None
+
+
+def get_vehicle_fast(query: str) -> dict[str, Any] | None:
+    """Non-blocking O(1) RAM lookup when preloaded; falls back to SQLite only in cold tests."""
+    hit = get_vehicle_in_memory(query)
+    if hit is not None:
+        return hit
+    with _mem_lock:
+        preloaded = _mem_preloaded
+    if preloaded:
+        return None
+    return get_vehicle(query)
 
 
 def get_cache_info() -> dict[str, Any]:
@@ -255,6 +351,7 @@ def clear_cache() -> None:
             conn.execute("DELETE FROM vehicle_cache;")
 
     _execute_with_reconnect(_op, write=True)
+    _clear_memory_mirror()
 
 
 def upsert_vehicle(
@@ -298,6 +395,15 @@ def upsert_vehicle(
             )
 
     _execute_with_reconnect(_op, write=True)
+    _index_vehicle_in_memory(
+        clean_kapino=clean_k,
+        door_number=door_number.strip(),
+        plate=plate.strip() if plate else None,
+        clean_plate=clean_p,
+        hash_value=hash_value,
+        hash_updated_at=hash_ts,
+        updated_at=now,
+    )
 
 
 def upsert_vehicles_batch(items: list[dict[str, Any]]) -> None:
@@ -353,6 +459,16 @@ def upsert_vehicles_batch(items: list[dict[str, Any]]) -> None:
             )
 
     _execute_with_reconnect(_op, write=True)
+    for ck, door_s, plate_s, cp, h_s, h_ts, ts in rows:
+        _index_vehicle_in_memory(
+            clean_kapino=ck,
+            door_number=door_s,
+            plate=plate_s,
+            clean_plate=cp,
+            hash_value=h_s,
+            hash_updated_at=h_ts,
+            updated_at=ts,
+        )
 
 
 def get_vehicle(query: str) -> dict[str, Any] | None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import math
 import time
 from typing import Any, cast
 
@@ -30,7 +31,7 @@ from app.models.route import (
     ScheduledDeparture,
 )
 from app.models.stop import RouteStop
-from app.services import normalizers, ntcapi_client, refresh_guard, route_cache
+from app.services import normalizers, ntcapi_client, refresh_guard, route_cache, stop_cache
 from app.services.cache import (
     SkipCache,
     cache_delete,
@@ -679,7 +680,13 @@ async def get_route_stops(
                     )
             raise SkipCache(dumped)
         if persist_disk:
-            record_stops_batch(dumped)
+            record_stops_batch(dumped, persist=False)
+            stops_to_persist = [s for s in dumped if s.get("stop_name")]
+            if stops_to_persist:
+                try:
+                    await asyncio.to_thread(stop_cache.upsert_stops_batch, stops_to_persist)
+                except Exception as exc:
+                    logger.debug("stop_cache batch persist failed for %s: %s", hat_kodu, exc)
         if any(s.get("latitude") is None or s.get("longitude") is None for s in dumped):
             # Cache incomplete coord-less fallback briefly (60s) to avoid hammering a down SOAP
             # endpoint without poisoning the 24-hour route stops cache.
@@ -1166,12 +1173,12 @@ async def get_route_info(
     """Scrape route metadata from iett.istanbul/RouteDetail."""
     hat_kodu = _normalize_hat_kodu(hat_kodu)
     key = f"route:info:{hat_kodu}"
-    fetch_state: dict[str, Any] = {"ran": False, "ts": None}
+    fetch_state: dict[str, Any] = {"succeeded": False, "ts": None}
 
     async def _fetch():
-        fetch_state["ran"] = True
         data = await _fetch_route_info_upstream(hat_kodu)
         fetch_state["ts"] = time.time()
+        fetch_state["succeeded"] = True
         return data
 
     info = await cache_get_or_fetch(
@@ -1180,7 +1187,7 @@ async def get_route_info(
         _fetch,
         stale_ttl=86400 * 2,
     )
-    if fetch_state["ran"]:
+    if fetch_state["succeeded"]:
         source = "live"
         ts = fetch_state["ts"]
     else:
@@ -1285,7 +1292,10 @@ async def invalidate_and_refresh_route(hat_kodu: str) -> dict[str, Any]:
         ) from last_exc
 
     assert fresh_info is not None
-    record_stops_batch(fresh_stops)
+    record_stops_batch(fresh_stops, persist=False, force_update=True)
+    stops_to_persist = [s for s in fresh_stops if s.get("stop_name")]
+    if stops_to_persist:
+        await asyncio.to_thread(stop_cache.upsert_stops_batch, stops_to_persist)
     await cache_set(f"route:info:{hat_kodu}", fresh_info, 86400, stale_ttl=86400 * 2)
 
     stops_for_disk = (
@@ -1326,6 +1336,21 @@ async def invalidate_and_refresh_route(hat_kodu: str) -> dict[str, Any]:
     }
 
 
+def _raise_governor_cooldown_503() -> None:
+    gov = ntcapi_client.get_governor_status()
+    if gov.get("cooldown_active"):
+        rem = gov.get("cooldown_remaining_seconds")
+        retry_s = max(
+            1,
+            math.ceil(float(rem if rem is not None else settings.ntcapi_ban_cooldown_seconds)),
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Upstream servis geçici soğuma modunda; lütfen daha sonra tekrar deneyin.",
+            headers={"Retry-After": str(retry_s)},
+        )
+
+
 @router.post("/{hat_kodu}/cache/refresh", response_model=CacheRefreshResponse)
 @limiter.limit("1/minute")
 async def refresh_route_cache(
@@ -1334,11 +1359,7 @@ async def refresh_route_cache(
 ):
     """PWA-only strict force-refresh for a route's cached metadata, stops, and info."""
     hat_kodu = _normalize_hat_kodu(hat_kodu)
-    if ntcapi_client.get_governor_status().get("cooldown_active"):
-        raise HTTPException(
-            status_code=503,
-            detail="Upstream servis geçici soğuma modunda; lütfen daha sonra tekrar deneyin.",
-        )
+    _raise_governor_cooldown_503()
 
     entity_key = f"route:{hat_kodu}"
     client_ip = get_trusted_client_ip(request)
@@ -1353,11 +1374,7 @@ async def refresh_route_cache(
                 headers={"Retry-After": str(retry_after)},
             )
 
-        if ntcapi_client.get_governor_status().get("cooldown_active"):
-            raise HTTPException(
-                status_code=503,
-                detail="Upstream servis geçici soğuma modunda; lütfen daha sonra tekrar deneyin.",
-            )
+        _raise_governor_cooldown_503()
 
         await invalidate_and_refresh_route(hat_kodu)
 

@@ -141,39 +141,22 @@ def get_db_connection() -> sqlite3.Connection:
                     except Exception:
                         pass
                     new_conn = None
-                logger.warning("Could not open %s (%s), trying /tmp/stops.db", db_target, exc)
-                try:
-                    p_tmp = Path("/tmp/stops.db")
-                    new_conn = _open_stop_conn(str(p_tmp), uri=False)
-                    if not _initialized:
-                        _init_stop_schema(new_conn, is_memory=False)
-                        _initialized = True
-                        _active_path = str(p_tmp)
-                        _fallback_reason = "tmp_fallback"
-                    else:
-                        new_conn.execute("PRAGMA synchronous = NORMAL;")
-                except Exception as exc2:
-                    if new_conn is not None:
-                        try:
-                            new_conn.close()
-                        except Exception:
-                            pass
-                        new_conn = None
-                    logger.warning(
-                        "Could not open /tmp fallback either (%s), using in-memory shared fallback",
-                        exc2,
-                    )
-                    _is_memory = True
-                    new_conn = _open_stop_conn(
-                        "file:stop_cache_fallback?mode=memory&cache=shared", uri=True
-                    )
-                    if not _initialized:
-                        _init_stop_schema(new_conn, is_memory=True)
-                        _initialized = True
-                        _active_path = ":memory:"
-                        _fallback_reason = "memory_fallback"
-                    if _primary_conn is None:
-                        _primary_conn = new_conn
+                logger.warning(
+                    "Could not open %s (%s), using in-memory shared fallback",
+                    db_target,
+                    exc,
+                )
+                _is_memory = True
+                new_conn = _open_stop_conn(
+                    "file:stop_cache_fallback?mode=memory&cache=shared", uri=True
+                )
+                if not _initialized:
+                    _init_stop_schema(new_conn, is_memory=True)
+                    _initialized = True
+                    _active_path = ":memory:"
+                    _fallback_reason = "memory_fallback"
+                if _primary_conn is None:
+                    _primary_conn = new_conn
 
         _all_conns.add(new_conn)
         _local.conn = new_conn

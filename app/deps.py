@@ -256,11 +256,11 @@ def find_bus_in_fleet(
             ):
                 return b, b.get("kapino")
 
-        # Check persistent cache for alternate plate or door code mapping
+        # Check persistent cache via non-blocking O(1) memory mirror
         try:
             from app.services import vehicle_cache
 
-            veh = vehicle_cache.get_vehicle(clean_q)
+            veh = vehicle_cache.get_vehicle_fast(clean_q)
             if veh:
                 canonical_clean = veh.get("clean_kapino")
                 if canonical_clean:
@@ -278,11 +278,11 @@ def find_bus_in_fleet(
     if bus:
         return bus, bus.get("kapino")
 
-    # Check persistent cache for alternate plate or door code mapping
+    # Check persistent cache via non-blocking O(1) memory mirror
     try:
         from app.services import vehicle_cache
 
-        veh = vehicle_cache.get_vehicle(clean_q)
+        veh = vehicle_cache.get_vehicle_fast(clean_q)
         if veh:
             canonical_clean = veh.get("clean_kapino")
             if canonical_clean:
@@ -385,7 +385,7 @@ def get_plate_by_kapino(kapino: str) -> str | None:
 
         from app.services import vehicle_cache  # noqa: PLC0415
 
-        veh = vehicle_cache.get_vehicle(clean_k)
+        veh = vehicle_cache.get_vehicle_fast(clean_k)
         if veh and veh.get("plate"):
             return veh["plate"]
 
@@ -1087,9 +1087,22 @@ def record_stops_batch(
 
             try:
                 loop = asyncio.get_running_loop()
-                loop.run_in_executor(None, stop_cache.upsert_stops_batch, items_to_persist)
+                fut = loop.run_in_executor(None, stop_cache.upsert_stops_batch, items_to_persist)
+                _pending_stop_persist_futures.add(fut)
+                fut.add_done_callback(_pending_stop_persist_futures.discard)
             except RuntimeError:
                 stop_cache.upsert_stops_batch(items_to_persist)
+
+
+_pending_stop_persist_futures: set[asyncio.Future[Any]] = set()
+
+
+async def drain_pending_stop_persistence() -> None:
+    """Await any in-flight background stop_cache executor writes before closing SQLite."""
+    pending = [f for f in list(_pending_stop_persist_futures) if not f.done()]
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    _pending_stop_persist_futures.clear()
 
 
 def get_stop_index_updated_at() -> datetime | None:
