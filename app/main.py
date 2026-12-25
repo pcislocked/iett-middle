@@ -232,6 +232,7 @@ def _make_trace_config() -> aiohttp.TraceConfig:
 async def lifespan(app: FastAPI):  # noqa: ARG001
     import asyncio  # noqa: PLC0415
 
+    from app.services import route_cache  # noqa: PLC0415
     from app.services.betterstack_ips import betterstack_ip_refresh_loop  # noqa: PLC0415
     from app.services.cache import sweep_forever  # noqa: PLC0415
     from app.services.external_policy import init_external_policy  # noqa: PLC0415
@@ -275,6 +276,12 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     set_session(http_session)
     logger.info("HTTP session started")
 
+    try:
+        route_preload = await asyncio.to_thread(route_cache.preload_in_memory)
+        logger.info("Preloaded persistent route cache: %s", route_preload)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Failed to preload persistent route cache: %s", exc)
+
     watchdog_handler = RingBufferLogHandler(maxlen=settings.watchdog_log_buffer_lines)
     logging.getLogger().addHandler(watchdog_handler)
     watchdog_monitor = WatchdogMonitor(watchdog_handler)
@@ -289,8 +296,13 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     notice_poller = asyncio.create_task(notice_poll_loop())
     watchdog_task = asyncio.create_task(watchdog_loop(app, watchdog_monitor))
     betterstack_ip_refresher = asyncio.create_task(betterstack_ip_refresh_loop(http_session))
+    route_trickle_task: asyncio.Task[Any] | None = (
+        asyncio.create_task(route_cache.route_trickle_loop())
+        if settings.enable_route_cache_trickle
+        else None
+    )
 
-    app.state.bg_tasks = {
+    bg_tasks: dict[str, asyncio.Task[Any]] = {
         "fleet_refresher": fleet_refresher,
         "stop_indexer": stop_indexer,
         "cache_sweeper": cache_sweeper,
@@ -298,8 +310,18 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
         "watchdog": watchdog_task,
         "betterstack_ip_refresher": betterstack_ip_refresher,
     }
+    if route_trickle_task is not None:
+        bg_tasks["route_trickle"] = route_trickle_task
+    app.state.bg_tasks = bg_tasks
 
     yield
+
+    if route_trickle_task is not None:
+        route_trickle_task.cancel()
+        try:
+            await route_trickle_task
+        except asyncio.CancelledError:
+            pass
 
     betterstack_ip_refresher.cancel()
     try:
@@ -349,6 +371,7 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     await close_session()
     from app.services import stop_cache, vehicle_cache  # noqa: PLC0415
 
+    await asyncio.to_thread(route_cache.close_all_connections)
     vehicle_cache.close_connection()
     stop_cache.close_connection()
     logger.info("HTTP session and database connections closed")
@@ -914,10 +937,9 @@ async def health(request: Request):
             tasks_status[name] = "running"
 
     fleet_updated = get_fleet_updated_at()
-    status_str = "ok" if is_healthy else "degraded"
 
     from app.routers.home import get_bundle_stream_stats  # noqa: PLC0415
-    from app.services import ntcapi_client, stop_cache, vehicle_cache  # noqa: PLC0415
+    from app.services import ntcapi_client, route_cache, stop_cache, vehicle_cache  # noqa: PLC0415
     from app.services.telegram_reporter import TelegramReporter  # noqa: PLC0415
 
     watchdog_monitor = getattr(request.app.state, "watchdog", None)
@@ -933,6 +955,10 @@ async def health(request: Request):
         }
     )
 
+    if watchdog_status.get("active_incidents"):
+        is_healthy = False
+    status_str = "ok" if is_healthy else "degraded"
+
     try:
         vehicle_cache_info = await asyncio.to_thread(vehicle_cache.get_cache_info)
     except Exception as exc:
@@ -944,6 +970,12 @@ async def health(request: Request):
     except Exception as exc:
         logger.warning("stop_cache.get_cache_info failed: %s", type(exc).__name__)
         stop_cache_info = {"error": type(exc).__name__}
+
+    try:
+        route_cache_info = await asyncio.to_thread(route_cache.get_cache_stats)
+    except Exception as exc:
+        logger.warning("route_cache.get_cache_stats failed: %s", type(exc).__name__)
+        route_cache_info = {"error": type(exc).__name__}
 
     return {
         "status": status_str,
@@ -958,6 +990,7 @@ async def health(request: Request):
         "persistent_caches": {
             "vehicles": vehicle_cache_info,
             "stops": stop_cache_info,
+            "routes": route_cache_info,
         },
         "watchdog": watchdog_status,
         "ntcapi_governor": ntcapi_client.get_governor_status(),

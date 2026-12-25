@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 import time
@@ -70,8 +71,34 @@ class WatchdogMonitor:
         self.reporter = reporter or TelegramReporter()
         self._active_incidents: dict[str, str] = {}
         self._last_notified: dict[str, float] = {}
+        self._last_logged: dict[str, float] = {}
         self._notified_incidents: set[str] = set()
         self._last_check_at: str | None = None
+
+    @staticmethod
+    def _emit_incident_log(
+        *,
+        state: str,
+        inc_key: str,
+        severity: str,
+        detail: str,
+        health_snapshot: dict[str, Any],
+    ) -> None:
+        """Emit a single-line structured JSON incident/recovery record to container stdout."""
+        payload = {
+            "event": "watchdog_incident",
+            "state": state,
+            "incident": inc_key,
+            "severity": severity,
+            "detail": detail,
+            "fleet_age_seconds": health_snapshot.get("fleet_age_seconds"),
+            "fleet_bus_count": health_snapshot.get("fleet_bus_count"),
+        }
+        serialized = json.dumps(payload, ensure_ascii=False)
+        if state == "opened":
+            logger.error("%s", serialized)
+        else:
+            logger.info("%s", serialized)
 
     def get_status(self) -> dict[str, Any]:
         """Return safe status metadata for /health (never exposes tokens or chat IDs)."""
@@ -219,6 +246,17 @@ class WatchdogMonitor:
         # Notify new or cooldown-elapsed active incidents
         for inc_key, (severity, message) in incidents.items():
             self._active_incidents[inc_key] = message
+            last_logged = self._last_logged.get(inc_key)
+            if last_logged is None or (now_m - last_logged) >= cooldown:
+                self._emit_incident_log(
+                    state="opened",
+                    inc_key=inc_key,
+                    severity=severity,
+                    detail=message,
+                    health_snapshot=health_snapshot,
+                )
+                self._last_logged[inc_key] = now_m
+
             last_sent = self._last_notified.get(inc_key)
             if last_sent is None or (now_m - last_sent) >= cooldown:
                 if self.reporter.is_enabled():
@@ -236,17 +274,26 @@ class WatchdogMonitor:
                 else:
                     self._last_notified[inc_key] = now_m
 
-        # Notify once for cleared incidents that were actually alerted
+        # Notify once for cleared incidents
         resolved_keys = [k for k in self._active_incidents if k not in incidents]
         for inc_key in resolved_keys:
             self._active_incidents.pop(inc_key, None)
             self._last_notified.pop(inc_key, None)
+            self._last_logged.pop(inc_key, None)
+            recovery_detail = f"Health condition '{inc_key}' has returned to normal."
+            self._emit_incident_log(
+                state="recovered",
+                inc_key=inc_key,
+                severity="recovered",
+                detail=recovery_detail,
+                health_snapshot=health_snapshot,
+            )
             was_notified = inc_key in self._notified_incidents
             self._notified_incidents.discard(inc_key)
             if self.reporter.is_enabled() and was_notified:
                 await self.reporter.send_alert(
                     title=f"Recovered: {inc_key}",
-                    body=f"Health condition '{inc_key}' has returned to normal.",
+                    body=recovery_detail,
                     severity="recovered",
                     session=session,
                 )

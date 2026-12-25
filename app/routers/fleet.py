@@ -13,10 +13,12 @@ import logging
 import math
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any, Literal, TypedDict, cast
 
 from fastapi import APIRouter, HTTPException, Path, Request, Response
 
+from app.config import settings
 from app.deps import (
     _clean_fleet,
     ensure_fleet_fresh,
@@ -38,6 +40,9 @@ _manual_refresh_lock = threading.Lock()
 class FleetMetaResponse(TypedDict):
     bus_count: int
     updated_at: str | None
+    is_full_snapshot: bool
+    age_seconds: int | None
+    stale: bool
 
 
 class FleetRefreshQueuedResponse(TypedDict):
@@ -84,16 +89,38 @@ async def get_fleet(request: Request, response: Response) -> list[dict[str, Any]
 async def get_fleet_meta(request: Request) -> FleetMetaResponse:
     """Get lightweight fleet status.
 
-    Returns the total number of active buses currently tracked and the timestamp
-    of the last data refresh. Useful for quick health checks without downloading
-    the entire fleet payload.
+    Returns the total number of active buses currently tracked, the timestamp
+    of the last full snapshot refresh, snapshot completeness, age in seconds,
+    and staleness flag matching watchdog thresholds.
     """
 
     await ensure_fleet_fresh()
     updated = get_fleet_updated_at()
+    now_utc = datetime.now(timezone.utc)
+    age_seconds: int | None = None
+    if updated is not None:
+        updated_utc = (
+            updated.astimezone(timezone.utc)
+            if updated.tzinfo is not None
+            else updated.replace(tzinfo=timezone.utc)
+        )
+        age_seconds = max(0, int((now_utc - updated_utc).total_seconds()))
+
+    now_wall = now_utc.timestamp()
+    start_time = getattr(request.app.state, "start_time", now_wall)
+    uptime_seconds = max(0.0, now_wall - float(start_time))
+
+    if age_seconds is not None:
+        stale = age_seconds > settings.watchdog_fleet_stale_seconds
+    else:
+        stale = uptime_seconds > settings.watchdog_startup_grace_seconds
+
     return {
         "bus_count": len(get_fleet_snapshot()),
         "updated_at": updated.isoformat() if updated else None,
+        "is_full_snapshot": updated is not None,
+        "age_seconds": age_seconds,
+        "stale": stale,
     }
 
 

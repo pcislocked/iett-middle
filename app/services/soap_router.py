@@ -41,6 +41,12 @@ _MIN_THROTTLE_SECONDS = 1.0
 _MAX_THROTTLE_SECONDS = 300.0
 
 
+def _fmt_exc(exc: BaseException) -> str:
+    """Format an exception safely so bare TimeoutError() never logs an empty string."""
+    msg = str(exc)
+    return f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__
+
+
 def _retry_delay(header: str | None) -> float:
     """Parse Retry-After delay seconds or HTTP date, clamped to [1s, 300s], defaulting to 60s."""
     if isinstance(header, str):
@@ -63,12 +69,14 @@ class ProxyEndpoint:
     """Tracks health, spacing, and sliding-window quota for an individual proxy gateway."""
 
     MAX_COOLDOWN_SECONDS = 600.0
+    UPSTREAM_TIMEOUT_COOLDOWN_SECONDS = 30.0
 
     def __init__(self, url: str) -> None:
         self.url: str = url
         self.is_healthy: bool = True
         self.last_failure: float = 0.0
         self.consecutive_failures: int = 0
+        self._active_cooldown: float = 0.0
         self.last_call: float = 0.0
         self.history: list[float] = []
 
@@ -81,18 +89,40 @@ class ProxyEndpoint:
         """Mark proxy healthy after an upstream TLS session succeeded."""
         self.is_healthy = True
         self.consecutive_failures = 0
+        self._active_cooldown = 0.0
 
     def mark_failure(self, base_cooldown: float = 60.0) -> float:
-        """Mark proxy degraded and return applied cooldown seconds."""
+        """Mark proxy degraded with exponential backoff and return applied cooldown seconds."""
         self.is_healthy = False
         self.last_failure = time.monotonic()
         self.consecutive_failures += 1
-        return self.effective_cooldown(base_cooldown)
+        applied = self.effective_cooldown(base_cooldown)
+        self._active_cooldown = applied
+        return applied
+
+    def mark_upstream_timeout(
+        self, cooldown_seconds: float = UPSTREAM_TIMEOUT_COOLDOWN_SECONDS
+    ) -> float:
+        """Apply a short bounded cooldown for upstream read timeouts/disconnects.
+
+        Does NOT increment ``consecutive_failures`` so an unresponsive upstream
+        endpoint cannot escalate healthy residential proxies to 600s lockouts.
+        """
+        applied = min(self.UPSTREAM_TIMEOUT_COOLDOWN_SECONDS, max(0.0, float(cooldown_seconds)))
+        self.is_healthy = False
+        self.last_failure = time.monotonic()
+        self._active_cooldown = applied
+        return applied
 
     def is_available(self, cooldown: float | None = None) -> bool:
         """Check if endpoint is healthy or past its failure cooldown."""
         if not self.is_healthy:
-            wait = self.effective_cooldown() if cooldown is None else cooldown
+            if cooldown is not None:
+                wait = cooldown
+            elif self._active_cooldown > 0.0:
+                wait = self._active_cooldown
+            else:
+                wait = self.effective_cooldown()
             if (time.monotonic() - self.last_failure) < wait:
                 return False
         return True
@@ -347,7 +377,10 @@ class SoapRouteManager:
                 self._direct_healthy = False
                 self._last_direct_failure = time.monotonic()
                 direct_exc = exc
-                logger.warning("SOAP direct failed (%s). Attempting proxy pool fallback.", exc)
+                logger.warning(
+                    "SOAP direct failed (%s). Attempting proxy pool fallback.",
+                    _fmt_exc(exc),
+                )
 
         # Mode 3: Proxy pool fallback (bounded attempts to prevent cascading timeouts)
         excluded_urls: set[str] = set()
@@ -394,14 +427,33 @@ class SoapRouteManager:
                     return text
             except _UpstreamThrottled:
                 raise
-            except aiohttp.ClientHttpProxyError as proxy_exc:
+            except (
+                aiohttp.ClientHttpProxyError,
+                aiohttp.ClientProxyConnectionError,
+                aiohttp.ClientConnectorError,
+                aiohttp.ConnectionTimeoutError,
+            ) as proxy_exc:
                 cooldown = ep.mark_failure()
                 excluded_urls.add(ep.url)
                 last_proxy_exc = proxy_exc
                 logger.warning(
                     "SOAP proxy %s tunnel failed (%s). Marked degraded for %.0fs; trying next proxy in pool.",
                     ep.url,
-                    proxy_exc,
+                    _fmt_exc(proxy_exc),
+                    cooldown,
+                )
+            except (
+                aiohttp.ServerTimeoutError,
+                aiohttp.ServerDisconnectedError,
+                asyncio.TimeoutError,
+            ) as upstream_exc:
+                cooldown = ep.mark_upstream_timeout()
+                excluded_urls.add(ep.url)
+                last_proxy_exc = upstream_exc
+                logger.warning(
+                    "SOAP proxy %s upstream timeout/disconnect (%s). Short cooldown %.0fs; trying next proxy in pool.",
+                    ep.url,
+                    _fmt_exc(upstream_exc),
                     cooldown,
                 )
             except aiohttp.ClientResponseError as resp_exc:
@@ -430,16 +482,17 @@ class SoapRouteManager:
                 logger.warning(
                     "SOAP proxy %s failed (%s). Marked degraded for %.0fs; trying next proxy in pool.",
                     ep.url,
-                    proxy_exc,
+                    _fmt_exc(proxy_exc),
                     cooldown,
                 )
 
         from app.services.iett_client import IettApiError
 
+        proxy_err_str = _fmt_exc(last_proxy_exc) if last_proxy_exc is not None else "None"
         err_msg = (
-            f"SOAP upstream unavailable (direct: {direct_exc}, proxies: {last_proxy_exc})"
-            if direct_exc
-            else f"SOAP proxy call failed: {last_proxy_exc}"
+            f"SOAP upstream unavailable (direct: {_fmt_exc(direct_exc)}, proxies: {proxy_err_str})"
+            if direct_exc is not None
+            else f"SOAP proxy call failed: {proxy_err_str}"
         )
         raise IettApiError(err_msg)
 
@@ -524,7 +577,7 @@ class SoapRouteManager:
                 direct_exc = exc
                 logger.warning(
                     "Direct GET failed (%s); attempting proxy pool fallback.",
-                    type(exc).__name__,
+                    _fmt_exc(exc),
                 )
 
         # Mode 3: Proxy pool fallback (reuses shared endpoint health & per-proxy pacing)
@@ -572,14 +625,33 @@ class SoapRouteManager:
             except ResponseTooLargeError:
                 ep.mark_success()
                 raise
-            except aiohttp.ClientHttpProxyError as proxy_exc:
+            except (
+                aiohttp.ClientHttpProxyError,
+                aiohttp.ClientProxyConnectionError,
+                aiohttp.ClientConnectorError,
+                aiohttp.ConnectionTimeoutError,
+            ) as proxy_exc:
                 cooldown = ep.mark_failure()
                 excluded_urls.add(ep.url)
                 last_proxy_exc = proxy_exc
                 logger.warning(
                     "Proxy %s GET tunnel failed (%s). Marked degraded for %.0fs; trying next proxy.",
                     ep.url,
-                    proxy_exc,
+                    _fmt_exc(proxy_exc),
+                    cooldown,
+                )
+            except (
+                aiohttp.ServerTimeoutError,
+                aiohttp.ServerDisconnectedError,
+                asyncio.TimeoutError,
+            ) as upstream_exc:
+                cooldown = ep.mark_upstream_timeout()
+                excluded_urls.add(ep.url)
+                last_proxy_exc = upstream_exc
+                logger.warning(
+                    "Proxy %s GET upstream timeout/disconnect (%s). Short cooldown %.0fs; trying next proxy.",
+                    ep.url,
+                    _fmt_exc(upstream_exc),
                     cooldown,
                 )
             except aiohttp.ClientResponseError as resp_exc:
@@ -603,16 +675,17 @@ class SoapRouteManager:
                 logger.warning(
                     "Proxy %s GET failed (%s). Marked degraded for %.0fs; trying next proxy.",
                     ep.url,
-                    type(proxy_exc).__name__,
+                    _fmt_exc(proxy_exc),
                     cooldown,
                 )
 
         from app.services.iett_client import IettApiError
 
+        proxy_err_str = _fmt_exc(last_proxy_exc) if last_proxy_exc is not None else "None"
         err_msg = (
-            f"HTTP GET upstream unavailable (direct: {direct_exc}, proxies: {last_proxy_exc})"
-            if direct_exc
-            else f"HTTP GET proxy call failed: {last_proxy_exc}"
+            f"HTTP GET upstream unavailable (direct: {_fmt_exc(direct_exc)}, proxies: {proxy_err_str})"
+            if direct_exc is not None
+            else f"HTTP GET proxy call failed: {proxy_err_str}"
         )
         raise IettApiError(err_msg)
 
