@@ -452,10 +452,35 @@ class TestCacheInfoAndStrictForceRefresh:
             patch("app.routers.routes.IettClient", return_value=mock_route_iett),
             patch(
                 "app.routers.routes.ntcapi_client.get_route_metadata",
-                new=AsyncMock(return_value=[]),
+                new=AsyncMock(
+                    return_value=[
+                        {
+                            "variant_code": "15F_G_D0",
+                            "direction": 0,
+                            "direction_name": "BEYKOZ - KADIKÖY",
+                            "full_name": "0 BEYKOZ - KADIKÖY Gidiş",
+                            "depar_no": 0,
+                            "hat_id": 15,
+                        }
+                    ]
+                ),
             ),
             patch(
-                "app.routers.routes.ntcapi_client.get_route_stops", new=AsyncMock(return_value=[])
+                "app.routers.routes.ntcapi_client.get_route_stops",
+                new=AsyncMock(
+                    return_value=[
+                        {
+                            "route_code": "15F_G_D0",
+                            "stop_code": "260211",
+                            "stop_name": "KAVACIK SAPAĞI",
+                            "sequence": 1,
+                            "lat": 41.089,
+                            "lon": 29.088,
+                            "district": "Beykoz",
+                            "direction_letter": "G",
+                        }
+                    ]
+                ),
             ),
         ):
             r2 = client.post(

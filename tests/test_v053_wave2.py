@@ -557,3 +557,74 @@ def test_fleet_meta_partial_or_empty_respects_startup_grace(client: TestClient) 
                 delattr(app.state, "start_time")
         else:
             app.state.start_time = prev_start
+
+
+@pytest.mark.asyncio
+async def test_production_stdout_formatter_emits_pure_parseable_json_for_watchdog_incidents() -> (
+    None
+):
+    """Production _AppStdoutHandler must emit pure single-line JSON without LEVEL:NAME: prefixes."""
+    import io
+
+    from app.main import (
+        _AppStdoutHandler,
+        _configure_app_stdout_logging,
+        _is_console_stream_handler,
+    )
+
+    app_logger = logging.getLogger("app")
+    root_logger = logging.getLogger()
+    orig_app_handlers = list(app_logger.handlers)
+    orig_root_handlers = list(root_logger.handlers)
+    orig_app_level = app_logger.level
+    try:
+        app_logger.handlers.clear()
+        root_logger.handlers = [
+            h for h in root_logger.handlers if not _is_console_stream_handler(h)
+        ]
+        app_logger.setLevel(logging.NOTSET)
+        _configure_app_stdout_logging()
+
+        stdout_handlers = [h for h in app_logger.handlers if isinstance(h, _AppStdoutHandler)]
+        assert len(stdout_handlers) == 1
+        buf = io.StringIO()
+        stdout_handlers[0].setStream(buf)
+
+        monitor = WatchdogMonitor(RingBufferLogHandler(maxlen=50), reporter=TelegramReporter())
+        fake_app = _make_fake_app(uptime_s=600.0)
+        stale_time = datetime.now(timezone.utc) - timedelta(seconds=3600)
+        fresh_time = datetime.now(timezone.utc) - timedelta(seconds=10)
+        now_m = time.monotonic()
+
+        with (
+            patch.object(settings, "enable_telegram_reporter", False),
+            patch.object(settings, "watchdog_fleet_stale_seconds", 1800),
+            patch("app.deps.get_fleet_updated_at", return_value=stale_time),
+            patch("app.deps.get_fleet_snapshot", return_value=[{"kapino": "C-1"}]),
+        ):
+            await monitor.check_once(fake_app, now_mono=now_m)
+
+        with (
+            patch.object(settings, "enable_telegram_reporter", False),
+            patch.object(settings, "watchdog_fleet_stale_seconds", 1800),
+            patch("app.deps.get_fleet_updated_at", return_value=fresh_time),
+            patch("app.deps.get_fleet_snapshot", return_value=[{"kapino": "C-1"}]),
+        ):
+            await monitor.check_once(fake_app, now_mono=now_m + 60.0)
+
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        assert len(lines) == 2
+        opened = json.loads(lines[0])
+        recovered = json.loads(lines[1])
+        assert opened["event"] == "watchdog_incident"
+        assert opened["state"] == "opened"
+        assert opened["level"] == "error"
+        assert opened["logger"] == "app.services.watchdog"
+        assert recovered["event"] == "watchdog_incident"
+        assert recovered["state"] == "recovered"
+        assert recovered["level"] == "info"
+        assert recovered["logger"] == "app.services.watchdog"
+    finally:
+        app_logger.handlers = orig_app_handlers
+        root_logger.handlers = orig_root_handlers
+        app_logger.setLevel(orig_app_level)

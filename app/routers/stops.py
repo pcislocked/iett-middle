@@ -1264,9 +1264,8 @@ async def get_stop_info(
 async def invalidate_and_refresh_stop(dcode: str) -> dict[str, Any]:
     """Atomically invalidate RAM caches for *dcode*, fetch fresh upstream data, and update stops.db + deps.
 
-    Preserves existing ``stops.db`` rows if upstream calls fail mid-refresh; on upstream success,
-    atomically updates ``stops.db`` and refreshes ``deps.py`` (``_stop_by_code``, ``_stop_index``,
-    ``_stop_search_entries``, and ``_stop_grid``).
+    Requires both stop physical info and stop detail to refresh cleanly from upstream before
+    committing ``stops.db`` updates or reporting ``refreshed``.
     """
     dcode = dcode.strip()
 
@@ -1278,7 +1277,6 @@ async def invalidate_and_refresh_stop(dcode: str) -> dict[str, Any]:
     ):
         await cache_delete(ram_key)
 
-    refreshed_any = False
     last_exc: Exception | None = None
     fresh_info: dict[str, Any] | None = None
     fresh_detail: dict[str, Any] | None = None
@@ -1290,24 +1288,29 @@ async def invalidate_and_refresh_stop(dcode: str) -> dict[str, Any]:
     if _has_stop_info_fields(info):
         assert info is not None
         fresh_info = info
-        await cache_set(f"stop:info:{dcode}", info, 86400, stale_ttl=86400 * 2)
-        refreshed_any = True
 
     client = IettClient(get_session())
     try:
         detail = await client.get_stop_detail(dcode)
         if detail is not None:
             fresh_detail = detail.model_dump()
-            await cache_set(
-                f"stops:detail:{dcode}",
-                fresh_detail,
-                settings.cache_ttl_stops,
-                stale_ttl=settings.cache_stale_ttl,
-            )
-            refreshed_any = True
     except Exception as exc:
         last_exc = exc
         logger.warning("Stop force-refresh detail failed for %s: %s", dcode, exc)
+
+    if fresh_info is None or fresh_detail is None:
+        raise HTTPException(
+            status_code=502,
+            detail="Durak önbelleği upstream servislerden tam olarak yenilenemedi.",
+        ) from last_exc
+
+    await cache_set(f"stop:info:{dcode}", fresh_info, 86400, stale_ttl=86400 * 2)
+    await cache_set(
+        f"stops:detail:{dcode}",
+        fresh_detail,
+        settings.cache_ttl_stops,
+        stale_ttl=settings.cache_stale_ttl,
+    )
 
     try:
         route_codes = await client.get_routes_at_stop(dcode)
@@ -1321,12 +1324,6 @@ async def invalidate_and_refresh_stop(dcode: str) -> dict[str, Any]:
             )
     except Exception as exc:
         logger.debug("Stop force-refresh routes skipped for %s: %s", dcode, exc)
-
-    if not refreshed_any:
-        raise HTTPException(
-            status_code=502,
-            detail="Durak önbelleği upstream servislerden yenilenemedi.",
-        ) from last_exc
 
     merged: dict[str, Any] = {"stop_code": dcode}
     if fresh_detail:

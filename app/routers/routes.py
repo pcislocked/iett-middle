@@ -1189,9 +1189,10 @@ async def get_route_info(
 async def invalidate_and_refresh_route(hat_kodu: str) -> dict[str, Any]:
     """Atomically invalidate RAM caches for *hat_kodu*, fetch fresh upstream data, and swap routes.db.
 
-    Preserves existing ``routes.db`` rows if upstream calls fail mid-refresh; on upstream success,
-    replaces ``route_variants`` and ``route_stops`` in a single SQLite transaction (purging removed
-    variants/stops) and refreshes ``route_cache`` O(1) mirrors + ``deps.py`` route-name memory.
+    Requires all three core upstream sections (``metadata``, ``stops``, and ``info``) to succeed
+    before reporting ``refreshed`` or committing to ``routes.db``. If any core section fails upstream,
+    existing ``routes.db`` rows remain preserved as fallback and HTTP 502 is raised without consuming
+    the 1-hour global route cooldown.
     """
     hat_kodu = _normalize_hat_kodu(hat_kodu)
 
@@ -1205,8 +1206,10 @@ async def invalidate_and_refresh_route(hat_kodu: str) -> dict[str, Any]:
         await cache_delete(ram_key)
     await cache_delete_prefix(f"routes:schedule:{hat_kodu}")
 
-    refreshed_any = False
     last_exc: Exception | None = None
+    meta_failed = False
+    stops_failed = False
+    info_failed = False
     fresh_meta: list[dict[str, Any]] = []
     fresh_stops: list[dict[str, Any]] = []
     fresh_info: dict[str, Any] | None = None
@@ -1220,10 +1223,12 @@ async def invalidate_and_refresh_route(hat_kodu: str) -> dict[str, Any]:
         )
         if meta:
             fresh_meta = meta
-            refreshed_any = True
+        else:
+            meta_failed = True
     except ExternalNtcApiBudgetError:
         raise
     except Exception as exc:
+        meta_failed = True
         last_exc = exc
         logger.warning("Route force-refresh metadata failed for %s: %s", hat_kodu, exc)
 
@@ -1236,40 +1241,48 @@ async def invalidate_and_refresh_route(hat_kodu: str) -> dict[str, Any]:
         )
         if stops:
             fresh_stops = stops
-            refreshed_any = True
+        else:
+            stops_failed = True
     except ExternalNtcApiBudgetError:
         raise
     except Exception as exc:
+        stops_failed = True
         last_exc = exc
         logger.warning("Route force-refresh stops failed for %s: %s", hat_kodu, exc)
 
     try:
         fresh_info = await _fetch_route_info_upstream(hat_kodu)
-        await cache_set(f"route:info:{hat_kodu}", fresh_info, 86400, stale_ttl=86400 * 2)
-        refreshed_any = True
     except Exception as exc:
+        info_failed = True
         last_exc = exc
         logger.warning("Route force-refresh info failed for %s: %s", hat_kodu, exc)
 
-    if not refreshed_any:
+    if (
+        meta_failed
+        or stops_failed
+        or info_failed
+        or not fresh_meta
+        or not fresh_stops
+        or fresh_info is None
+    ):
         raise HTTPException(
             status_code=502,
-            detail="Hat önbelleği upstream servislerden yenilenemedi.",
+            detail="Hat önbelleği upstream servislerden tam olarak yenilenemedi.",
         ) from last_exc
+
+    await cache_set(f"route:info:{hat_kodu}", fresh_info, 86400, stale_ttl=86400 * 2)
 
     stops_for_disk = (
         fresh_stops
-        if fresh_stops
-        and not any(s.get("latitude") is None or s.get("longitude") is None for s in fresh_stops)
+        if not any(s.get("latitude") is None or s.get("longitude") is None for s in fresh_stops)
         else None
     )
-    if fresh_meta or stops_for_disk:
-        await asyncio.to_thread(
-            route_cache.replace_route_data,
-            hat_kodu,
-            variants=fresh_meta or None,
-            stops=stops_for_disk,
-        )
+    await asyncio.to_thread(
+        route_cache.replace_route_data,
+        hat_kodu,
+        variants=fresh_meta,
+        stops=stops_for_disk,
+    )
 
     if fresh_meta:
         raw_name = next(

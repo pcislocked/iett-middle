@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import hmac
+import json
 import logging
 import sys
 import time
@@ -123,6 +124,24 @@ class _AppStdoutHandler(logging.StreamHandler):  # type: ignore[type-arg]
     """Marker StreamHandler emitting `app.*` INFO records to container stdout."""
 
 
+class _StructuredStdoutFormatter(logging.Formatter):
+    """Emit pure single-line JSON when the log message is a JSON object, else LEVEL:NAME:MSG."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        msg = record.getMessage()
+        stripped = msg.strip()
+        if stripped.startswith("{") and stripped.endswith("}") and "\n" not in stripped:
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    parsed.setdefault("level", record.levelname.lower())
+                    parsed.setdefault("logger", record.name)
+                    return json.dumps(parsed, ensure_ascii=False)
+            except Exception:
+                pass
+        return super().format(record)
+
+
 def _is_console_stream_handler(handler: logging.Handler) -> bool:
     if isinstance(handler, _AppStdoutHandler):
         return True
@@ -132,7 +151,7 @@ def _is_console_stream_handler(handler: logging.Handler) -> bool:
 
 
 def _configure_app_stdout_logging() -> None:
-    """Ensure `app.*` INFO logs (e.g. home_bundle_complete) reach stdout without duplicating."""
+    """Ensure `app.*` INFO logs (e.g. home_bundle_complete, watchdog_incident) reach stdout."""
     app_logger = logging.getLogger("app")
     if app_logger.level == logging.NOTSET or app_logger.level > logging.INFO:
         app_logger.setLevel(logging.INFO)
@@ -143,7 +162,7 @@ def _configure_app_stdout_logging() -> None:
     if not has_stream:
         handler = _AppStdoutHandler(sys.stdout)
         handler.setLevel(logging.INFO)
-        handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+        handler.setFormatter(_StructuredStdoutFormatter("%(levelname)s:%(name)s:%(message)s"))
         app_logger.addHandler(handler)
 
 

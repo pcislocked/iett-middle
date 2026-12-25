@@ -518,3 +518,145 @@ class TestSqliteWalNoSelect1AndReconnect:
             stop_cache.close_all_connections()
             vehicle_cache.close_all_connections()
             route_cache.close_all_connections()
+
+
+class TestForceRefreshPartialFailureAndAuthGuardrails:
+    def test_partial_route_refresh_fails_502_without_burning_cooldown_or_wiping_disk(
+        self, client, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.services import ntcapi_client, refresh_guard
+        from app.services.iett_client import IettApiError
+
+        route_cache.upsert_route_variants(
+            "500T",
+            [
+                {
+                    "variant_code": "500T_G_D0",
+                    "direction": 0,
+                    "direction_name": "EXISTING DISK VARIANT",
+                    "full_name": "0 EXISTING DISK VARIANT",
+                    "depar_no": 0,
+                    "hat_id": 500,
+                }
+            ],
+        )
+        route_cache.upsert_route_stops(
+            "500T",
+            [
+                {
+                    "route_code": "500T_G_D0",
+                    "direction": "G",
+                    "sequence": 1,
+                    "stop_code": "301341",
+                    "stop_name": "EXISTING DISK STOP",
+                    "latitude": 41.084,
+                    "longitude": 29.007,
+                }
+            ],
+        )
+
+        # Only scrape_route_info succeeds while metadata and stops fail upstream
+        partial_iett = MagicMock()
+        partial_iett.scrape_route_info = AsyncMock(
+            return_value={
+                "hat_kodu": "500T",
+                "trip_duration_min": 110,
+                "hat_tipi": "NORMAL",
+                "tarife": "ÇİFT BİLET",
+            }
+        )
+        partial_iett.get_route_metadata = AsyncMock(side_effect=IettApiError("soap down"))
+        partial_iett.get_route_stops_soap = AsyncMock(side_effect=IettApiError("soap down"))
+        partial_iett.get_route_stops = AsyncMock(side_effect=IettApiError("html down"))
+
+        deps.limiter.reset()
+        with (
+            patch("app.routers.routes.get_session", return_value=MagicMock()),
+            patch("app.routers.routes.IettClient", return_value=partial_iett),
+            patch(
+                "app.routers.routes.ntcapi_client.get_route_metadata",
+                new=AsyncMock(side_effect=ntcapi_client.NtcApiError("ntc down")),
+            ),
+            patch(
+                "app.routers.routes.ntcapi_client.get_route_stops",
+                new=AsyncMock(side_effect=ntcapi_client.NtcApiError("ntc down")),
+            ),
+        ):
+            resp = client.post("/v1/routes/500T/cache/refresh")
+
+        assert resp.status_code == 502
+        # Existing routes.db fallback rows remain untouched
+        assert len(route_cache.get_route_variants("500T")) == 1
+        assert len(route_cache.get_route_stops("500T")) == 1
+        # Cooldown was NOT burned
+        assert refresh_guard.get_entity_cooldown_remaining("route:500T") == 0
+
+    def test_replace_route_data_empty_section_preserves_existing_disk_fallback(self) -> None:
+        route_cache.upsert_route_variants(
+            "14M",
+            [
+                {
+                    "variant_code": "14M_G_D0",
+                    "direction": 0,
+                    "direction_name": "KADIKÖY - YENİ CAMİİ",
+                    "full_name": "0 KADIKÖY - YENİ CAMİİ",
+                    "depar_no": 0,
+                    "hat_id": 14,
+                }
+            ],
+        )
+        route_cache.upsert_route_stops(
+            "14M",
+            [
+                {
+                    "route_code": "14M_G_D0",
+                    "direction": "G",
+                    "sequence": 1,
+                    "stop_code": "220731",
+                    "stop_name": "YENİ CAMİİ",
+                    "latitude": 41.08,
+                    "longitude": 29.07,
+                }
+            ],
+        )
+
+        # Passing empty stops=[] preserves existing route_stops while updating variants
+        route_cache.replace_route_data(
+            "14M",
+            variants=[
+                {
+                    "variant_code": "14M_G_D0",
+                    "direction": 0,
+                    "direction_name": "KADIKÖY - YENİ CAMİİ GÜNCEL",
+                    "full_name": "0 KADIKÖY - YENİ CAMİİ GÜNCEL",
+                    "depar_no": 0,
+                    "hat_id": 140,
+                }
+            ],
+            stops=[],
+        )
+        assert (
+            route_cache.get_route_variants("14M")[0]["direction_name"]
+            == "KADIKÖY - YENİ CAMİİ GÜNCEL"
+        )
+        assert len(route_cache.get_route_stops("14M")) == 1
+
+    def test_cache_refresh_endpoints_blocked_for_external_or_unauthenticated_callers(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from starlette.testclient import TestClient
+
+        from app.main import app
+
+        monkeypatch.setattr(settings, "require_pwa_client_header", True)
+        monkeypatch.setattr(settings, "require_same_origin_browser_signal", True)
+        monkeypatch.setattr(settings, "enable_external_api_surface", True)
+
+        raw_client = TestClient(app)
+        for path in ("/v1/routes/500T/cache/refresh", "/v1/stops/260211/cache/refresh"):
+            # Missing PWA headers
+            r_no_hdr = raw_client.post(path)
+            assert r_no_hdr.status_code in (401, 403)
+            # External bearer/API key attempt without PWA origin/header
+            r_ext = raw_client.post(path, headers={"X-API-Key": "ext-test-key"})
+            assert r_ext.status_code in (401, 403)
