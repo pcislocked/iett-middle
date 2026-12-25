@@ -6,13 +6,16 @@ import logging
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from app.config import settings
 from app.utils.search_normalize import compact_key, score_match, tokenize, turkish_upper
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 _local = threading.local()
 _init_lock = threading.Lock()
@@ -178,6 +181,37 @@ def get_db_connection() -> sqlite3.Connection:
         return new_conn
 
 
+def _drop_local_connection() -> None:
+    conn = getattr(_local, "conn", None)
+    _local.conn = None
+    _local.conn_gen = -1
+    if conn is not None:
+        with _init_lock:
+            _all_conns.discard(conn)
+            if conn is not _primary_conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def _execute_with_reconnect(fn: Callable[[sqlite3.Connection], _T], *, write: bool = False) -> _T:
+    """Execute a SQLite operation, reconnecting once on sqlite3.Error without per-call SELECT 1."""
+    for attempt in range(2):
+        conn = get_db_connection()
+        try:
+            if write or _is_memory:
+                with _write_lock:
+                    return fn(conn)
+            return fn(conn)
+        except sqlite3.Error:
+            if attempt == 0:
+                _drop_local_connection()
+                continue
+            raise
+    raise RuntimeError("unreachable")  # pragma: no cover
+
+
 def close_connection() -> None:
     """Close and release all active SQLite connections across worker threads."""
     global _primary_conn, _initialized, _is_memory, _active_path, _fallback_reason, _conn_gen
@@ -210,19 +244,21 @@ def close_connection() -> None:
         _fallback_reason = None
 
 
+close_all_connections = close_connection
+
+
 def get_cache_info() -> dict[str, Any]:
     """Return read-only diagnostics for the persistent stop SQLite cache."""
-    conn = get_db_connection()
+
+    def _op(conn: sqlite3.Connection) -> int:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM stop_cache;").fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    count = _execute_with_reconnect(_op, write=False)
     with _init_lock:
         is_mem = _is_memory
         active_path = _active_path
         fallback_reason = _fallback_reason
-    if is_mem:
-        with _write_lock:
-            row = conn.execute("SELECT COUNT(*) AS cnt FROM stop_cache;").fetchone()
-    else:
-        row = conn.execute("SELECT COUNT(*) AS cnt FROM stop_cache;").fetchone()
-    count = int(row["cnt"]) if row is not None else 0
     return {
         "configured_path": settings.stop_cache_path,
         "active_path": active_path or (":memory:" if is_mem else settings.stop_cache_path),
@@ -233,9 +269,11 @@ def get_cache_info() -> dict[str, Any]:
 
 
 def clear_cache() -> None:
-    conn = get_db_connection()
-    with _write_lock, conn:
-        conn.execute("DELETE FROM stop_cache;")
+    def _op(conn: sqlite3.Connection) -> None:
+        with conn:
+            conn.execute("DELETE FROM stop_cache;")
+
+    _execute_with_reconnect(_op, write=True)
 
 
 def _clean_direction(direction: str | None) -> str | None:
@@ -314,24 +352,26 @@ def upsert_stop(
     engelli_val = engelli_kullanim.strip() if engelli_kullanim else None
     now = time.time()
 
-    conn = get_db_connection()
-    with _write_lock, conn:
-        conn.execute(
-            _UPSERT_SQL,
-            (
-                code,
-                name,
-                latitude,
-                longitude,
-                dist_val,
-                dir_val,
-                fiziki_val,
-                akilli_val,
-                tipi_val,
-                engelli_val,
-                now,
-            ),
-        )
+    def _op(conn: sqlite3.Connection) -> None:
+        with conn:
+            conn.execute(
+                _UPSERT_SQL,
+                (
+                    code,
+                    name,
+                    latitude,
+                    longitude,
+                    dist_val,
+                    dir_val,
+                    fiziki_val,
+                    akilli_val,
+                    tipi_val,
+                    engelli_val,
+                    now,
+                ),
+            )
+
+    _execute_with_reconnect(_op, write=True)
 
 
 def upsert_stops_batch(items: list[dict[str, Any]]) -> None:
@@ -390,9 +430,12 @@ def upsert_stops_batch(items: list[dict[str, Any]]) -> None:
         return
 
     try:
-        conn = get_db_connection()
-        with _write_lock, conn:
-            conn.executemany(_UPSERT_SQL, rows)
+
+        def _op(conn: sqlite3.Connection) -> None:
+            with conn:
+                conn.executemany(_UPSERT_SQL, rows)
+
+        _execute_with_reconnect(_op, write=True)
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to upsert stop cache batch: %s", exc)
 
@@ -401,26 +444,24 @@ def get_stop(stop_code: str) -> dict[str, Any] | None:
     code = stop_code.strip()
     if not code:
         return None
-    conn = get_db_connection()
     sql = f"SELECT {_SELECT_COLS} FROM stop_cache WHERE stop_code = ? LIMIT 1;"
-    if _is_memory:
-        with _write_lock:
-            row = conn.execute(sql, (code,)).fetchone()
-    else:
-        row = conn.execute(sql, (code,)).fetchone()
+
+    def _op(conn: sqlite3.Connection) -> sqlite3.Row | None:
+        return conn.execute(sql, (code,)).fetchone()
+
+    row = _execute_with_reconnect(_op, write=False)
     if not row:
         return None
     return _row_to_stop_dict(row)
 
 
 def get_all_stops() -> list[dict[str, Any]]:
-    conn = get_db_connection()
     sql = f"SELECT {_SELECT_COLS} FROM stop_cache;"
-    if _is_memory:
-        with _write_lock:
-            rows = conn.execute(sql).fetchall()
-    else:
-        rows = conn.execute(sql).fetchall()
+
+    def _op(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+        return conn.execute(sql).fetchall()
+
+    rows = _execute_with_reconnect(_op, write=False)
     return [_row_to_stop_dict(row) for row in rows]
 
 
@@ -430,7 +471,6 @@ def search_stops(query: str, limit: int = 20) -> list[dict[str, Any]]:
     if not q_compact:
         return []
     q_tokens = tokenize(q)
-    conn = get_db_connection()
 
     token_clauses = " AND ".join("(c_code LIKE ? OR c_name LIKE ?)" for _ in q_tokens)
     where_sql = f"c_code LIKE ? OR c_name LIKE ? OR ({token_clauses})"
@@ -449,11 +489,11 @@ def search_stops(query: str, limit: int = 20) -> list[dict[str, Any]]:
         FROM folded
         WHERE {where_sql};
     """
-    if _is_memory:
-        with _write_lock:
-            rows = conn.execute(sql, params).fetchall()
-    else:
-        rows = conn.execute(sql, params).fetchall()
+
+    def _op(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+        return conn.execute(sql, params).fetchall()
+
+    rows = _execute_with_reconnect(_op, write=False)
 
     items = [_row_to_stop_dict(row) for row in rows]
     scored = []

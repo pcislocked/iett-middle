@@ -216,6 +216,19 @@ def get_route_name_in_memory(route_code: str) -> str | None:
     return _route_name_cache.get(route_code.strip().upper())
 
 
+def update_route_name_in_memory(route_code: str, name: str | None) -> None:
+    """Update or clear a route's in-memory display name mirror."""
+    if not route_code:
+        return
+    key = route_code.strip().upper()
+    cleaned = name.strip() if isinstance(name, str) else ""
+    if cleaned:
+        if len(_route_name_cache) < 5000 or key in _route_name_cache:
+            _route_name_cache[key] = cleaned
+    else:
+        _route_name_cache.pop(key, None)
+
+
 def get_fleet_snapshot() -> list[dict[str, Any]]:
     """Return current fleet as a list of dicts (thread-safe read)."""
     return list(_fleet.values())
@@ -936,8 +949,32 @@ def clear_stop_store() -> None:
     _full_stop_catalog_loaded = False
 
 
-def record_stops_batch(items: list[dict[str, Any]], persist: bool = True) -> None:
-    """Record discovered stops into in-memory store and persist asynchronously to SQLite stop cache."""
+def _remove_from_stop_grid(stop_code: str, lat: float, lon: float) -> None:
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        return
+    cell = _grid_cell(lat, lon)
+    bucket = _stop_grid.get(cell)
+    if not bucket:
+        return
+    kept = [item for item in bucket if item[4].get("stop_code") != stop_code]
+    if kept:
+        _stop_grid[cell] = kept
+    else:
+        _stop_grid.pop(cell, None)
+
+
+def record_stops_batch(
+    items: list[dict[str, Any]],
+    persist: bool = True,
+    *,
+    force_update: bool = False,
+) -> None:
+    """Record discovered stops into in-memory store and persist asynchronously to SQLite stop cache.
+
+    When *force_update* is True (e.g. manual force-refresh), non-empty incoming fields overwrite
+    existing in-memory fields, refresh search keys, and relocate the stop in ``_stop_grid`` if
+    coordinates changed.
+    """
     global _stop_index_updated_at  # noqa: PLW0603
     if not items:
         return
@@ -980,38 +1017,56 @@ def record_stops_batch(items: list[dict[str, Any]], persist: bool = True) -> Non
 
         existing = _stop_by_code.get(code)
         if existing:
-            had_coords = (
-                existing.get("latitude") is not None and existing.get("longitude") is not None
-            )
-            if not existing.get("stop_name") and name:
+            old_lat = existing.get("latitude")
+            old_lon = existing.get("longitude")
+            had_coords = old_lat is not None and old_lon is not None
+
+            if name and (force_update or not existing.get("stop_name")):
                 existing["stop_name"] = name
                 _index_stop_search_entry(code, existing)
             elif not name and existing.get("stop_name"):
                 cleaned["stop_name"] = existing["stop_name"]
 
-            if existing.get("latitude") is None and cleaned["latitude"] is not None:
+            if cleaned["latitude"] is not None and (
+                force_update or existing.get("latitude") is None
+            ):
                 existing["latitude"] = cleaned["latitude"]
-            if existing.get("longitude") is None and cleaned["longitude"] is not None:
+            if cleaned["longitude"] is not None and (
+                force_update or existing.get("longitude") is None
+            ):
                 existing["longitude"] = cleaned["longitude"]
-            if not existing.get("district") and cleaned["district"]:
+            if cleaned["district"] and (force_update or not existing.get("district")):
                 existing["district"] = cleaned["district"]
-            if not existing.get("direction") and cleaned["direction"]:
+            if cleaned["direction"] and (force_update or not existing.get("direction")):
                 existing["direction"] = cleaned["direction"]
-            if not existing.get("fiziki_durum") and cleaned["fiziki_durum"]:
+            if cleaned["fiziki_durum"] and (force_update or not existing.get("fiziki_durum")):
                 existing["fiziki_durum"] = cleaned["fiziki_durum"]
-            if existing.get("akilli_durak") is None and cleaned["akilli_durak"] is not None:
+            if cleaned["akilli_durak"] is not None and (
+                force_update or existing.get("akilli_durak") is None
+            ):
                 existing["akilli_durak"] = cleaned["akilli_durak"]
-            if not existing.get("durak_tipi") and cleaned["durak_tipi"]:
+            if cleaned["durak_tipi"] and (force_update or not existing.get("durak_tipi")):
                 existing["durak_tipi"] = cleaned["durak_tipi"]
-            if not existing.get("engelli_kullanim") and cleaned["engelli_kullanim"]:
+            if cleaned["engelli_kullanim"] and (
+                force_update or not existing.get("engelli_kullanim")
+            ):
                 existing["engelli_kullanim"] = cleaned["engelli_kullanim"]
 
-            if (
-                not had_coords
-                and existing.get("latitude") is not None
-                and existing.get("longitude") is not None
-            ):
+            new_lat = existing.get("latitude")
+            new_lon = existing.get("longitude")
+            has_coords = new_lat is not None and new_lon is not None
+            if not had_coords and has_coords:
                 _stop_index.append(existing)
+                _add_to_stop_grid(existing)
+                _stop_index_updated_at = datetime.now(UTC)
+            elif (
+                force_update
+                and old_lat is not None
+                and old_lon is not None
+                and has_coords
+                and (old_lat != new_lat or old_lon != new_lon)
+            ):
+                _remove_from_stop_grid(code, float(old_lat), float(old_lon))
                 _add_to_stop_grid(existing)
                 _stop_index_updated_at = datetime.now(UTC)
         else:

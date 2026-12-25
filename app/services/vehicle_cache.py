@@ -7,12 +7,15 @@ import re
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 DB_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "vehicles.db"
 
@@ -67,24 +70,30 @@ def _init_vehicle_schema(conn: sqlite3.Connection, *, is_memory: bool) -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_vc_clean_plate ON vehicle_cache(clean_plate);")
 
 
+def _drop_local_connection() -> None:
+    conn = getattr(_local, "conn", None)
+    _local.conn = None
+    _local.conn_gen = -1
+    if conn is not None:
+        with _init_lock:
+            _all_conns.discard(conn)
+            if conn is not _primary_conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
 def get_db_connection() -> sqlite3.Connection:
     global _primary_conn, _initialized, _is_memory, _active_path, _fallback_reason
     conn = getattr(_local, "conn", None)
     if conn is not None and getattr(_local, "conn_gen", -1) == _conn_gen:
-        try:
-            conn.execute("SELECT 1;")
-            return conn
-        except Exception:
-            conn = None
+        return conn
 
     with _init_lock:
         conn = getattr(_local, "conn", None)
         if conn is not None and getattr(_local, "conn_gen", -1) == _conn_gen:
-            try:
-                conn.execute("SELECT 1;")
-                return conn
-            except Exception:
-                conn = None
+            return conn
 
         db_target = settings.vehicle_cache_path
         if not _initialized:
@@ -167,6 +176,23 @@ def get_db_connection() -> sqlite3.Connection:
         return new_conn
 
 
+def _execute_with_reconnect(fn: Callable[[sqlite3.Connection], _T], *, write: bool = False) -> _T:
+    """Execute a SQLite operation, reconnecting once on sqlite3.Error without per-call SELECT 1."""
+    for attempt in range(2):
+        conn = get_db_connection()
+        try:
+            if write or _is_memory:
+                with _write_lock:
+                    return fn(conn)
+            return fn(conn)
+        except sqlite3.Error:
+            if attempt == 0:
+                _drop_local_connection()
+                continue
+            raise
+    raise RuntimeError("unreachable")  # pragma: no cover
+
+
 def close_connection() -> None:
     """Close and release all active SQLite connections across worker threads."""
     global _primary_conn, _initialized, _is_memory, _active_path, _fallback_reason, _conn_gen
@@ -199,19 +225,21 @@ def close_connection() -> None:
         _fallback_reason = None
 
 
+close_all_connections = close_connection
+
+
 def get_cache_info() -> dict[str, Any]:
     """Return read-only diagnostics for the persistent vehicle SQLite cache."""
-    conn = get_db_connection()
+
+    def _op(conn: sqlite3.Connection) -> int:
+        row = conn.execute("SELECT COUNT(*) AS cnt FROM vehicle_cache;").fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    count = _execute_with_reconnect(_op, write=False)
     with _init_lock:
         is_mem = _is_memory
         active_path = _active_path
         fallback_reason = _fallback_reason
-    if is_mem:
-        with _write_lock:
-            row = conn.execute("SELECT COUNT(*) AS cnt FROM vehicle_cache;").fetchone()
-    else:
-        row = conn.execute("SELECT COUNT(*) AS cnt FROM vehicle_cache;").fetchone()
-    count = int(row["cnt"]) if row is not None else 0
     return {
         "configured_path": settings.vehicle_cache_path,
         "active_path": active_path or (":memory:" if is_mem else settings.vehicle_cache_path),
@@ -222,9 +250,11 @@ def get_cache_info() -> dict[str, Any]:
 
 
 def clear_cache() -> None:
-    conn = get_db_connection()
-    with _write_lock, conn:
-        conn.execute("DELETE FROM vehicle_cache;")
+    def _op(conn: sqlite3.Connection) -> None:
+        with conn:
+            conn.execute("DELETE FROM vehicle_cache;")
+
+    _execute_with_reconnect(_op, write=True)
 
 
 def upsert_vehicle(
@@ -240,32 +270,34 @@ def upsert_vehicle(
     now = time.time()
     hash_ts = now if hash_value else None
 
-    conn = get_db_connection()
-    with _write_lock, conn:
-        conn.execute(
-            """
-            INSERT INTO vehicle_cache (
-                clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
+    def _op(conn: sqlite3.Connection) -> None:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO vehicle_cache (
+                    clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(clean_kapino) DO UPDATE SET
+                    door_number = COALESCE(excluded.door_number, vehicle_cache.door_number),
+                    plate = COALESCE(excluded.plate, vehicle_cache.plate),
+                    clean_plate = COALESCE(excluded.clean_plate, vehicle_cache.clean_plate),
+                    hash_value = COALESCE(excluded.hash_value, vehicle_cache.hash_value),
+                    hash_updated_at = COALESCE(excluded.hash_updated_at, vehicle_cache.hash_updated_at),
+                    updated_at = excluded.updated_at;
+                """,
+                (
+                    clean_k,
+                    door_number.strip(),
+                    plate.strip() if plate else None,
+                    clean_p,
+                    hash_value,
+                    hash_ts,
+                    now,
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(clean_kapino) DO UPDATE SET
-                door_number = COALESCE(excluded.door_number, vehicle_cache.door_number),
-                plate = COALESCE(excluded.plate, vehicle_cache.plate),
-                clean_plate = COALESCE(excluded.clean_plate, vehicle_cache.clean_plate),
-                hash_value = COALESCE(excluded.hash_value, vehicle_cache.hash_value),
-                hash_updated_at = COALESCE(excluded.hash_updated_at, vehicle_cache.hash_updated_at),
-                updated_at = excluded.updated_at;
-            """,
-            (
-                clean_k,
-                door_number.strip(),
-                plate.strip() if plate else None,
-                clean_p,
-                hash_value,
-                hash_ts,
-                now,
-            ),
-        )
+
+    _execute_with_reconnect(_op, write=True)
 
 
 def upsert_vehicles_batch(items: list[dict[str, Any]]) -> None:
@@ -301,24 +333,26 @@ def upsert_vehicles_batch(items: list[dict[str, Any]]) -> None:
     if not rows:
         return
 
-    conn = get_db_connection()
-    with _write_lock, conn:
-        conn.executemany(
-            """
-            INSERT INTO vehicle_cache (
-                clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
+    def _op(conn: sqlite3.Connection) -> None:
+        with conn:
+            conn.executemany(
+                """
+                INSERT INTO vehicle_cache (
+                    clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(clean_kapino) DO UPDATE SET
+                    door_number = COALESCE(excluded.door_number, vehicle_cache.door_number),
+                    plate = COALESCE(excluded.plate, vehicle_cache.plate),
+                    clean_plate = COALESCE(excluded.clean_plate, vehicle_cache.clean_plate),
+                    hash_value = COALESCE(excluded.hash_value, vehicle_cache.hash_value),
+                    hash_updated_at = COALESCE(excluded.hash_updated_at, vehicle_cache.hash_updated_at),
+                    updated_at = excluded.updated_at;
+                """,
+                rows,
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(clean_kapino) DO UPDATE SET
-                door_number = COALESCE(excluded.door_number, vehicle_cache.door_number),
-                plate = COALESCE(excluded.plate, vehicle_cache.plate),
-                clean_plate = COALESCE(excluded.clean_plate, vehicle_cache.clean_plate),
-                hash_value = COALESCE(excluded.hash_value, vehicle_cache.hash_value),
-                hash_updated_at = COALESCE(excluded.hash_updated_at, vehicle_cache.hash_updated_at),
-                updated_at = excluded.updated_at;
-            """,
-            rows,
-        )
+
+    _execute_with_reconnect(_op, write=True)
 
 
 def get_vehicle(query: str) -> dict[str, Any] | None:
@@ -326,20 +360,8 @@ def get_vehicle(query: str) -> dict[str, Any] | None:
     if not clean_q:
         return None
 
-    conn = get_db_connection()
-    if _is_memory:
-        with _write_lock:
-            row = conn.execute(
-                """
-                SELECT clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
-                FROM vehicle_cache
-                WHERE clean_kapino = ? OR clean_plate = ?
-                LIMIT 1;
-                """,
-                (clean_q, clean_q),
-            ).fetchone()
-    else:
-        row = conn.execute(
+    def _op(conn: sqlite3.Connection) -> sqlite3.Row | None:
+        return conn.execute(
             """
             SELECT clean_kapino, door_number, plate, clean_plate, hash_value, hash_updated_at, updated_at
             FROM vehicle_cache
@@ -349,6 +371,7 @@ def get_vehicle(query: str) -> dict[str, Any] | None:
             (clean_q, clean_q),
         ).fetchone()
 
+    row = _execute_with_reconnect(_op, write=False)
     if row:
         return dict(row)
     return None
@@ -367,24 +390,10 @@ def search_vehicles(query: str, limit: int = 10) -> list[dict[str, Any]]:
     if not clean_q:
         return []
 
-    conn = get_db_connection()
     like_pattern = f"%{clean_q}%"
-    if _is_memory:
-        with _write_lock:
-            rows = conn.execute(
-                """
-                SELECT clean_kapino, door_number, plate, clean_plate, hash_value, updated_at
-                FROM vehicle_cache
-                WHERE clean_kapino LIKE ? OR clean_plate LIKE ?
-                ORDER BY
-                    CASE WHEN clean_kapino = ? OR clean_plate = ? THEN 0 ELSE 1 END,
-                    updated_at DESC
-                LIMIT ?;
-                """,
-                (like_pattern, like_pattern, clean_q, clean_q, limit),
-            ).fetchall()
-    else:
-        rows = conn.execute(
+
+    def _op(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+        return conn.execute(
             """
             SELECT clean_kapino, door_number, plate, clean_plate, hash_value, updated_at
             FROM vehicle_cache
@@ -397,4 +406,5 @@ def search_vehicles(query: str, limit: int = 10) -> list[dict[str, Any]]:
             (like_pattern, like_pattern, clean_q, clean_q, limit),
         ).fetchall()
 
+    rows = _execute_with_reconnect(_op, write=False)
     return [dict(r) for r in rows]

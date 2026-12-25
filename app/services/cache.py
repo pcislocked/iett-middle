@@ -31,15 +31,19 @@ def _set_cache_hit_time(val: float) -> None:
 _store: dict[str, tuple[Any, float, float, float]] = {}
 _lock = LazyLock()
 _inflight: dict[str, asyncio.Future] = {}
+_cache_gen: int = 0
+_key_gen: dict[str, int] = {}
 
 # Track hit/miss stats per namespace (first segment of key before ":")
 _hits: dict[str, int] = {}
 _misses: dict[str, int] = {}
 
-MAX_CACHE_SIZE = 10000
+# Optional runtime/test override; when None, settings.cache_max_size (default 3000) is enforced.
+MAX_CACHE_SIZE: int | None = None
 MAX_STATS_SIZE = 1000
 MAX_BG_REFRESH_TASKS = 16
 MAX_CONCURRENT_BG_REFRESH = 8
+_EXTERNAL_INFLIGHT_PREFIX = "\x00ext:"
 _EPHEMERAL_EVICTION_PREFIXES = (
     "stops:arrivals:",
     "stops:nearby:",
@@ -50,6 +54,50 @@ _EPHEMERAL_EVICTION_PREFIXES = (
 
 
 _SENSITIVE_KEY_PREFIXES = ("stops:nearby:", "stops:search:", "routes:search:")
+
+
+def _effective_max_cache_size() -> int:
+    if MAX_CACHE_SIZE is not None:
+        return max(1, int(MAX_CACHE_SIZE))
+    return max(1, int(settings.cache_max_size))
+
+
+def _current_request_surface() -> str:
+    from app.services.ntcapi_client import request_surface  # noqa: PLC0415
+
+    return request_surface.get()
+
+
+def _inflight_key(key: str, surface: str) -> str:
+    if surface == "pwa":
+        return key
+    return f"{_EXTERNAL_INFLIGHT_PREFIX}{key}"
+
+
+def _base_inflight_key(ikey: str) -> str:
+    if ikey.startswith(_EXTERNAL_INFLIGHT_PREFIX):
+        return ikey[len(_EXTERNAL_INFLIGHT_PREFIX) :]
+    return ikey
+
+
+def _detach_inflight_for_key_locked(key: str) -> None:
+    _inflight.pop(key, None)
+    _inflight.pop(f"{_EXTERNAL_INFLIGHT_PREFIX}{key}", None)
+
+
+def _prune_key_gen_locked() -> None:
+    max_entries = max(_effective_max_cache_size() * 2, 1000)
+    if len(_key_gen) <= max_entries:
+        return
+    active_inflight = {_base_inflight_key(ik) for ik in _inflight}
+    stale_keys = [k for k in _key_gen if k not in _store and k not in active_inflight]
+    for k in stale_keys:
+        _key_gen.pop(k, None)
+    if len(_key_gen) > max_entries:
+        excess = len(_key_gen) - max_entries
+        for k in list(_key_gen.keys())[:excess]:
+            if k not in active_inflight:
+                _key_gen.pop(k, None)
 
 
 def _safe_log_key(key: str) -> str:
@@ -133,9 +181,7 @@ def cache_peek_created_at(key: str) -> float | None:
     return entry[3]
 
 
-async def cache_set(
-    key: str, value: Any, ttl: int, stale_ttl: int = 0, jitter: bool = False
-) -> None:
+def _compute_ttls(ttl: int, stale_ttl: int, jitter: bool) -> tuple[float, float]:
     if ttl < 0 or stale_ttl < 0:
         raise ValueError("ttl must be >= 0")
 
@@ -147,46 +193,74 @@ async def cache_set(
         factor = random.uniform(0.85, 1.15)
         actual_ttl = actual_ttl * factor
         actual_stale = actual_stale * factor
+    return actual_ttl, actual_stale
 
-    async with _lock:
-        if len(_store) >= MAX_CACHE_SIZE:
-            # Sweep expired
-            now = time.monotonic()
-            expired = [k for k, (_, _, s_exp, _) in _store.items() if now >= s_exp]
-            for k in expired:
-                _store.pop(k, None)
 
-            # If still too large, prefer evicting short-lived dynamic entries before long-TTL metadata
-            if len(_store) >= MAX_CACHE_SIZE:
-                import itertools
-
-                evict_quota = max(1, MAX_CACHE_SIZE // 10)
-                to_remove = list(
-                    itertools.islice(
-                        (k for k in _store if k.startswith(_EPHEMERAL_EVICTION_PREFIXES)),
-                        evict_quota,
-                    )
-                )
-                if len(to_remove) < evict_quota:
-                    already = set(to_remove)
-                    needed = evict_quota - len(to_remove)
-                    to_remove.extend(
-                        itertools.islice((k for k in _store if k not in already), needed)
-                    )
-                for k in to_remove:
-                    _store.pop(k, None)
-
+def _store_put_locked(key: str, value: Any, actual_ttl: float, actual_stale: float) -> float:
+    max_size = _effective_max_cache_size()
+    if len(_store) >= max_size:
+        # Sweep expired
         now = time.monotonic()
-        now_time = time.time()
-        _store.pop(key, None)
-        _store[key] = (
-            value,
-            now + actual_ttl,
-            now + actual_ttl + actual_stale,
-            now_time,
-        )
-        if key.startswith(_DYNAMIC_PREFIXES):
-            _set_cache_hit_time(now_time)
+        expired = [k for k, (_, _, s_exp, _) in _store.items() if now >= s_exp]
+        for k in expired:
+            _store.pop(k, None)
+
+        # If still too large, prefer evicting short-lived dynamic entries before long-TTL metadata
+        if len(_store) >= max_size:
+            import itertools
+
+            evict_quota = max(1, max_size // 10)
+            to_remove = list(
+                itertools.islice(
+                    (k for k in _store if k.startswith(_EPHEMERAL_EVICTION_PREFIXES)),
+                    evict_quota,
+                )
+            )
+            if len(to_remove) < evict_quota:
+                already = set(to_remove)
+                needed = evict_quota - len(to_remove)
+                to_remove.extend(itertools.islice((k for k in _store if k not in already), needed))
+            for k in to_remove:
+                _store.pop(k, None)
+        _prune_key_gen_locked()
+
+    now = time.monotonic()
+    now_time = time.time()
+    _store.pop(key, None)
+    _store[key] = (
+        value,
+        now + actual_ttl,
+        now + actual_ttl + actual_stale,
+        now_time,
+    )
+    if key.startswith(_DYNAMIC_PREFIXES):
+        _set_cache_hit_time(now_time)
+    return now_time
+
+
+async def _cache_set_if_gen_matches(
+    key: str,
+    value: Any,
+    ttl: int,
+    stale_ttl: int,
+    jitter: bool,
+    expected_gen: int,
+    expected_key_gen: int,
+) -> tuple[bool, float | None]:
+    actual_ttl, actual_stale = _compute_ttls(ttl, stale_ttl, jitter)
+    async with _lock:
+        if _cache_gen != expected_gen or _key_gen.get(key, 0) != expected_key_gen:
+            return (False, None)
+        now_time = _store_put_locked(key, value, actual_ttl, actual_stale)
+        return (True, now_time)
+
+
+async def cache_set(
+    key: str, value: Any, ttl: int, stale_ttl: int = 0, jitter: bool = False
+) -> None:
+    actual_ttl, actual_stale = _compute_ttls(ttl, stale_ttl, jitter)
+    async with _lock:
+        _store_put_locked(key, value, actual_ttl, actual_stale)
     return None
 
 
@@ -247,11 +321,13 @@ async def cache_get_or_fetch(
             return value
 
         # It's stale. Return stale value immediately and kick off bounded background refresh
+        surface = _current_request_surface()
+        ikey = _inflight_key(key, surface)
         async with _lock:
             stale_entry = _store.get(key)
             stale_created_at = stale_entry[3] if stale_entry is not None else None
-            if key in _inflight:
-                # Already fetching in background
+            if ikey in _inflight:
+                # Already fetching in background for this surface
                 return value
             if len(_bg_tasks) >= MAX_BG_REFRESH_TASKS:
                 logger.debug(
@@ -260,19 +336,27 @@ async def cache_get_or_fetch(
                     len(_bg_tasks),
                 )
                 return value
+            captured_gen = _cache_gen
+            captured_key_gen = _key_gen.get(key, 0)
             fut = asyncio.get_running_loop().create_future()
             fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-            _inflight[key] = fut
+            _inflight[ikey] = fut
 
-        async def background_fetch() -> None:
+        async def _revalidate() -> None:
             try:
                 async with _get_bg_refresh_sem():
                     new_value = await fetcher()
-                await cache_set(key, new_value, ttl, effective_stale, jitter)
-                entry = _store.get(key)
-                created_at = entry[3] if entry is not None else None
+                written, created_at = await _cache_set_if_gen_matches(
+                    key,
+                    new_value,
+                    ttl,
+                    effective_stale,
+                    jitter,
+                    captured_gen,
+                    captured_key_gen,
+                )
                 if not fut.done():
-                    fut.set_result((new_value, created_at))
+                    fut.set_result((new_value, created_at if written else None))
             except SkipCache as e:
                 if not fut.done():
                     fut.set_result((e.value, None))
@@ -286,22 +370,22 @@ async def cache_get_or_fetch(
                     fut.set_result((value, stale_created_at))
             finally:
                 async with _lock:
-                    if key in _inflight and _inflight[key] is fut:
+                    if ikey in _inflight and _inflight[ikey] is fut:
                         if not fut.done():
                             fut.cancel()
-                        del _inflight[key]
+                        del _inflight[ikey]
 
-        # create_task copies request_surface. An external budget failure therefore
-        # follows the same stale fallback above without spending PWA capacity.
-        task = asyncio.create_task(background_fetch())
+        # create_task copies request_surface. External callers stay on an isolated _inflight
+        # key so ExternalNtcApiBudgetError never blocks or poisons concurrent PWA fetches.
+        task = asyncio.create_task(_revalidate())
         _bg_tasks.add(task)
 
         def _cleanup_bg_task(done_task: asyncio.Task[Any]) -> None:
             _bg_tasks.discard(done_task)
-            if _inflight.get(key) is fut:
+            if _inflight.get(ikey) is fut:
                 if not fut.done():
                     fut.cancel()
-                del _inflight[key]
+                del _inflight[ikey]
 
         task.add_done_callback(_cleanup_bg_task)
         return value
@@ -329,6 +413,9 @@ async def _coalesced_fetch(
     _retried_external_budget: bool = False,
 ) -> T:
     """Shared stampede-coalesced fetch carrying (value, created_at) from leader to followers."""
+    surface = _current_request_surface()
+    ikey = _inflight_key(key, surface)
+
     async with _lock:
         stored_entry = _store.get(key)
         # Another PWA follower may already have completed the retry without yielding.
@@ -338,13 +425,17 @@ async def _coalesced_fetch(
                 if key.startswith(_DYNAMIC_PREFIXES):
                     _set_cache_hit_time(created_at)
                 return value
-        if key in _inflight:
-            fut = _inflight[key]
+        if ikey in _inflight:
+            fut = _inflight[ikey]
             is_leader = False
+            captured_gen = _cache_gen
+            captured_key_gen = _key_gen.get(key, 0)
         else:
+            captured_gen = _cache_gen
+            captured_key_gen = _key_gen.get(key, 0)
             fut = asyncio.get_running_loop().create_future()
             fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-            _inflight[key] = fut
+            _inflight[ikey] = fut
             is_leader = True
 
     if not is_leader:
@@ -365,7 +456,7 @@ async def _coalesced_fetch(
                 raise
 
         # A failed leader may still be removing its entry. Never rejoin that future.
-        while _inflight.get(key) is fut:
+        while _inflight.get(ikey) is fut:
             await asyncio.sleep(0)
         return await _coalesced_fetch(
             key,
@@ -380,17 +471,29 @@ async def _coalesced_fetch(
 
     try:
         val = await fetcher()
-        await cache_set(key, val, ttl, effective_stale, jitter)
-        entry = _store.get(key)
-        created_at = entry[3] if entry is not None else None
+        written, created_at = await _cache_set_if_gen_matches(
+            key,
+            val,
+            ttl,
+            effective_stale,
+            jitter,
+            captured_gen,
+            captured_key_gen,
+        )
         if not fut.done():
-            fut.set_result((val, created_at))
+            fut.set_result((val, created_at if written else None))
         return val
     except SkipCache as e:
         if not fut.done():
             fut.set_result((e.value, None))
         return e.value
     except Exception as e:
+        from app.services.ntcapi_client import ExternalNtcApiBudgetError  # noqa: PLC0415
+
+        if isinstance(e, ExternalNtcApiBudgetError):
+            if not fut.done():
+                fut.set_exception(e)
+            raise
         if stored_entry is not None:
             value, _, _, created_at = stored_entry
             logger.warning(
@@ -408,14 +511,19 @@ async def _coalesced_fetch(
             fut.set_exception(e)
         if pop_on_error:
             async with _lock:
-                _store.pop(key, None)
+                if (
+                    _cache_gen == captured_gen
+                    and _key_gen.get(key, 0) == captured_key_gen
+                    and _store.get(key) is stored_entry
+                ):
+                    _store.pop(key, None)
         raise
     finally:
         async with _lock:
-            if key in _inflight and _inflight[key] is fut:
+            if ikey in _inflight and _inflight[ikey] is fut:
                 if not fut.done():
                     fut.cancel()
-                del _inflight[key]
+                del _inflight[ikey]
 
 
 async def cache_force_refresh(
@@ -442,7 +550,7 @@ async def cache_force_refresh(
 
 
 async def cache_delete(key: str) -> bool:
-    """Delete a single cache key.
+    """Atomically delete a single cache key, bump its generation, and detach in-flight fetches.
 
     Returns True only when the key existed and was still unexpired.
     """
@@ -453,7 +561,40 @@ async def cache_delete(key: str) -> bool:
             _, _, stale_exp, _ = entry
             existed = time.monotonic() < stale_exp
         _store.pop(key, None)
+        _key_gen[key] = _key_gen.get(key, 0) + 1
+        _detach_inflight_for_key_locked(key)
+        _prune_key_gen_locked()
         return existed
+
+
+async def cache_delete_prefix(prefix: str) -> int:
+    """Atomically delete all cache keys matching *prefix*, bump generations, and detach in-flight fetches.
+
+    Returns the number of unexpired entries removed.
+    """
+    if not prefix:
+        return 0
+    async with _lock:
+        now = time.monotonic()
+        store_keys = [k for k in _store if k.startswith(prefix)]
+        inflight_entries = [ik for ik in _inflight if _base_inflight_key(ik).startswith(prefix)]
+        removed = 0
+        bumped: set[str] = set()
+        for k in store_keys:
+            _, _, stale_exp, _ = _store[k]
+            if now < stale_exp:
+                removed += 1
+            _store.pop(k, None)
+            _key_gen[k] = _key_gen.get(k, 0) + 1
+            bumped.add(k)
+        for ik in inflight_entries:
+            base_k = _base_inflight_key(ik)
+            if base_k not in bumped:
+                _key_gen[base_k] = _key_gen.get(base_k, 0) + 1
+                bumped.add(base_k)
+            _inflight.pop(ik, None)
+        _prune_key_gen_locked()
+        return removed
 
 
 async def cache_invalidate_namespace(namespace: str) -> int:
@@ -465,23 +606,42 @@ async def cache_invalidate_namespace(namespace: str) -> int:
     async with _lock:
         now = time.monotonic()
         keys = [k for k in _store if k == namespace or k.startswith(prefix)]
+        inflight_entries = [
+            ik
+            for ik in _inflight
+            if (bk := _base_inflight_key(ik)) == namespace or bk.startswith(prefix)
+        ]
         removed = 0
+        bumped: set[str] = set()
         for k in keys:
             _, _, stale_exp, _ = _store[k]
             if now < stale_exp:
                 removed += 1
             _store.pop(k, None)
+            _key_gen[k] = _key_gen.get(k, 0) + 1
+            bumped.add(k)
+        for ik in inflight_entries:
+            base_k = _base_inflight_key(ik)
+            if base_k not in bumped:
+                _key_gen[base_k] = _key_gen.get(base_k, 0) + 1
+                bumped.add(base_k)
+            _inflight.pop(ik, None)
 
         _hits.pop(namespace, None)
         _misses.pop(namespace, None)
+        _prune_key_gen_locked()
         return removed
 
 
 async def cache_clear() -> int:
-    """Clear the full in-memory cache + stats and return removed key count."""
+    """Clear the full in-memory cache + stats, bump global generation, and detach in-flight entries."""
+    global _cache_gen  # noqa: PLW0603
     async with _lock:
         removed = len(_store)
+        _cache_gen += 1
         _store.clear()
+        _key_gen.clear()
+        _inflight.clear()
         _hits.clear()
         _misses.clear()
         return removed
@@ -497,6 +657,7 @@ async def sweep_forever(interval: float = 60.0) -> None:
                 expired = [k for k, (_, _, s_exp, _) in _store.items() if now >= s_exp]
                 for k in expired:
                     _store.pop(k, None)
+                _prune_key_gen_locked()
         except Exception:
             import logging
 
@@ -521,6 +682,7 @@ def get_cache_stats() -> dict[str, Any]:
     return {
         "active_keys": active,
         "total_keys": len(store_items),
+        "max_size": _effective_max_cache_size(),
         "hits": hits_copy,
         "misses": misses_copy,
     }

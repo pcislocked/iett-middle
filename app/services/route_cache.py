@@ -812,6 +812,142 @@ def upsert_route_stops(
     return len(rows)
 
 
+def replace_route_data(
+    hat_kodu: str,
+    *,
+    variants: list[dict[str, Any]] | None = None,
+    stops: list[dict[str, Any]] | None = None,
+    updated_at: float | None = None,
+) -> tuple[int, int]:
+    """Atomically replace persisted variants and/or stops for *hat_kodu* in one transaction.
+
+    Only sections passed as non-empty validated lists are replaced, so an upstream failure
+    in one source never wipes existing disk fallback rows. Obsolete variants/stops that
+    disappeared upstream are purged from both SQLite and O(1) in-memory lookup mirrors.
+    """
+    hk = _norm_code(hat_kodu)
+    if not hk:
+        return (0, 0)
+
+    now = time.time() if updated_at is None else float(updated_at)
+
+    var_rows: list[tuple[str, str, int, str | None, str | None, int | None, int | None, float]] = []
+    first_hat_id: int | None = None
+    first_dir_name: str | None = None
+    if variants:
+        for item in variants:
+            vcode = str(item.get("variant_code") or "").strip()
+            if not vcode:
+                continue
+            direction = _safe_int_opt(item.get("direction"))
+            if direction is None:
+                direction = 0
+            dir_name = str(item.get("direction_name") or "").strip() or None
+            full_name = str(item.get("full_name") or "").strip() or None
+            depar_no = _safe_int_opt(item.get("depar_no"))
+            hat_id = _safe_int_opt(item.get("hat_id"))
+            if hat_id is not None and first_hat_id is None:
+                first_hat_id = hat_id
+            if dir_name and first_dir_name is None:
+                first_dir_name = dir_name
+            var_rows.append((vcode, hk, direction, dir_name, full_name, depar_no, hat_id, now))
+
+    stop_rows: list[
+        tuple[str, str, str, int, str, str, float | None, float | None, str | None, float]
+    ] = []
+    mem_entries: list[tuple[str, str, str, int, str, str]] = []
+    if stops:
+        has_null_coords = False
+        for item in stops:
+            variant_raw = str(item.get("variant_code") or item.get("route_code") or hk).strip()
+            if not variant_raw:
+                variant_raw = hk
+            dir_norm = (
+                _norm_dir(item.get("direction") or item.get("direction_letter") or "G") or "G"
+            )
+            seq = _safe_int_opt(item.get("sequence"))
+            if seq is None:
+                continue
+            stop_code = str(item.get("stop_code") or "").strip()
+            stop_name = str(item.get("stop_name") or "").strip()
+            if not stop_code and not stop_name:
+                continue
+            lat = _safe_float_opt(
+                item.get("latitude") if item.get("latitude") is not None else item.get("lat")
+            )
+            lon = _safe_float_opt(
+                item.get("longitude") if item.get("longitude") is not None else item.get("lon")
+            )
+            if lat is None or lon is None:
+                has_null_coords = True
+            district = str(item.get("district") or "").strip() or None
+            stop_rows.append(
+                (hk, variant_raw, dir_norm, seq, stop_code, stop_name, lat, lon, district, now)
+            )
+            mem_entries.append((hk, _norm_code(variant_raw), dir_norm, seq, stop_code, stop_name))
+        if has_null_coords:
+            stop_rows = []
+            mem_entries = []
+
+    if not var_rows and not stop_rows:
+        return (0, 0)
+
+    def _op(conn: sqlite3.Connection) -> set[str]:
+        old_variants: set[str] = set()
+        if stop_rows:
+            for r in conn.execute(
+                "SELECT DISTINCT variant_code FROM route_stops WHERE hat_kodu = ?;", (hk,)
+            ).fetchall():
+                vc = _norm_code(r["variant_code"])
+                if vc:
+                    old_variants.add(vc)
+        if var_rows:
+            for r in conn.execute(
+                "SELECT variant_code FROM route_variants WHERE hat_kodu = ?;", (hk,)
+            ).fetchall():
+                vc = _norm_code(r["variant_code"])
+                if vc:
+                    old_variants.add(vc)
+
+        with conn:
+            if var_rows:
+                conn.execute("DELETE FROM route_variants WHERE hat_kodu = ?;", (hk,))
+                conn.executemany(_UPSERT_VARIANT_SQL, var_rows)
+                if first_hat_id is not None:
+                    conn.execute(
+                        "UPDATE route_catalog SET hat_id = COALESCE(?, hat_id) WHERE hat_kodu = ?;",
+                        (first_hat_id, hk),
+                    )
+            if stop_rows:
+                conn.execute("DELETE FROM route_stops WHERE hat_kodu = ?;", (hk,))
+                conn.executemany(_UPSERT_STOP_SQL, stop_rows)
+        return old_variants
+
+    old_variants = _execute_with_reconnect(_op, write=True)
+
+    with _mem_lock:
+        if var_rows:
+            if first_hat_id is not None:
+                _hat_id_by_route[hk] = first_hat_id
+            if first_dir_name:
+                _route_name_by_route[hk] = first_dir_name
+        if stop_rows:
+            new_variants = {v_n for _, v_n, _, _, _, _ in mem_entries if v_n}
+            purge_variants = old_variants | new_variants
+            for k in [k for k in _variant_stop_map if k[0] in purge_variants]:
+                _variant_stop_map.pop(k, None)
+            for k in [k for k in _variant_dir_stop_map if k[0] in purge_variants]:
+                _variant_dir_stop_map.pop(k, None)
+            for k in [k for k in _route_dir_stop_map if k[0] == hk]:
+                _route_dir_stop_map.pop(k, None)
+            for k in [k for k in _route_dir_canonical_keys if k[0] == hk]:
+                _route_dir_canonical_keys.discard(k)
+            for h_n, v_n, d_n, seq, scode, sname in mem_entries:
+                _index_stop_in_memory(h_n, v_n, d_n, seq, scode, sname)
+
+    return (len(var_rows), len(stop_rows))
+
+
 def get_route_stops(hat_kodu: str, *, max_age_seconds: float | None = None) -> list[dict[str, Any]]:
     """Return cached ordered stops for *hat_kodu* in RouteStop dict shape."""
     hk = _norm_code(hat_kodu)

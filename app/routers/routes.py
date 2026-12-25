@@ -12,7 +12,13 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.config import settings
-from app.deps import get_session, get_trusted_client_ip, limiter, record_stops_batch
+from app.deps import (
+    get_session,
+    get_trusted_client_ip,
+    limiter,
+    record_stops_batch,
+    update_route_name_in_memory,
+)
 from app.models.bus import BusPosition
 from app.models.route import (
     Announcement,
@@ -28,6 +34,7 @@ from app.services import normalizers, ntcapi_client, refresh_guard, route_cache
 from app.services.cache import (
     SkipCache,
     cache_delete,
+    cache_delete_prefix,
     cache_get_or_fetch,
     cache_peek_created_at,
     cache_set,
@@ -272,6 +279,7 @@ async def get_route_metadata(
     *,
     bypass_disk: bool = False,
     allow_disk_fallback: bool = True,
+    persist_disk: bool = True,
 ) -> list[dict]:
     """Get metadata for a specific route.
 
@@ -341,7 +349,7 @@ async def get_route_metadata(
                 raise HTTPException(502, detail="Hat üst veri servisine ulaşılamadı.") from exc
             data = [m.model_dump() for m in meta]
 
-        if data:
+        if data and persist_disk:
             try:
                 await asyncio.to_thread(route_cache.upsert_route_variants, hat_kodu, data)
             except Exception as exc:
@@ -534,6 +542,7 @@ async def get_route_stops(
     *,
     bypass_disk: bool = False,
     allow_disk_fallback: bool = True,
+    persist_disk: bool = True,
 ) -> list[dict[str, Any]]:
     """Get the ordered sequence of stops for a route.
 
@@ -675,10 +684,11 @@ async def get_route_stops(
             # endpoint without poisoning the 24-hour route stops cache.
             await cache_set(key, dumped, ttl=60, stale_ttl=60)
             raise SkipCache(dumped)
-        try:
-            await asyncio.to_thread(route_cache.upsert_route_stops, hat_kodu, dumped)
-        except Exception as exc:
-            logger.debug("route_cache stops persist failed for %s: %s", hat_kodu, exc)
+        if persist_disk:
+            try:
+                await asyncio.to_thread(route_cache.upsert_route_stops, hat_kodu, dumped)
+            except Exception as exc:
+                logger.debug("route_cache stops persist failed for %s: %s", hat_kodu, exc)
         return dumped
 
     return await cache_get_or_fetch(
@@ -1176,6 +1186,117 @@ async def get_route_info(
     return {**info, "cache_info": cache_info}
 
 
+async def invalidate_and_refresh_route(hat_kodu: str) -> dict[str, Any]:
+    """Atomically invalidate RAM caches for *hat_kodu*, fetch fresh upstream data, and swap routes.db.
+
+    Preserves existing ``routes.db`` rows if upstream calls fail mid-refresh; on upstream success,
+    replaces ``route_variants`` and ``route_stops`` in a single SQLite transaction (purging removed
+    variants/stops) and refreshes ``route_cache`` O(1) mirrors + ``deps.py`` route-name memory.
+    """
+    hat_kodu = _normalize_hat_kodu(hat_kodu)
+
+    for ram_key in (
+        f"routes:meta:{hat_kodu}",
+        f"routes:stops:{hat_kodu}",
+        f"route:info:{hat_kodu}",
+        f"routes:name:{hat_kodu}",
+        f"routes:announcements:{hat_kodu}",
+    ):
+        await cache_delete(ram_key)
+    await cache_delete_prefix(f"routes:schedule:{hat_kodu}")
+
+    refreshed_any = False
+    last_exc: Exception | None = None
+    fresh_meta: list[dict[str, Any]] = []
+    fresh_stops: list[dict[str, Any]] = []
+    fresh_info: dict[str, Any] | None = None
+
+    try:
+        meta = await get_route_metadata(
+            hat_kodu,
+            bypass_disk=True,
+            allow_disk_fallback=False,
+            persist_disk=False,
+        )
+        if meta:
+            fresh_meta = meta
+            refreshed_any = True
+    except ExternalNtcApiBudgetError:
+        raise
+    except Exception as exc:
+        last_exc = exc
+        logger.warning("Route force-refresh metadata failed for %s: %s", hat_kodu, exc)
+
+    try:
+        stops = await get_route_stops(
+            hat_kodu,
+            bypass_disk=True,
+            allow_disk_fallback=False,
+            persist_disk=False,
+        )
+        if stops:
+            fresh_stops = stops
+            refreshed_any = True
+    except ExternalNtcApiBudgetError:
+        raise
+    except Exception as exc:
+        last_exc = exc
+        logger.warning("Route force-refresh stops failed for %s: %s", hat_kodu, exc)
+
+    try:
+        fresh_info = await _fetch_route_info_upstream(hat_kodu)
+        await cache_set(f"route:info:{hat_kodu}", fresh_info, 86400, stale_ttl=86400 * 2)
+        refreshed_any = True
+    except Exception as exc:
+        last_exc = exc
+        logger.warning("Route force-refresh info failed for %s: %s", hat_kodu, exc)
+
+    if not refreshed_any:
+        raise HTTPException(
+            status_code=502,
+            detail="Hat önbelleği upstream servislerden yenilenemedi.",
+        ) from last_exc
+
+    stops_for_disk = (
+        fresh_stops
+        if fresh_stops
+        and not any(s.get("latitude") is None or s.get("longitude") is None for s in fresh_stops)
+        else None
+    )
+    if fresh_meta or stops_for_disk:
+        await asyncio.to_thread(
+            route_cache.replace_route_data,
+            hat_kodu,
+            variants=fresh_meta or None,
+            stops=stops_for_disk,
+        )
+
+    if fresh_meta:
+        raw_name = next(
+            (
+                str(m.get("direction_name") or m.get("full_name") or "").strip()
+                for m in fresh_meta
+                if (m.get("direction_name") or m.get("full_name"))
+            ),
+            "",
+        )
+        if raw_name:
+            cleaned_name = normalizers.arrivals.clean_destination(raw_name) or raw_name
+            update_route_name_in_memory(hat_kodu, cleaned_name)
+            await cache_set(
+                f"routes:name:{hat_kodu}",
+                cleaned_name,
+                86400,
+                stale_ttl=settings.cache_stale_ttl,
+            )
+
+    return {
+        "meta": fresh_meta,
+        "stops": fresh_stops,
+        "info": fresh_info,
+    }
+
+
 @router.post("/{hat_kodu}/cache/refresh", response_model=CacheRefreshResponse)
 @limiter.limit("1/minute")
 async def refresh_route_cache(
@@ -1209,51 +1330,7 @@ async def refresh_route_cache(
                 detail="Upstream servis geçici soğuma modunda; lütfen daha sonra tekrar deneyin.",
             )
 
-        for ram_key in (
-            f"routes:meta:{hat_kodu}",
-            f"routes:stops:{hat_kodu}",
-            f"routes:schedule:{hat_kodu}",
-            f"route:info:{hat_kodu}",
-            f"routes:name:{hat_kodu}",
-        ):
-            await cache_delete(ram_key)
-
-        refreshed_any = False
-        last_exc: Exception | None = None
-
-        try:
-            meta = await get_route_metadata(hat_kodu, bypass_disk=True, allow_disk_fallback=False)
-            if meta:
-                refreshed_any = True
-        except ExternalNtcApiBudgetError:
-            raise
-        except Exception as exc:
-            last_exc = exc
-            logger.warning("Route force-refresh metadata failed for %s: %s", hat_kodu, exc)
-
-        try:
-            stops = await get_route_stops(hat_kodu, bypass_disk=True, allow_disk_fallback=False)
-            if stops:
-                refreshed_any = True
-        except ExternalNtcApiBudgetError:
-            raise
-        except Exception as exc:
-            last_exc = exc
-            logger.warning("Route force-refresh stops failed for %s: %s", hat_kodu, exc)
-
-        try:
-            info = await _fetch_route_info_upstream(hat_kodu)
-            await cache_set(f"route:info:{hat_kodu}", info, 86400, stale_ttl=86400 * 2)
-            refreshed_any = True
-        except Exception as exc:
-            last_exc = exc
-            logger.warning("Route force-refresh info failed for %s: %s", hat_kodu, exc)
-
-        if not refreshed_any:
-            raise HTTPException(
-                status_code=502,
-                detail="Hat önbelleği upstream servislerden yenilenemedi.",
-            ) from last_exc
+        await invalidate_and_refresh_route(hat_kodu)
 
         refresh_guard.record_force_refresh_success(entity_key, client_ip)
         now = time.time()

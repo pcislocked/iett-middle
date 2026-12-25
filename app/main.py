@@ -372,8 +372,8 @@ async def lifespan(app: FastAPI):  # noqa: ARG001
     from app.services import stop_cache, vehicle_cache  # noqa: PLC0415
 
     await asyncio.to_thread(route_cache.close_all_connections)
-    vehicle_cache.close_connection()
-    stop_cache.close_connection()
+    await asyncio.to_thread(vehicle_cache.close_connection)
+    await asyncio.to_thread(stop_cache.close_connection)
     logger.info("HTTP session and database connections closed")
 
 
