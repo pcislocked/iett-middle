@@ -765,8 +765,10 @@ def preload_in_memory() -> dict[str, int]:
                 new_canon_seq_tuples[meta] = ordered
 
         with _mem_lock:
-            if _mutation_gen != gen_before and attempt < 2:
-                continue
+            if _mutation_gen != gen_before:
+                if attempt < 2:
+                    continue
+                break
             _hat_id_by_route.clear()
             _hat_id_by_route.update(new_hat_ids)
             _route_name_by_route.clear()

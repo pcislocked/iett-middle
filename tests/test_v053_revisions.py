@@ -1554,6 +1554,25 @@ class TestAstraRound3ReviewEdgeCases:
             route_cache.preload_in_memory()
             # Preload must NOT overwrite the concurrent replace_route_data update with stale False
             assert route_cache.classify_true_depar("15KB_G_D6642", hat_kodu="15KB") is True
+
+            # Retry exhaustion (mutations on all 3 attempts) must also leave newer mirrors intact
+            exhaust_calls = 0
+
+            def _always_mutating_exec(fn, *, write=False):  # type: ignore[no-untyped-def]
+                nonlocal exhaust_calls
+                res = orig_exec(fn, write=write)
+                if exhaust_calls < 3:
+                    exhaust_calls += 1
+                    with route_cache._mem_lock:
+                        route_cache._mutation_gen += 1
+                        route_cache._route_name_by_route["15KB"] = f"NEWER_GEN_{exhaust_calls}"
+                return res
+
+            monkeypatch.setattr(route_cache, "_execute_with_reconnect", _always_mutating_exec)
+            route_cache.preload_in_memory()
+            assert exhaust_calls == 3
+            assert route_cache.get_cached_route_name("15KB") == "NEWER_GEN_3"
+            assert route_cache.classify_true_depar("15KB_G_D6642", hat_kodu="15KB") is True
         finally:
             route_cache.close_all_connections()
 
@@ -1579,7 +1598,7 @@ class TestAstraRound3ReviewEdgeCases:
             monkeypatch.setattr(
                 ntcapi_client,
                 "get_governor_status",
-                lambda: {"cooldown_remaining_s": 45.0},
+                lambda: {"cooldown_active": True, "cooldown_remaining_seconds": 45.0},
             )
             with patch(
                 "app.routers.routes.get_route_stops", new=AsyncMock(return_value=[])

@@ -219,7 +219,7 @@ def _enqueue_route_stops_enrichment(route_codes: list[str]) -> int:
     except RuntimeError:
         return 0
     gov = ntcapi_client.get_governor_status()
-    if gov.get("cooldown_active") or float(gov.get("cooldown_remaining_s") or 0) > 0:
+    if gov.get("cooldown_active") or float(gov.get("cooldown_remaining_seconds") or 0) > 0:
         return 0
 
     max_per_call = 2
