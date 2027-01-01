@@ -600,9 +600,7 @@ class TestCacheInfoAndStrictForceRefresh:
             ]
         assert stop_statuses == [200, 200, 200, 429]
 
-    def test_route_and_stop_refresh_share_per_ip_minute_budget(
-        self, client: TestClient
-    ) -> None:
+    def test_route_and_stop_refresh_share_per_ip_minute_budget(self, client: TestClient) -> None:
         deps.limiter.reset()
         with (
             patch(
@@ -683,15 +681,20 @@ class TestCacheInfoAndStrictForceRefresh:
         meta_steps = [
             step
             for step in steps
-            if isinstance(step, dict) and str(step.get("uses", "")).startswith("docker/metadata-action@")
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("docker/metadata-action@")
         ]
         assert len(meta_steps) == 1
         meta_with = meta_steps[0]["with"]
 
-        flavor_lines = [line.strip() for line in str(meta_with.get("flavor", "")).splitlines() if line.strip()]
+        flavor_lines = [
+            line.strip() for line in str(meta_with.get("flavor", "")).splitlines() if line.strip()
+        ]
         assert "latest=false" in flavor_lines
 
-        tag_lines = [line.strip() for line in str(meta_with.get("tags", "")).splitlines() if line.strip()]
+        tag_lines = [
+            line.strip() for line in str(meta_with.get("tags", "")).splitlines() if line.strip()
+        ]
         assert "type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}" in tag_lines
 
 

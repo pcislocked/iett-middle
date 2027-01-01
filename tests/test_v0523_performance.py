@@ -16,7 +16,7 @@ from slowapi import Limiter
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from app import deps
-from app.config import settings
+from app.config import Settings, settings
 from app.main import _SafeSlowAPIASGIMiddleware, app
 from app.models.bus import BusPosition
 from app.models.stop import NearbyStop
@@ -207,7 +207,7 @@ class TestMid3NtcapiGcraBurst:
         monkeypatch.setattr(settings, "ntcapi_min_interval", 0.08)
         monkeypatch.setattr(settings, "ntcapi_burst_size", 6)
         monkeypatch.setattr(settings, "ntcapi_max_per_window", 50)
-        assert settings.external_ntcapi_max_per_window == 30
+        assert Settings.model_fields["external_ntcapi_max_per_window"].default == 30
         monkeypatch.setattr(settings, "external_ntcapi_max_per_window", 30)
         monkeypatch.setattr(settings, "ntcapi_max_queue_wait", 2.0)
 
@@ -242,7 +242,7 @@ class TestMid3NtcapiGcraBurst:
         ntcapi_client.reset_rate_governor()
         monkeypatch.setattr(settings, "ntcapi_min_interval", 0.08)
         monkeypatch.setattr(settings, "ntcapi_burst_size", 8)
-        assert settings.external_ntcapi_max_per_window == 30
+        assert Settings.model_fields["external_ntcapi_max_per_window"].default == 30
         monkeypatch.setattr(settings, "external_ntcapi_max_per_window", 30)
         monkeypatch.setattr(settings, "ntcapi_max_queue_wait", 2.0)
 

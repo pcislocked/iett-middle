@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import deps, main
-from app.config import settings
+from app.config import Settings, settings
 from app.main import app
 from app.models.bus import Arrival, BusPosition
 from app.models.stop import NearbyStop
@@ -476,10 +476,10 @@ class TestPwaFirstGovernorAndSingleflight:
     async def test_external_dispatch_budget_protects_pwa_and_cancellation_burns_zero(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        assert settings.external_ntcapi_max_per_window == 30
-        assert settings.external_ntcapi_max_concurrency == 2
-        assert settings.mcp_public_distinct_routes_tr == 15
-        assert settings.mcp_public_distinct_routes_foreign == 15
+        assert Settings.model_fields["external_ntcapi_max_per_window"].default == 30
+        assert Settings.model_fields["external_ntcapi_max_concurrency"].default == 2
+        assert Settings.model_fields["mcp_public_distinct_routes_tr"].default == 15
+        assert Settings.model_fields["mcp_public_distinct_routes_foreign"].default == 15
         monkeypatch.setattr(settings, "ntcapi_max_per_window", 5)
         monkeypatch.setattr(settings, "external_ntcapi_max_per_window", 2)
         monkeypatch.setattr(settings, "ntcapi_min_interval", 0.0)
