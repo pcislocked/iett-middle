@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import deps
-from app.config import settings
+from app.config import Settings, settings
 from app.main import app
 from app.models.stop import NearbyStop
 from app.services import betterstack_ips, cache, iett_scraper, ntcapi_client
@@ -452,6 +452,8 @@ class TestRateLimitHardeningAndBounds:
     def test_distinct_route_cardinality_cap_blocks_enumeration_but_allows_same_route(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        assert Settings.model_fields["route_buses_distinct_limit"].default == 60
+        assert Settings.model_fields["route_buses_distinct_window_seconds"].default == 300.0
         monkeypatch.setattr(settings, "route_buses_distinct_limit", 3)
         monkeypatch.setattr(settings, "route_buses_distinct_window_seconds", 300.0)
         client = TestClient(app)

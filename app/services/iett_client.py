@@ -279,6 +279,10 @@ class IettClient:
 
         async def fetch_soap():
             safe_hat = xml_escape(hat_kodu)
+            # Live WSDL verified at https://api.ibb.gov.tr/iett/FiloDurum/SeferGerceklesme.asmx?WSDL:
+            #   <s:element maxOccurs="1" minOccurs="0" name="HatKodu" type="s:string"/>
+            # IETT's V.1.5 PDF lists <HatNo>, which is a documentation typo — never change
+            # <HatKodu> to <HatNo> or the SOAP service returns empty/unfiltered results.
             xml = await self._soap_post(
                 f"{settings.iett_soap_base}/FiloDurum/SeferGerceklesme.asmx",
                 f'<GetHatOtoKonum_json xmlns="http://tempuri.org/"><HatKodu>{safe_hat}</HatKodu></GetHatOtoKonum_json>',

@@ -195,6 +195,37 @@ class TestIettClientSoapMethods:
         assert buses[0].kapino == "A-5108"
         client.mobiett.get_live_fleet.assert_not_called()
 
+    async def test_get_route_buses_soap_body_pins_hatkodu_wsdl_tag(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Pin live WSDL <HatKodu> tag for GetHatOtoKonum_json (V.1.5 PDF <HatNo> is a typo)."""
+        from aioresponses import CallbackResult
+
+        from app.services.soap_router import soap_router
+
+        monkeypatch.setattr(soap_router, "_direct_healthy", True)
+        captured_bodies: list[str] = []
+        route_xml = _soap_envelope("GetHatOtoKonum_json", "[]")
+
+        def _capture_callback(url, **kwargs):
+            raw = kwargs.get("data", b"")
+            body = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+            captured_bodies.append(body)
+            return CallbackResult(status=200, body=route_xml)
+
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector()) as session:
+            client = IettClient(session)
+            with aioresponses() as m:
+                m.post(FLEET_URL, callback=_capture_callback)
+                buses = await client.get_route_buses("34AS", use_mobiett=False)
+
+        assert buses == []
+        assert len(captured_bodies) == 1
+        xml_body = captured_bodies[0]
+        assert '<GetHatOtoKonum_json xmlns="http://tempuri.org/">' in xml_body
+        assert "<HatKodu>34AS</HatKodu>" in xml_body
+        assert "<HatNo>" not in xml_body
+
     async def test_get_route_stops_soap_durak_detay_gyy(self) -> None:
         gyy_xml = (
             '<?xml version="1.0" encoding="utf-8"?>'

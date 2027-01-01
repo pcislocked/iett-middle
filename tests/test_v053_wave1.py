@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections.abc import AsyncIterator
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
+import yaml
 from aioresponses import aioresponses
 from fastapi.testclient import TestClient
 
@@ -340,7 +343,7 @@ class TestCacheInfoAndStrictForceRefresh:
             r_502 = client.post("/v1/routes/500T/cache/refresh")
             assert r_502.status_code == 502
 
-        # Now succeed -> refreshes & starts 1h entity cooldown
+        # Now succeed -> refreshes & starts 5m (300s) entity cooldown
         deps.limiter.reset()
         with (
             patch("app.routers.routes.get_session", return_value=MagicMock()),
@@ -383,7 +386,7 @@ class TestCacheInfoAndStrictForceRefresh:
             body = r_ok.json()
             assert body["status"] == "refreshed"
             assert body["cache_info"]["source"] == "live"
-            assert body["cache_info"]["refresh_cooldown_remaining_s"] > 0
+            assert 290 <= body["cache_info"]["refresh_cooldown_remaining_s"] <= 300
 
         # GET /info now reflects active refresh_cooldown_remaining_s > 0
         r_info_after = client.get("/v1/routes/500T/info")
@@ -500,6 +503,199 @@ class TestCacheInfoAndStrictForceRefresh:
             assert r3.status_code == 429
             assert r3.json()["retry_after_seconds"] > 0
             assert "Retry-After" in r3.headers
+
+    def test_v0531_relaxed_rate_limit_defaults_and_3_per_min_burst(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.config import Settings
+        from app.services import refresh_guard
+
+        # Verify v0.5.3.1 defaults while PWA outbound ntcapi governor & MCP distinct caps stay untouched
+        # Clear any ambient environment overrides so assertions never depend on host env state.
+        for env_key in list(os.environ):
+            if env_key.lower() in Settings.model_fields:
+                monkeypatch.delenv(env_key, raising=False)
+
+        expected_defaults: dict[str, object] = {
+            "cache_force_refresh_cooldown_seconds": 300,
+            "cache_force_refresh_ip_hourly_max": 20,
+            "route_buses_distinct_limit": 60,
+            "route_buses_distinct_window_seconds": 300.0,
+            "external_ntcapi_max_per_window": 30,
+            "external_ntcapi_max_concurrency": 2,
+            "ntcapi_max_concurrency": 12,
+            "ntcapi_min_interval": 0.08,
+            "ntcapi_burst_size": 8,
+            "ntcapi_max_per_window": 180,
+            "mcp_public_distinct_routes_tr": 15,
+            "mcp_public_distinct_routes_foreign": 15,
+        }
+        defaults: Settings = cast(Any, Settings)(_env_file=None)
+        for field_name, expected in expected_defaults.items():
+            assert Settings.model_fields[field_name].default == expected
+            assert getattr(defaults, field_name) == expected
+
+        # Verify 20/hour default per-IP cap in refresh_guard
+        monkeypatch.setattr(settings, "cache_force_refresh_cooldown_seconds", 300)
+        monkeypatch.setattr(settings, "cache_force_refresh_ip_hourly_max", 20)
+        refresh_guard.reset_force_refresh_state()
+        for i in range(20):
+            allowed, retry_after, _msg, tok = refresh_guard.reserve_force_refresh(
+                f"route:R{i}", "198.51.100.55", now_mono=1000.0 + i
+            )
+            assert allowed is True
+            assert retry_after == 0
+            refresh_guard.commit_force_refresh_reservation(
+                f"route:R{i}", "198.51.100.55", tok, now_mono=1000.0 + i
+            )
+        allowed_21, retry_21, _msg_21, tok_21 = refresh_guard.reserve_force_refresh(
+            "route:R20", "198.51.100.55", now_mono=1025.0
+        )
+        assert allowed_21 is False
+        assert retry_21 > 0
+        assert tok_21 is None
+        assert refresh_guard.get_entity_cooldown_remaining("route:R0", now_mono=1000.0) == 300
+        assert refresh_guard.get_entity_cooldown_remaining("route:R0", now_mono=1300.1) == 0
+        refresh_guard.reset_force_refresh_state()
+
+        # Verify 3/minute SlowAPI burst on POST /v1/routes/{hat_kodu}/cache/refresh
+        deps.limiter.reset()
+        with (
+            patch(
+                "app.routers.routes.invalidate_and_refresh_route",
+                new=AsyncMock(return_value={}),
+            ),
+            patch(
+                "app.routers.routes.ntcapi_client.get_governor_status",
+                return_value={"cooldown_active": False},
+            ),
+        ):
+            route_statuses = [
+                client.post(
+                    f"/v1/routes/1{i}M/cache/refresh",
+                    headers={"X-Forwarded-For": "198.51.100.61"},
+                ).status_code
+                for i in range(4)
+            ]
+        assert route_statuses == [200, 200, 200, 429]
+
+        # Verify 3/minute SlowAPI burst on POST /v1/stops/{dcode}/cache/refresh
+        deps.limiter.reset()
+        with (
+            patch(
+                "app.routers.stops.invalidate_and_refresh_stop",
+                new=AsyncMock(return_value={}),
+            ),
+            patch(
+                "app.routers.stops.ntcapi_client.get_governor_status",
+                return_value={"cooldown_active": False},
+            ),
+        ):
+            stop_statuses = [
+                client.post(
+                    f"/v1/stops/26021{i}/cache/refresh",
+                    headers={"X-Forwarded-For": "198.51.100.62"},
+                ).status_code
+                for i in range(4)
+            ]
+        assert stop_statuses == [200, 200, 200, 429]
+
+    def test_route_and_stop_refresh_share_per_ip_minute_budget(self, client: TestClient) -> None:
+        deps.limiter.reset()
+        with (
+            patch(
+                "app.routers.routes.invalidate_and_refresh_route",
+                new=AsyncMock(return_value={}),
+            ),
+            patch(
+                "app.routers.stops.invalidate_and_refresh_stop",
+                new=AsyncMock(return_value={}),
+            ),
+            patch(
+                "app.routers.routes.ntcapi_client.get_governor_status",
+                return_value={"cooldown_active": False},
+            ),
+            patch(
+                "app.routers.stops.ntcapi_client.get_governor_status",
+                return_value={"cooldown_active": False},
+            ),
+        ):
+            ip_a = {"X-Forwarded-For": "198.51.100.71"}
+            r1 = client.post("/v1/routes/11M/cache/refresh", headers=ip_a)
+            r2 = client.post("/v1/stops/260211/cache/refresh", headers=ip_a)
+            r3 = client.post("/v1/routes/12M/cache/refresh", headers=ip_a)
+            r4 = client.post("/v1/stops/260212/cache/refresh", headers=ip_a)
+
+            assert [r1.status_code, r2.status_code, r3.status_code, r4.status_code] == [
+                200,
+                200,
+                200,
+                429,
+            ]
+            assert int(r4.headers["Retry-After"]) >= 1
+
+            # Reverse mixed order from a second IP: stop, route, stop -> 4th route gets 429
+            ip_b = {"X-Forwarded-For": "198.51.100.72"}
+            s1 = client.post("/v1/stops/260213/cache/refresh", headers=ip_b)
+            s2 = client.post("/v1/routes/13M/cache/refresh", headers=ip_b)
+            s3 = client.post("/v1/stops/260214/cache/refresh", headers=ip_b)
+            s4 = client.post("/v1/routes/14M/cache/refresh", headers=ip_b)
+
+            assert [s1.status_code, s2.status_code, s3.status_code, s4.status_code] == [
+                200,
+                200,
+                200,
+                429,
+            ]
+            assert int(s4.headers["Retry-After"]) >= 1
+
+    def test_complete_env_example_loads_with_settings(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from app.config import Settings
+
+        for env_key in list(os.environ):
+            if env_key.lower() in Settings.model_fields:
+                monkeypatch.delenv(env_key, raising=False)
+
+        env_example = Path(__file__).resolve().parents[1] / ".env.example"
+        raw_text = env_example.read_text(encoding="utf-8")
+        assert "ARAC_BASE=" not in raw_text
+
+        loaded: Settings = cast(Any, Settings)(_env_file=env_example)
+        assert loaded.cache_force_refresh_cooldown_seconds == 300
+        assert loaded.cache_force_refresh_ip_hourly_max == 20
+        assert loaded.route_buses_distinct_limit == 60
+        assert loaded.external_ntcapi_max_concurrency == 2
+        assert loaded.external_ntcapi_max_per_window == 30
+        assert loaded.ntcapi_max_concurrency == 12
+        assert loaded.ntcapi_min_interval == 0.08
+        assert loaded.ntcapi_burst_size == 8
+        assert loaded.ntcapi_max_per_window == 180
+        assert loaded.port == 8000
+
+    def test_docker_workflow_disables_implicit_latest_for_four_part_rc_tags(self) -> None:
+        workflow_path = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "docker.yml"
+        workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["merge-manifest"]["steps"]
+        meta_steps = [
+            step
+            for step in steps
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("docker/metadata-action@")
+        ]
+        assert len(meta_steps) == 1
+        meta_with = meta_steps[0]["with"]
+
+        flavor_lines = [
+            line.strip() for line in str(meta_with.get("flavor", "")).splitlines() if line.strip()
+        ]
+        assert "latest=false" in flavor_lines
+
+        tag_lines = [
+            line.strip() for line in str(meta_with.get("tags", "")).splitlines() if line.strip()
+        ]
+        assert "type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}" in tag_lines
 
 
 class TestMcpRouteOverviewTotalDepartures:

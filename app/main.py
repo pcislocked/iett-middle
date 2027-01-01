@@ -7,6 +7,7 @@ import datetime
 import hmac
 import json
 import logging
+import math
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -448,7 +449,19 @@ def _rate_limit_handler(request: Request, exc: RateLimitExceeded):
 
     client_key = get_rate_limit_key(request)
     _log_throttled_rate_limit(request.method, request.url.path, client_key, str(exc.detail))
-    return _rate_limit_exceeded_handler(request, exc)
+    response = _rate_limit_exceeded_handler(request, exc)
+    if "retry-after" not in response.headers:
+        view_rate_limit = getattr(request.state, "view_rate_limit", None)
+        if view_rate_limit is not None:
+            try:
+                stats = request.app.state.limiter.limiter.get_window_stats(
+                    view_rate_limit[0], *view_rate_limit[1]
+                )
+                retry_after = max(1, math.ceil(stats.reset_time - time.time()))
+                response.headers["Retry-After"] = str(retry_after)
+            except Exception:
+                pass
+    return response
 
 
 def _external_budget_handler(request: Request, exc: Exception):  # noqa: ARG001

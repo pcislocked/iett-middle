@@ -1351,7 +1351,7 @@ async def invalidate_and_refresh_route(hat_kodu: str) -> dict[str, Any]:
     Requires all three core upstream sections (``metadata``, ``stops``, and ``info``) to succeed
     before reporting ``refreshed`` or committing to ``routes.db``. If any core section fails upstream,
     existing ``routes.db`` rows remain preserved as fallback and HTTP 502 is raised without consuming
-    the 1-hour global route cooldown.
+    the global route cooldown (default 5 minutes / 300s).
     """
     hat_kodu = _normalize_hat_kodu(hat_kodu)
 
@@ -1493,12 +1493,12 @@ def _raise_governor_cooldown_503() -> None:
 
 
 @router.post("/{hat_kodu}/cache/refresh", response_model=CacheRefreshResponse)
-@limiter.limit("1/minute")
+@limiter.shared_limit("3/minute", scope="cache_force_refresh")
 async def refresh_route_cache(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
 ):
-    """PWA-only strict force-refresh for a route's cached metadata, stops, and info."""
+    """PWA-only force-refresh for a route's cached metadata, stops, and info (shared 3/min burst, 20/hr IP, 300s entity cooldown)."""
     hat_kodu = _normalize_hat_kodu(hat_kodu)
     _raise_governor_cooldown_503()
 
