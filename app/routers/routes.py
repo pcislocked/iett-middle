@@ -1493,12 +1493,12 @@ def _raise_governor_cooldown_503() -> None:
 
 
 @router.post("/{hat_kodu}/cache/refresh", response_model=CacheRefreshResponse)
-@limiter.limit("3/minute")
+@limiter.shared_limit("3/minute", scope="cache_force_refresh")
 async def refresh_route_cache(
     request: Request,
     hat_kodu: str = Path(..., min_length=1, max_length=20, pattern=ROUTE_CODE_PATTERN),
 ):
-    """PWA-only force-refresh for a route's cached metadata, stops, and info (3/min burst, 20/hr IP, 300s entity cooldown)."""
+    """PWA-only force-refresh for a route's cached metadata, stops, and info (shared 3/min burst, 20/hr IP, 300s entity cooldown)."""
     hat_kodu = _normalize_hat_kodu(hat_kodu)
     _raise_governor_cooldown_503()
 

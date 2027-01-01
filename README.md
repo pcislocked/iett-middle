@@ -37,7 +37,7 @@ Tasarım ilkeleri nettir:
 
 Her uç nokta, gerçekliği gizlemek yerine ham sinyali şeffaf biçimde ayırır: doğrulanmış canlı GPS (`prediction_type: "live"` / **Canlı GPS**), yalnızca tarifeden gelen planlı kalkış (`"scheduled"` / **Tarife**), donmuş veya eski araç bilgisayarı (`last_stop_passed_age_s`, `last_stop_distance_m`) ve kısmi/bozulmuş üst kaynak durumları (`/v1/fleet/meta` `is_full_snapshot`/`stale`, `?envelope=true`, `X-IETT-Fleet-Snapshot`). Hiçbir katman hareket uydurmaz.
 
-**Erişim ve belgeler:** Yapay zeka asistanları için [MCP rehberi](./llms.txt), kişisel araçlar için [kullanım ve anahtar politikası](./PUBLIC_USAGE_POLICY.md), örnek istekler ve kısmi yanıt işleme için [API rehberi](./docs/TRANSIT_API.md), gizlilik ve KVKK için [gizlilik politikası](./docs/PRIVACY_POLICY.md). Home Assistant kullanıcıları için [iett-hacs v2.1](https://github.com/pcislocked/iett-hacs) doğrudan üst kaynaklara bağlanır.
+**Erişim ve belgeler:** Yapay zeka asistanları için [MCP rehberi](./llms.txt), kişisel araçlar için [kullanım ve anahtar politikası](./PUBLIC_USAGE_POLICY.md), örnek istekler ve kısmi yanıt işleme için [API rehberi](./docs/TRANSIT_API.md), gizlilik ve KVKK için [gizlilik politikası](./docs/PRIVACY_POLICY.md). Home Assistant kullanıcıları için [iett-hacs v2.2.0](https://github.com/pcislocked/iett-hacs) doğrudan üst kaynaklara bağlanır.
 
 ---
 
@@ -53,14 +53,14 @@ Her uç nokta, gerçekliği gizlemek yerine ham sinyali şeffaf biçimde ayırı
   - **`classify_true_depar`:** Gerçek kısa/farklı depar varyantlarını, ana güzergah (`_D0`) ile birebir aynı durak dizisine sahip etiketlerden ayırır.
   - **`data/vehicles.db`:** Sınırlandırılmış `25.000` kayıtlı bellek içi LRU aynası ile $O(1)$ kapı no ↔ plaka ve ARAÇ hash eşlemesi.
   - **Birleştiren arka plan yazıcıları & boşta damlama ısıtıcısı (`route_trickle_loop`):** SQLite yazma yükünü sıkıştırır ve soğuk hatları düşük hızda önbelleğe alır.
-  - **Hız korumalı manuel önbellek yenileme (`POST /v1/{routes,stops}/{id}/cache/refresh`):** Yalnızca PWA aynı-kaynak istemcilerine açıktır; `3/dk` patlama (burst), IP başına `20/saat` ve varlık başına `300s` (5 dk) küresel soğuma uygular; `ntcapi` soğuma modundayken `503` + `Retry-After` ile hızlı reddeder.
+  - **Hız korumalı manuel önbellek yenileme (`POST /v1/{routes,stops}/{id}/cache/refresh`):** Yalnızca PWA aynı-kaynak istemcilerine açıktır; hat ve durak yenilemeleri arasında paylaşımlı `3/dk` patlama (burst), IP başına `20/saat` ve varlık başına `300s` (5 dk) küresel soğuma uygular; `ntcapi` soğuma modundayken `503` + `Retry-After` ile hızlı reddeder.
 - **Saf ASGI Ara Katman + Aşamalı NDJSON Akışı:**
   - `BaseHTTPMiddleware` ek yükü olmadan saf ASGI katmanları (SlowAPI hız sınırlayıcı, güvenlik/önbellek başlıkları, iç/dış API erişim denetimi, yalnızca REST CORS).
   - `POST /v1/home/bundle/stream` (`application/x-ndjson`): `iett-pwa` tarafından `<head>` aşamasında erken başlatılabilecek şekilde tasarlanmıştır; ilk `meta` çerçevesini ~15–25 ms içinde gönderir, ardından `stop`, `route`, isteğe bağlı `official` ve `done` çerçevelerini tamamlanma sırasıyla akıtırken tam kanonik sunucu önbelleklerini ısıtır.
   - `GET /v1/fleet/meta`: Filo görüntüsünün tam (`is_full_snapshot`) mı kısmi mi olduğunu, `age_seconds` yaşını ve `stale` bayrağını döndürür.
   - **Tek Satır JSON Gözlemlenebilirlik:** `watchdog_incident` ve `home_bundle_complete` olayları doğrudan `stdout`'a tek satır JSON olarak yazılır; isteğe bağlı Telegram bildirici varsayılan olarak kapalıdır (`ENABLE_TELEGRAM_REPORTER=false`).
-- **Çift Bütçeli GCRA Giden `ntcapi` Düzenleyicisi & 11 Araçlı `/mcp` Sunucusu:**
-  - İzole PWA havuzu (`180` istek / `60s`, `burst=8`, `max_concurrency=12`, `0.08s` minimum aralık) ile dış API / MCP soğuk havuzu (`30` istek / `60s`, `burst=1`, `max_concurrency=2`) birbirinden ayrılır; dış trafik artışları PWA yolcularını asla kilitlemez.
+- **Hiyerarşik Süreç-İçi GCRA Giden `ntcapi` Düzenleyicisi & 11 Araçlı `/mcp` Sunucusu:**
+  - Süreç-içi hiyerarşik alt bütçe uygular: dış API / MCP tavanı (`30` istek / `60s`, `max_concurrency=2`, `burst=1`) süreç geneli `ntcapi` düzenleyicisi (`180` istek / `60s`, `max_concurrency=12`) içinde sınırlandırılır; böylece dış istemciler toplam kapasitenin en fazla `30/180`'ini tüketebilirken PWA trafiği `burst=8` ve `80 ms` GCRA önceliğini korur.
   - Durumsuz Streamable HTTP `/mcp` (`https://iettapi.pcislocked.net/mcp`): `2025-11-25`, `2025-06-18` ve `2025-03-26` protokol sürümlerini ve 11 salt okunur toplu taşıma aracını destekler.
 
 ---
@@ -85,7 +85,7 @@ uvicorn app.main:app --reload --port 8000
 
 ### Yapılandırma (`.env`)
 
-`.env.example` dosyasını `.env` olarak kopyalayın. Varsayılanlar `app/config.py` ile birebir uyumludur:
+`.env.example` dosyasını `.env` olarak kopyalayın. Aşağıdaki kod varsayılanları `app/config.py` ile birebir uyumludur; dağıtımdaki açık `.env` veya ortam değişkeni tanımları kod varsayılanlarını geçersiz kılar:
 
 | Değişken | Varsayılan | Açıklama |
 |---|---|---|
@@ -103,11 +103,11 @@ uvicorn app.main:app --reload --port 8000
 | `CACHE_TTL_ROUTE_BUSES` / `CACHE_STALE_TTL_ROUTE_BUSES` | `15` / `90` | Hat araçları taze / bayat önbellek süresi (saniye) |
 | `CACHE_TTL_STOPS` / `CACHE_TTL_SCHEDULE` / `CACHE_TTL_ANNOUNCEMENTS` | `86400` / `3600` / `300` | Durak, sefer saatleri ve duyuru TTL'leri (saniye) |
 | `CACHE_FORCE_REFRESH_COOLDOWN_SECONDS` | `300` | Manuel varlık önbellek yenileme küresel soğuma süresi (5 dk) |
-| `CACHE_FORCE_REFRESH_IP_HOURLY_MAX` | `20` | Manuel önbellek yenileme için paylaşımlı saatlik IP limiti (`3/dk` patlama ile) |
+| `CACHE_FORCE_REFRESH_IP_HOURLY_MAX` | `20` | Manuel önbellek yenileme için paylaşımlı saatlik IP limiti (paylaşımlı `3/dk` patlama ile) |
 | `ROUTE_BUSES_DISTINCT_LIMIT` | `60` | PWA istemcisi başına 5 dk (`300s`) pencerede farklı hat araç sorgu sınırı |
-| `NTCAPI_MAX_CONCURRENCY` / `NTCAPI_MIN_INTERVAL` | `12` / `0.08` | PWA `ntcapi` eşzamanlılık ve minimum istek aralığı (saniye) |
-| `NTCAPI_BURST_SIZE` / `NTCAPI_MAX_PER_WINDOW` | `8` / `180` | PWA GCRA patlama kredisi ve `60s` pencere bütçesi |
-| `EXTERNAL_NTCAPI_MAX_CONCURRENCY` / `EXTERNAL_NTCAPI_MAX_PER_WINDOW` | `2` / `30` | Dış REST / MCP soğuk `ntcapi` eşzamanlılık ve `60s` bütçesi (`burst=1`) |
+| `NTCAPI_MAX_CONCURRENCY` / `NTCAPI_MIN_INTERVAL` | `12` / `0.08` | Süreç geneli `ntcapi` eşzamanlılık tavanı ve minimum istek aralığı (saniye) |
+| `NTCAPI_BURST_SIZE` / `NTCAPI_MAX_PER_WINDOW` | `8` / `180` | PWA GCRA patlama kredisi ve süreç geneli `60s` pencere bütçesi |
+| `EXTERNAL_NTCAPI_MAX_CONCURRENCY` / `EXTERNAL_NTCAPI_MAX_PER_WINDOW` | `2` / `30` | Süreç geneli bütçe içinde dış REST / MCP alt tavanı (`burst=1`, en fazla `30/180`) |
 | `BUNDLE_MAX_CONCURRENCY` / `BUNDLE_MAX_ACTIVE_STREAMS` | `12` / `16` | Ana sayfa paketi görev eşzamanlılığı ve aktif NDJSON akış tavanı |
 | `SOAP_PROXY_URLS` | *(boş)* | Virgüle/boşluğa ayrılmış yedek SOAP HTTP proxy havuzu |
 | `IBB_DATA_API_KEY` | *(boş)* | İsteğe bağlı İBB Açık Veri CKAN API anahtarı |
@@ -222,7 +222,7 @@ Core design principles:
 
 Every endpoint surfaces ground truth instead of fabricating motion: verified live GPS (`prediction_type: "live"` / `Canlı GPS`), scheduled-only trips (`"scheduled"` / `Tarife`), stale or stuck onboard computers (`last_stop_passed_age_s`, `last_stop_distance_m`), and partial or degraded upstream states (`/v1/fleet/meta` `is_full_snapshot`/`stale`, `?envelope=true`, `X-IETT-Fleet-Snapshot`).
 
-**Access & documentation:** See [llms.txt](./llms.txt) for AI assistants, [PUBLIC_USAGE_POLICY.md](./PUBLIC_USAGE_POLICY.md) for scoped API key requests, [docs/TRANSIT_API.md](./docs/TRANSIT_API.md) for request/response contracts and partial-failure handling, [PROXY_NOTICE.md](./PROXY_NOTICE.md) for upstream politeness rules, and [docs/PRIVACY_POLICY.en.md](./docs/PRIVACY_POLICY.en.md) for privacy details. Home Assistant users on [iett-hacs v2.1](https://github.com/pcislocked/iett-hacs) connect directly to upstream feeds.
+**Access & documentation:** See [llms.txt](./llms.txt) for AI assistants, [PUBLIC_USAGE_POLICY.md](./PUBLIC_USAGE_POLICY.md) for scoped API key requests, [docs/TRANSIT_API.md](./docs/TRANSIT_API.md) for request/response contracts and partial-failure handling, [PROXY_NOTICE.md](./PROXY_NOTICE.md) for upstream politeness rules, and [docs/PRIVACY_POLICY.en.md](./docs/PRIVACY_POLICY.en.md) for privacy details. Home Assistant users on [iett-hacs v2.2.0](https://github.com/pcislocked/iett-hacs) connect directly to upstream feeds.
 
 ---
 
@@ -238,14 +238,14 @@ Every endpoint surfaces ground truth instead of fabricating motion: verified liv
   - **`classify_true_depar`:** Distinguishes genuine short-turn or divergent depar variants from `_D0`-identical stop sequences.
   - **`data/vehicles.db`:** Bounded `25,000`-entry in-memory LRU mirror for $O(1)$ door number ↔ license plate and ARAC hash lookups.
   - **Coalescing background writers & idle trickle route warmer (`route_trickle_loop`):** Minimizes SQLite write amplification while gradually warming cold routes at low background cadence.
-  - **Rate-guarded manual cache refresh (`POST /v1/{routes,stops}/{id}/cache/refresh`):** Same-origin PWA only; enforces `3/min` burst, `20/hour` per IP, and a `300s` (5-minute) global per-entity cooldown, fast-failing with `503` + `Retry-After` during upstream governor cooldown.
+  - **Rate-guarded manual cache refresh (`POST /v1/{routes,stops}/{id}/cache/refresh`):** Same-origin PWA only; enforces a shared `3/min` burst across route and stop refreshes, `20/hour` per IP, and a `300s` (5-minute) global per-entity cooldown, fast-failing with `503` + `Retry-After` during upstream governor cooldown.
 - **Pure ASGI Middleware & Progressive NDJSON Streaming:**
   - Zero-`BaseHTTPMiddleware` pure ASGI stack (SlowAPI limiter, security/cache headers, internal/external API access control, REST-only CORS) so streaming responses flush without buffering overhead.
   - `POST /v1/home/bundle/stream` (`application/x-ndjson`): Designed to be primed early from `<head>` by `iett-pwa`; emits `meta` in ~15–25 ms and streams `stop`, `route`, optional `official`, and `done` frames in completion order while warming full canonical server caches.
   - `GET /v1/fleet/meta`: Exposes snapshot completeness (`is_full_snapshot`), `age_seconds`, and `stale` status aligned with watchdog thresholds.
   - **Single-Line JSON Observability:** Emits structured single-line JSON `watchdog_incident` and `home_bundle_complete` logs to stdout; optional Telegram alerting is strictly opt-in (`ENABLE_TELEGRAM_REPORTER=false` by default).
-- **Dual-Budget GCRA Outbound `ntcapi` Governor & 11-Tool Streamable HTTP `/mcp` Server:**
-  - Strictly isolates the PWA outbound pool (`180` req / `60s`, `burst=8`, `max_concurrency=12`, `0.08s` min interval) from the external/MCP cold pool (`30` req / `60s`, `burst=1`, `max_concurrency=2`) so external spikes cannot starve commuters.
+- **Hierarchical Process-Local GCRA Outbound `ntcapi` Governor & 11-Tool Streamable HTTP `/mcp` Server:**
+  - Enforces a process-local hierarchical sub-budget: the external/MCP cap (`30` req / `60s`, `max_concurrency=2`, `burst=1`) is nested inside the process-wide `ntcapi` governor (`180` req / `60s`, `max_concurrency=12`), capping external callers at `30/180` of total capacity while PWA traffic retains `burst=8` and `80 ms` GCRA priority.
   - Stateless 11-tool Streamable HTTP `/mcp` server (`https://iettapi.pcislocked.net/mcp`, protocol revisions `2025-11-25`, `2025-06-18`, `2025-03-26`) paired with zero-upstream static discovery (`/llms.txt`, `/v1/policy`).
 
 ---
@@ -270,7 +270,7 @@ uvicorn app.main:app --reload --port 8000
 
 ### Configuration (`.env`)
 
-Copy `.env.example` to `.env` and adjust as needed. Defaults below match `app/config.py` and `.env.example` (keep secrets and `EXTERNAL_POLICY_FILE` outside Git; see [`external_policy.example.json`](./external_policy.example.json) and [`deploy/api-proxy/README.md`](./deploy/api-proxy/README.md)):
+Copy `.env.example` to `.env` and adjust as needed. Code defaults below match `app/config.py` and `.env.example`; explicit `.env` or deployment environment overrides always take precedence over code defaults (keep secrets and `EXTERNAL_POLICY_FILE` outside Git; see [`external_policy.example.json`](./external_policy.example.json) and [`deploy/api-proxy/README.md`](./deploy/api-proxy/README.md)):
 
 | Variable | Default | Description |
 |---|---|---|
@@ -288,11 +288,11 @@ Copy `.env.example` to `.env` and adjust as needed. Defaults below match `app/co
 | `CACHE_TTL_ROUTE_BUSES` / `CACHE_STALE_TTL_ROUTE_BUSES` | `15` / `90` | Route vehicles fresh / stale TTL (seconds) |
 | `CACHE_TTL_STOPS` / `CACHE_TTL_SCHEDULE` / `CACHE_TTL_ANNOUNCEMENTS` | `86400` / `3600` / `300` | Stop, timetable, and notice TTLs (seconds) |
 | `CACHE_FORCE_REFRESH_COOLDOWN_SECONDS` | `300` | Global per-entity manual cache refresh cooldown (5 min) |
-| `CACHE_FORCE_REFRESH_IP_HOURLY_MAX` | `20` | Shared per-IP hourly cap for manual cache refresh (with `3/min` burst) |
+| `CACHE_FORCE_REFRESH_IP_HOURLY_MAX` | `20` | Shared per-IP hourly cap for manual cache refresh (with shared `3/min` burst) |
 | `ROUTE_BUSES_DISTINCT_LIMIT` | `60` | Per-client distinct route bus lookup cap per 5-min (`300s`) window |
-| `NTCAPI_MAX_CONCURRENCY` / `NTCAPI_MIN_INTERVAL` | `12` / `0.08` | PWA `ntcapi` concurrency and minimum spacing (seconds) |
-| `NTCAPI_BURST_SIZE` / `NTCAPI_MAX_PER_WINDOW` | `8` / `180` | PWA GCRA burst credit and `60s` window budget |
-| `EXTERNAL_NTCAPI_MAX_CONCURRENCY` / `EXTERNAL_NTCAPI_MAX_PER_WINDOW` | `2` / `30` | External REST / MCP cold `ntcapi` concurrency and `60s` budget (`burst=1`) |
+| `NTCAPI_MAX_CONCURRENCY` / `NTCAPI_MIN_INTERVAL` | `12` / `0.08` | Process-wide `ntcapi` concurrency ceiling and minimum spacing (seconds) |
+| `NTCAPI_BURST_SIZE` / `NTCAPI_MAX_PER_WINDOW` | `8` / `180` | PWA GCRA burst credit and process-wide `60s` window budget |
+| `EXTERNAL_NTCAPI_MAX_CONCURRENCY` / `EXTERNAL_NTCAPI_MAX_PER_WINDOW` | `2` / `30` | Nested external REST / MCP sub-budget within the process-wide governor (`burst=1`, max `30/180`) |
 | `BUNDLE_MAX_CONCURRENCY` / `BUNDLE_MAX_ACTIVE_STREAMS` | `12` / `16` | Home bundle task concurrency and active NDJSON stream cap |
 | `SOAP_PROXY_URLS` | *(empty)* | Comma/whitespace-separated SOAP HTTP proxy pool |
 | `IBB_DATA_API_KEY` | *(empty)* | Optional IBB Open Data CKAN API key |
