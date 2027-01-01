@@ -37,8 +37,8 @@ class Settings(BaseSettings):
 
     cache_ttl_fleet: int = 30
     cache_max_size: int = 3000
-    cache_force_refresh_cooldown_seconds: int = 3600
-    cache_force_refresh_ip_hourly_max: int = 5
+    cache_force_refresh_cooldown_seconds: int = 300
+    cache_force_refresh_ip_hourly_max: int = 20
     cache_ttl_arrivals: int = 30
     arrivals_force_refresh_cooldown: int = 10
     arrivals_plate_enrichment_max: int = 2
@@ -54,7 +54,7 @@ class Settings(BaseSettings):
     cache_stale_ttl: int = 60
 
     # Anti-scraping cardinality cap on /v1/routes/{hat_kodu}/buses per client
-    route_buses_distinct_limit: int = 40
+    route_buses_distinct_limit: int = 60
     route_buses_distinct_window_seconds: float = 300.0
 
     # On-demand fleet refresh — stale threshold (seconds)
@@ -75,7 +75,7 @@ class Settings(BaseSettings):
     ntcapi_burst_size: int = 8
     ntcapi_max_per_window: int = 180
     external_ntcapi_max_concurrency: int = 2
-    external_ntcapi_max_per_window: int = 15
+    external_ntcapi_max_per_window: int = 30
     ntcapi_window_seconds: float = 60.0
     ntcapi_ban_cooldown_seconds: float = 120.0
     ntcapi_consecutive_timeout_threshold: int = 3

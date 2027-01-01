@@ -476,6 +476,10 @@ class TestPwaFirstGovernorAndSingleflight:
     async def test_external_dispatch_budget_protects_pwa_and_cancellation_burns_zero(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        assert settings.external_ntcapi_max_per_window == 30
+        assert settings.external_ntcapi_max_concurrency == 2
+        assert settings.mcp_public_distinct_routes_tr == 15
+        assert settings.mcp_public_distinct_routes_foreign == 15
         monkeypatch.setattr(settings, "ntcapi_max_per_window", 5)
         monkeypatch.setattr(settings, "external_ntcapi_max_per_window", 2)
         monkeypatch.setattr(settings, "ntcapi_min_interval", 0.0)

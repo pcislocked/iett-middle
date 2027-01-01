@@ -1633,7 +1633,7 @@ class TestAstraRound4FinalAuditEdgeCases:
 
         refresh_guard.reset_force_refresh_state()
         monkeypatch.setattr(settings, "cache_force_refresh_ip_hourly_max", 2)
-        monkeypatch.setattr(settings, "cache_force_refresh_cooldown_seconds", 3600)
+        monkeypatch.setattr(settings, "cache_force_refresh_cooldown_seconds", 300)
         monkeypatch.setattr(deps.limiter, "enabled", False)
 
         gate = asyncio.Event()

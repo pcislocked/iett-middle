@@ -207,7 +207,8 @@ class TestMid3NtcapiGcraBurst:
         monkeypatch.setattr(settings, "ntcapi_min_interval", 0.08)
         monkeypatch.setattr(settings, "ntcapi_burst_size", 6)
         monkeypatch.setattr(settings, "ntcapi_max_per_window", 50)
-        monkeypatch.setattr(settings, "external_ntcapi_max_per_window", 15)
+        assert settings.external_ntcapi_max_per_window == 30
+        monkeypatch.setattr(settings, "external_ntcapi_max_per_window", 30)
         monkeypatch.setattr(settings, "ntcapi_max_queue_wait", 2.0)
 
         # 2 PWA burst calls leave 4 PWA credits remaining
@@ -241,7 +242,8 @@ class TestMid3NtcapiGcraBurst:
         ntcapi_client.reset_rate_governor()
         monkeypatch.setattr(settings, "ntcapi_min_interval", 0.08)
         monkeypatch.setattr(settings, "ntcapi_burst_size", 8)
-        monkeypatch.setattr(settings, "external_ntcapi_max_per_window", 15)
+        assert settings.external_ntcapi_max_per_window == 30
+        monkeypatch.setattr(settings, "external_ntcapi_max_per_window", 30)
         monkeypatch.setattr(settings, "ntcapi_max_queue_wait", 2.0)
 
         tok = ntcapi_client.request_surface.set("external")

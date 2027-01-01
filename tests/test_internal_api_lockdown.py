@@ -452,6 +452,8 @@ class TestRateLimitHardeningAndBounds:
     def test_distinct_route_cardinality_cap_blocks_enumeration_but_allows_same_route(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        assert settings.route_buses_distinct_limit == 60
+        assert settings.route_buses_distinct_window_seconds == 300.0
         monkeypatch.setattr(settings, "route_buses_distinct_limit", 3)
         monkeypatch.setattr(settings, "route_buses_distinct_window_seconds", 300.0)
         client = TestClient(app)

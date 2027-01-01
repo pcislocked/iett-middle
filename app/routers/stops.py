@@ -1500,12 +1500,12 @@ def _raise_stop_governor_cooldown_503() -> None:
 
 
 @router.post("/{dcode}/cache/refresh", response_model=CacheRefreshResponse)
-@limiter.limit("1/minute")
+@limiter.limit("3/minute")
 async def refresh_stop_cache(
     request: Request,
     dcode: str = Path(..., pattern=r"^\d{4,10}$"),
 ):
-    """PWA-only strict force-refresh for a stop's cached info, detail, and routes."""
+    """PWA-only force-refresh for a stop's cached info, detail, and routes (3/min burst, 20/hr IP, 300s entity cooldown)."""
     dcode = dcode.strip()
     _raise_stop_governor_cooldown_503()
 

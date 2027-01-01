@@ -340,7 +340,7 @@ class TestCacheInfoAndStrictForceRefresh:
             r_502 = client.post("/v1/routes/500T/cache/refresh")
             assert r_502.status_code == 502
 
-        # Now succeed -> refreshes & starts 1h entity cooldown
+        # Now succeed -> refreshes & starts 5m (300s) entity cooldown
         deps.limiter.reset()
         with (
             patch("app.routers.routes.get_session", return_value=MagicMock()),
@@ -383,7 +383,7 @@ class TestCacheInfoAndStrictForceRefresh:
             body = r_ok.json()
             assert body["status"] == "refreshed"
             assert body["cache_info"]["source"] == "live"
-            assert body["cache_info"]["refresh_cooldown_remaining_s"] > 0
+            assert 290 <= body["cache_info"]["refresh_cooldown_remaining_s"] <= 300
 
         # GET /info now reflects active refresh_cooldown_remaining_s > 0
         r_info_after = client.get("/v1/routes/500T/info")
@@ -500,6 +500,94 @@ class TestCacheInfoAndStrictForceRefresh:
             assert r3.status_code == 429
             assert r3.json()["retry_after_seconds"] > 0
             assert "Retry-After" in r3.headers
+
+    def test_v0531_relaxed_rate_limit_defaults_and_3_per_min_burst(
+        self, client: TestClient
+    ) -> None:
+        from app.config import Settings
+        from app.services import refresh_guard
+
+        # Verify v0.5.3.1 defaults while PWA outbound ntcapi governor & MCP distinct caps stay untouched
+        defaults = Settings(_env_file=None)
+        assert defaults.cache_force_refresh_cooldown_seconds == 300
+        assert defaults.cache_force_refresh_ip_hourly_max == 20
+        assert defaults.route_buses_distinct_limit == 60
+        assert defaults.route_buses_distinct_window_seconds == 300.0
+        assert defaults.external_ntcapi_max_per_window == 30
+        assert defaults.external_ntcapi_max_concurrency == 2
+        assert defaults.ntcapi_max_concurrency == 12
+        assert defaults.ntcapi_min_interval == 0.08
+        assert defaults.ntcapi_burst_size == 8
+        assert defaults.ntcapi_max_per_window == 180
+        assert defaults.mcp_public_distinct_routes_tr == 15
+        assert defaults.mcp_public_distinct_routes_foreign == 15
+        assert settings.cache_force_refresh_cooldown_seconds == 300
+        assert settings.cache_force_refresh_ip_hourly_max == 20
+        assert settings.route_buses_distinct_limit == 60
+        assert settings.external_ntcapi_max_per_window == 30
+
+        # Verify 20/hour default per-IP cap in refresh_guard
+        refresh_guard.reset_force_refresh_state()
+        for i in range(20):
+            allowed, retry_after, _msg, tok = refresh_guard.reserve_force_refresh(
+                f"route:R{i}", "198.51.100.55", now_mono=1000.0 + i
+            )
+            assert allowed is True
+            assert retry_after == 0
+            refresh_guard.commit_force_refresh_reservation(
+                f"route:R{i}", "198.51.100.55", tok, now_mono=1000.0 + i
+            )
+        allowed_21, retry_21, _msg_21, tok_21 = refresh_guard.reserve_force_refresh(
+            "route:R20", "198.51.100.55", now_mono=1025.0
+        )
+        assert allowed_21 is False
+        assert retry_21 > 0
+        assert tok_21 is None
+        assert refresh_guard.get_entity_cooldown_remaining("route:R0", now_mono=1000.0) == 300
+        assert refresh_guard.get_entity_cooldown_remaining("route:R0", now_mono=1300.1) == 0
+        refresh_guard.reset_force_refresh_state()
+
+        # Verify 3/minute SlowAPI burst on POST /v1/routes/{hat_kodu}/cache/refresh
+        deps.limiter.reset()
+        with (
+            patch(
+                "app.routers.routes.invalidate_and_refresh_route",
+                new=AsyncMock(return_value={}),
+            ),
+            patch(
+                "app.routers.routes.ntcapi_client.get_governor_status",
+                return_value={"cooldown_active": False},
+            ),
+        ):
+            route_statuses = [
+                client.post(
+                    f"/v1/routes/1{i}M/cache/refresh",
+                    headers={"X-Forwarded-For": "198.51.100.61"},
+                ).status_code
+                for i in range(4)
+            ]
+        assert route_statuses == [200, 200, 200, 429]
+
+        # Verify 3/minute SlowAPI burst on POST /v1/stops/{dcode}/cache/refresh
+        deps.limiter.reset()
+        with (
+            patch(
+                "app.routers.stops.invalidate_and_refresh_stop",
+                new=AsyncMock(return_value={}),
+            ),
+            patch(
+                "app.routers.stops.ntcapi_client.get_governor_status",
+                return_value={"cooldown_active": False},
+            ),
+        ):
+            stop_statuses = [
+                client.post(
+                    f"/v1/stops/26021{i}/cache/refresh",
+                    headers={"X-Forwarded-For": "198.51.100.62"},
+                ).status_code
+                for i in range(4)
+            ]
+        assert stop_statuses == [200, 200, 200, 429]
 
 
 class TestMcpRouteOverviewTotalDepartures:
