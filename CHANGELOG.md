@@ -5,6 +5,17 @@ All notable changes to iett-middle will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.3.1] - 2027-01-01
+
+### Changed
+- Reduced the manual route and stop cache refresh entity cooldown from 1 hour to 5 minutes and raised the shared per-IP refresh quota to 3 requests per minute and 20 requests per hour with `Retry-After` headers on all rate-limit responses.
+- Increased the internal live-route cardinality cap from 40 to 60 distinct routes per 5 minutes per IP and raised the external and MCP cold upstream sub-budget from 15 to 30 requests per minute while keeping the outbound GCRA governor ceiling intact.
+- Refreshed bilingual architecture, endpoint, and outbound rate-limit documentation.
+
+### Fixed
+- Removed an obsolete undeclared variable from `.env.example` that prevented startup when copying the template directly to `.env`.
+- Disabled implicit `:latest` container tag generation on hyphenated prerelease tags and pinned regression coverage for the verified `<HatKodu>` SOAP WSDL tag.
+
 ## [0.5.3] - 2026-12-26
 
 ### Added
