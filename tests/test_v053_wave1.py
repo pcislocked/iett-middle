@@ -7,7 +7,7 @@ import os
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -530,7 +530,7 @@ class TestCacheInfoAndStrictForceRefresh:
             "mcp_public_distinct_routes_tr": 15,
             "mcp_public_distinct_routes_foreign": 15,
         }
-        defaults = Settings(_env_file=None)
+        defaults: Settings = cast(Any, Settings)(_env_file=None)
         for field_name, expected in expected_defaults.items():
             assert Settings.model_fields[field_name].default == expected
             assert getattr(defaults, field_name) == expected
@@ -662,7 +662,7 @@ class TestCacheInfoAndStrictForceRefresh:
         raw_text = env_example.read_text(encoding="utf-8")
         assert "ARAC_BASE=" not in raw_text
 
-        loaded = Settings(_env_file=env_example)
+        loaded: Settings = cast(Any, Settings)(_env_file=env_example)
         assert loaded.cache_force_refresh_cooldown_seconds == 300
         assert loaded.cache_force_refresh_ip_hourly_max == 20
         assert loaded.route_buses_distinct_limit == 60
